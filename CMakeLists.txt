@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(OL VERSION 0.1.0 DESCRIPTION "small chunked 3d multiplayer engine prototype" LANGUAGES CXX C)
+project(OL VERSION 0.2.0 DESCRIPTION "small chunked 3d multiplayer engine prototype" LANGUAGES CXX C)
 
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 include(cmake/EmbedResources.cmake)
@@ -51,8 +51,15 @@ endif()
 embed_resources("${OL_SOURCE_DIR}/res" OL_EMBEDDED_SOURCES OL_RES EXCLUDE_EXTENSIONS ".rc" ".ico" ".txt")
 
 set(OL_ENGINE_SOURCES
+  src/demo/hub.cpp
+  src/demo/school_worlds.cpp
+  src/demo/structure_x.cpp
+  src/demo/structure_x_lights.cpp
+  src/demo/structure_x_puzzles.cpp
   src/engine/world.cpp
+  src/engine/portal.cpp
   src/engine/physics.cpp
+  src/engine/physics_triangles.cpp
   src/engine/player_controller.cpp
   src/engine/render.cpp
   src/engine/net.cpp
@@ -75,13 +82,28 @@ target_compile_definitions(ol PRIVATE
   "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>,$<CONFIG:RelWithDebInfo>>:OL_DISABLE_RAYLIB_LOGGING>"
 )
 
-add_executable(ol_tests tests/engine_tests.cpp)
-target_sources(ol_tests PRIVATE src/demo/menu.cpp src/demo/demo.cpp)
+add_executable(ol_tests tests/engine_tests.cpp tests/linked_world_tests.cpp tests/structure_x_gameplay_tests.cpp)
+target_sources(ol_tests PRIVATE tests/structure_x_puzzle_tests.cpp src/demo/menu.cpp src/demo/demo.cpp)
 target_link_libraries(ol_tests PRIVATE ol_engine)
+add_executable(ol_school_tests tests/school_exploration_tests.cpp)
+target_link_libraries(ol_school_tests PRIVATE ol_engine)
+add_executable(ol_triangle_tests tests/static_triangle_tests.cpp)
+target_link_libraries(ol_triangle_tests PRIVATE ol_engine)
 
 enable_testing()
+add_test(NAME ol_tests_school_exploration COMMAND ol_school_tests)
+add_test(NAME ol_tests_static_triangles COMMAND ol_triangle_tests)
+add_executable(ol_portal_tests tests/portal_tests.cpp)
+target_link_libraries(ol_portal_tests PRIVATE ol_engine)
+add_test(NAME ol_tests_portals COMMAND ol_portal_tests)
+set_tests_properties(ol_tests_portals PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}" TIMEOUT 180)
+add_test(NAME ol_tests_structure_gameplay COMMAND ol_tests --structure-gameplay)
+add_test(NAME ol_tests_linked_worlds COMMAND ol_tests --linked-worlds)
+add_test(NAME ol_tests_portcube_controls COMMAND ol_tests --portcube-controls)
+add_test(NAME ol_tests_structure_puzzles COMMAND ol_tests --structure-puzzles)
 add_test(NAME ol_tests_physics COMMAND ol_tests --physics)
 add_test(NAME ol_tests_visual COMMAND ol_tests --visual)
+add_test(NAME ol_tests_hills_paint_distance COMMAND ol_tests --hills-paint-distance)
 add_test(NAME ol_tests_menu COMMAND ol_tests --menu)
 add_test(NAME ol_tests_lighting_roundtrip COMMAND ol_tests --lighting-roundtrip)
 add_test(NAME ol_tests_lighting_routes_exhaustive COMMAND ol_tests --lighting-route-regression)
@@ -90,7 +112,7 @@ add_test(NAME ol_tests_lighting_cave_seam COMMAND ol_tests --lighting-cave-seam)
 add_test(NAME ol_tests_lighting_continuous_motion COMMAND ol_tests --lighting-continuous-motion)
 add_test(NAME ol_tests_cave_stationary COMMAND ol_tests --cave-stationary-regression)
 add_test(NAME ol_tests_cave_surface_distance COMMAND ol_tests --cave-surface-distance)
-set_tests_properties(ol_tests_physics ol_tests_visual ol_tests_menu ol_tests_lighting_roundtrip
+set_tests_properties(ol_tests_physics ol_tests_visual ol_tests_hills_paint_distance ol_tests_menu ol_tests_lighting_roundtrip
     ol_tests_lighting_routes_exhaustive ol_tests_lighting_cave_pathtrace ol_tests_lighting_cave_seam
     ol_tests_lighting_continuous_motion ol_tests_cave_stationary ol_tests_cave_surface_distance
     PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}")

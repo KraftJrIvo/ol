@@ -31,6 +31,12 @@ u32 world_add_dimension(World* world, const char* name, float chunk_size_m, floa
     arena_clear(&dim->sprites);
     arena_clear(&dim->players);
     dim->painted_pixels.clear();
+    dim->portals.clear();
+    dim->portal_meshes_immutable = false;
+    dim->punctual_lights.clear();
+    dim->static_triangles.clear();
+    dim->triangle_chunks.clear();
+    dim->large_triangles.clear();
     dim->paint_revision = ++next_paint_revision;
     dim->mesh_topology_revision = 1;
 
@@ -41,6 +47,8 @@ u32 world_add_dimension(World* world, const char* name, float chunk_size_m, floa
     dim->render_radius_chunks = 6;
     dim->quality_render_radius_chunks = 3;
     dim->ambient = 0.32f;
+    dim->fog_end_m = 0;
+    dim->sky_texture_id = invalid_id;
     dim->sky_top = {92, 137, 202, 255};
     dim->sky_bottom = {198, 218, 242, 255};
     dim->fog_color = {182, 204, 222, 255};
@@ -71,23 +79,14 @@ u32 dimension_get_or_add_chunk(Dimension* dim, ChunkCoord coord) {
 
     Chunk chunk{};
     chunk.coord = coord;
-    chunk.meshes.fill(invalid_id);
-    chunk.sprites.fill(invalid_id);
     const u32 id = arena_acquire(&dim->chunks, chunk);
     if (id_valid(id)) dim->chunk_lookup[coord] = id;
     return id;
 }
 
-static void chunk_add_mesh_ref(Chunk* chunk, u32 id) {
-    if (chunk->mesh_count < max_mesh_refs_per_chunk) {
-        chunk->meshes[chunk->mesh_count++] = id;
-    }
-}
-
 static void chunk_add_sprite_ref(Chunk* chunk, u32 id) {
-    if (chunk->sprite_count < max_sprite_refs_per_chunk) {
-        chunk->sprites[chunk->sprite_count++] = id;
-    }
+    chunk->sprites.push_back(id);
+    ++chunk->sprite_count;
 }
 
 static bool chunk_remove_ref(u32* refs, u32* count, u32 id) {
@@ -108,14 +107,15 @@ u32 dimension_add_geometry(Dimension* dim, const MeshGeometry& geometry) {
 }
 
 u32 dimension_add_mesh(Dimension* dim, MeshInstance mesh) {
+    if (dim->meshes.count >= max_meshes) return invalid_id;
     canonicalize(&mesh.origin, dim->chunk_size_m);
-    const u32 id = arena_acquire(&dim->meshes, mesh);
-    if (!id_valid(id)) return invalid_id;
-    ++dim->mesh_topology_revision;
-
     const u32 chunk_id = dimension_get_or_add_chunk(dim, mesh.origin.chunk);
     Chunk* chunk = arena_get(&dim->chunks, chunk_id);
-    if (chunk) chunk_add_mesh_ref(chunk, id);
+    if (!chunk) return invalid_id;
+    const u32 id = arena_acquire(&dim->meshes, mesh);
+    chunk->meshes.push_back(id);
+    ++chunk->mesh_count;
+    ++dim->mesh_topology_revision;
     return id;
 }
 
@@ -193,28 +193,30 @@ u32 dimension_erase_pixels(Dimension* dim, const PaintedPixel& target, float rad
 }
 
 bool dimension_remove_mesh(Dimension* dim, u32 mesh_id) {
-    if (!dim || !arena_has(&dim->meshes, mesh_id)) return false;
-
-    u32 empty_chunk_id = invalid_id;
-    for (u32 slot = 0; slot < dim->chunks.count; ++slot) {
-        Chunk* chunk = &dim->chunks.data[slot];
-        if (chunk_remove_ref(chunk->meshes.data(), &chunk->mesh_count, mesh_id)) {
-            if (chunk->mesh_count == 0 && chunk->sprite_count == 0) {
-                empty_chunk_id = arena_id_at_slot(&dim->chunks, slot);
+    const MeshInstance* mesh = dim ? arena_get(&dim->meshes, mesh_id) : nullptr;
+    if (!mesh) return false;
+    u32 chunk_id = dimension_find_chunk(dim, mesh->origin.chunk);
+    Chunk* chunk = arena_get(&dim->chunks, chunk_id);
+    if (!chunk || !chunk_remove_ref(chunk->meshes.data(), &chunk->mesh_count, mesh_id)) {
+        // A caller may have moved the mesh since it was registered.
+        chunk = nullptr;
+        for (u32 slot = 0; slot < dim->chunks.count; ++slot) {
+            Chunk& candidate = dim->chunks.data[slot];
+            if (chunk_remove_ref(candidate.meshes.data(), &candidate.mesh_count, mesh_id)) {
+                chunk_id = arena_id_at_slot(&dim->chunks, slot);
+                chunk = &candidate;
+                break;
             }
-            break;
         }
     }
-
-    const bool removed = arena_remove(&dim->meshes, mesh_id);
-    if (removed) ++dim->mesh_topology_revision;
-    if (removed && id_valid(empty_chunk_id)) {
-        if (const Chunk* chunk = arena_get(&dim->chunks, empty_chunk_id)) {
-            dim->chunk_lookup.erase(chunk->coord);
-        }
-        arena_remove(&dim->chunks, empty_chunk_id);
+    if (chunk) chunk->meshes.resize(chunk->mesh_count);
+    if (chunk && chunk->mesh_count == 0 && chunk->sprite_count == 0) {
+        dim->chunk_lookup.erase(chunk->coord);
+        arena_remove(&dim->chunks, chunk_id);
     }
-    return removed;
+    arena_remove(&dim->meshes, mesh_id);
+    ++dim->mesh_topology_revision;
+    return true;
 }
 
 u32 dimension_add_player(Dimension* dim, const char* name, Color color, WorldPos feet_pos, bool local) {

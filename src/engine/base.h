@@ -16,10 +16,12 @@ using f64 = double;
 
 constexpr u32 invalid_id = 0xffffffffu;
 
-constexpr u32 max_dimensions = 8;
-constexpr u32 max_chunks = 8192;
-constexpr u32 max_mesh_geometries = 256;
-constexpr u32 max_meshes = 32768;
+constexpr u32 max_dimensions = 32;
+// A radius-64 hills stream retains a 66-chunk disk. Its terrain and
+// buildings can occupy two vertical chunk layers and up to 15 meshes per tile.
+constexpr u32 max_chunks = 32768;
+constexpr u32 max_mesh_geometries = 8192;
+constexpr u32 max_meshes = 262144;
 constexpr u32 max_sprites = 1024;
 constexpr u32 max_material_layers = 8;
 constexpr u32 max_players = 16;

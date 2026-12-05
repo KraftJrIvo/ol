@@ -1,4 +1,5 @@
 #include "engine/render.h"
+#include "engine/material_uv.h"
 #include "engine/player_controller.h"
 #include "engine/world.h"
 #include "demo/demo.h"
@@ -1166,6 +1167,33 @@ bool test_player_stopped_jump_gains_air_control_speed() {
     return ok;
 }
 
+bool test_developer_grid_coordinates() {
+    constexpr float chunk_size = 13.25f;
+    const ol::WorldPos origin{0, {-1000001, 1000002, -1000003}, {12.6875f, 0.125f, 0.0625f}};
+    const Vector3 offset{1.375f, -2.25f, -0.3125f};
+    const ol::WorldPos adjacent = ol::worldpos_offset(origin, offset, chunk_size);
+    const Vector3 phase = ol::developer_grid_phase(origin, chunk_size);
+    const Vector3 next_phase = ol::developer_grid_phase(adjacent, chunk_size);
+    auto expected = [](ol::i32 chunk, float local, float delta) {
+        const double tiles = (static_cast<double>(chunk) * chunk_size + local + delta) / 4.0;
+        return static_cast<float>(tiles - std::floor(tiles));
+    };
+    const float x = expected(origin.chunk.x, origin.local.x, offset.x);
+    const float y = expected(origin.chunk.y, origin.local.y, offset.y);
+    const float z = expected(origin.chunk.z, origin.local.z, offset.z);
+    auto check = [&](Vector3 normal, Vector2 uv) {
+        for (Vector2 actual : {ol::developer_grid_projection(phase, normal).uv(offset),
+                               ol::developer_grid_projection(next_phase, normal).uv({})}) {
+            if (!near(actual.x - std::floor(actual.x), uv.x, 0.00001f) ||
+                !near(actual.y - std::floor(actual.y), uv.y, 0.00001f)) return false;
+        }
+        return true;
+    };
+    return expect_true(check({0,1,0}, {x,z}) && check({0,-1,0}, {x,z}) &&
+        check({-0.85f,0.2f,0.48f}, {z,y}) && check({0.4f,0.2f,-0.89f}, {x,y}),
+        "Developer grid follows the same world axes on transformed faces and across distant chunk seams");
+}
+
 bool test_world_texture_pixel_settings_and_paint() {
     auto world = std::make_unique<ol::World>();
     ol::world_init(world.get());
@@ -1563,29 +1591,70 @@ bool test_player_sprint_jump_from_demo_stairs_to_ramp_does_not_fall_through() {
     return ok;
 }
 
-bool test_hills_radius_32_streams_without_physics_overload() {
+bool test_hills_radius_64_streams_without_physics_overload() {
     auto app = std::make_unique<ol::DemoApp>();
     std::snprintf(app->world_name, sizeof(app->world_name), "hills");
-    std::snprintf(app->session_name, sizeof(app->session_name), "stream-radius-32");
-    app->profile.render_radius_chunks = 32;
+    std::snprintf(app->session_name, sizeof(app->session_name), "stream-radius-64");
+    app->profile.render_radius_chunks = 64;
 
     ol::demo_generate_world(app.get());
     ol::Dimension* dim = ol::world_get_dimension(&app->world, app->dimension_id);
+    if (!expect_true(dim && dim->render_radius_chunks == 64, "Hills applies a saved 64-chunk radius")) return false;
 
-    ol::u32 valid_chunks = 0;
+    constexpr int stream_radius = 65;
+    constexpr int diameter = 2 * stream_radius + 1;
+    std::vector<int> terrain_per_coord(diameter * diameter);
     ol::u32 collider_chunks = 0;
+    bool all_registered = true;
     for (const ol::StreamedWorldChunk& chunk : app->streamed_chunks) {
         if (!chunk.valid) continue;
-        ++valid_chunks;
         if (chunk.colliders_loaded) ++collider_chunks;
+        const int x = chunk.coord.x - app->landscape_stream_center.x;
+        const int z = chunk.coord.z - app->landscape_stream_center.z;
+        if (x*x + z*z > stream_radius*stream_radius) return false;
+        for (ol::u32 i = 0; i < chunk.mesh_count; ++i) {
+            const auto id = chunk.meshes[i];
+            const auto* mesh = ol::arena_get(&dim->meshes, id);
+            const auto* owner = mesh ? ol::arena_get(&dim->chunks, ol::dimension_find_chunk(dim, mesh->origin.chunk)) : nullptr;
+            if (!owner || std::find(owner->meshes.begin(), owner->meshes.begin() + owner->mesh_count, id) ==
+                owner->meshes.begin() + owner->mesh_count) {
+                all_registered = false;
+                continue;
+            }
+            if (std::strcmp(mesh->name, "landscape terrain") == 0) {
+                ++terrain_per_coord[(z + stream_radius) * diameter + x + stream_radius];
+            }
+        }
     }
-
-    bool ok = expect_true(dim != nullptr, "Hills radius 32 generated a dimension");
-    ok = expect_true(dim && dim->render_radius_chunks == 32, "Hills radius 32 applied profile render radius") && ok;
-    ok = expect_true(valid_chunks > 3000, "Hills radius 32 streams well beyond the old fixed chunk cap") && ok;
-    ok = expect_true(dim && dim->meshes.count > 12000, "Hills radius 32 creates the visual terrain radius") && ok;
-    ok = expect_true(collider_chunks > 20 && collider_chunks < 40, "Hills radius 32 keeps colliders local to the player") && ok;
-    ok = expect_true(dim && dim->physics.boxes.count > 80 && dim->physics.boxes.count < 600, "Hills radius 32 does not overload physics boxes") && ok;
+    bool complete_disk = true;
+    for (int z = -stream_radius; z <= stream_radius; ++z) {
+        for (int x = -stream_radius; x <= stream_radius; ++x) {
+            const int expected = x*x + z*z <= stream_radius*stream_radius ? 4 : 0;
+            if (terrain_per_coord[(z + stream_radius) * diameter + x + stream_radius] != expected) complete_disk = false;
+        }
+    }
+    std::printf("Hills radius 64: %zu stream coordinates, %u engine chunks, %u meshes, %u colliders\n",
+        app->streamed_chunks.size(), dim->chunks.count, dim->meshes.count, dim->physics.boxes.count);
+    bool ok = expect_true(all_registered && complete_disk,
+        "Hills registers every terrain mesh through radius 64 and its prefetch ring") &&
+        expect_true(collider_chunks == 29 && dim->physics.boxes.count > 80 && dim->physics.boxes.count < 600,
+            "Hills radius 64 keeps physics local");
+    auto* player = ol::arena_get(&dim->players, app->local_player_id);
+    const auto mesh_count = dim->meshes.count;
+    auto resize = [&](int radius) {
+        dim->render_radius_chunks = radius;
+        bool bounded = true;
+        for (int frame = 0; frame < 16000; ++frame) {
+            ol::demo_update_landscape_streaming(app.get(), dim, player);
+            bounded = bounded && app->debug_landscape_chunks_loaded <= 64 && app->debug_landscape_chunks_unloaded <= 64;
+            if (app->pending_chunk_loads.empty() && app->pending_chunk_unloads.empty()) return bounded;
+        }
+        return false;
+    };
+    ok = expect_true(resize(4) && dim->meshes.count < 1000 && dim->meshes.data.pages.size() < 5,
+        "Reducing the radius releases unused mesh pages") && ok;
+    ok = expect_true(resize(64) && dim->meshes.count == mesh_count,
+        "Expanding the live radius restores the full disk with bounded commits") && ok;
     return ok;
 }
 
@@ -1599,6 +1668,13 @@ bool test_hills_prefetches_with_bounded_chunk_commits() {
     if (!dim || !player) return expect_true(false, "Hills prefetch test generated player and dimension");
 
     const ol::ChunkCoord original_center = app->landscape_stream_center;
+    const ol::ChunkCoord entering_physics{original_center.x, 0, original_center.z + 4};
+    std::vector<ol::u32> resident_meshes;
+    for (const auto& chunk : app->streamed_chunks) {
+        if (chunk.valid && ol::chunk_equal(chunk.coord, entering_physics) && !chunk.colliders_loaded) {
+            resident_meshes.assign(chunk.meshes.begin(), chunk.meshes.begin() + chunk.mesh_count);
+        }
+    }
     const ol::WorldPos near_seam = test_pos(
         app->dimension_id,
         {0.0f, feet_y(dim, player), 13.0f},
@@ -1612,10 +1688,51 @@ bool test_hills_prefetches_with_bounded_chunk_commits() {
         ol::demo_update_landscape_streaming(app.get(), dim, player);
         bounded = bounded && app->debug_landscape_chunks_loaded <= 2 && app->debug_landscape_chunks_unloaded <= 2;
     }
+    bool preserved_meshes = false;
+    for (const auto& chunk : app->streamed_chunks) {
+        if (!chunk.valid || !ol::chunk_equal(chunk.coord, entering_physics)) continue;
+        preserved_meshes = !resident_meshes.empty() && chunk.colliders_loaded &&
+            chunk.box_count == chunk.mesh_count && resident_meshes.size() == chunk.mesh_count &&
+            std::equal(resident_meshes.begin(), resident_meshes.end(), chunk.meshes.begin());
+    }
+    // Interrupt a large expansion before it finishes, then settle at a different
+    // center and radius. No request queued for the old footprint should survive.
+    dim->render_radius_chunks = 16;
+    ol::demo_update_landscape_streaming(app.get(), dim, player);
+    bounded = bounded && app->debug_landscape_chunks_loaded <= 2;
+    ol::WorldPos new_feet = near_seam;
+    new_feet.chunk.x += 8;
+    move_test_player_to(dim, app->local_player_id, new_feet);
+    player->velocity = {};
+    dim->render_radius_chunks = 4;
+    for (int frame = 0; frame < 160; ++frame) {
+        ol::demo_update_landscape_streaming(app.get(), dim, player);
+        bounded = bounded && app->debug_landscape_chunks_loaded <= 2 && app->debug_landscape_chunks_unloaded <= 2;
+    }
+    int inside_radius = 0;
+    int expected_count = 0;
+    bool correct_footprint = true;
+    std::unordered_map<ol::ChunkCoord, int, ol::ChunkCoordHash, ol::ChunkCoordEqual> counts;
+    for (const auto& chunk : app->streamed_chunks) {
+        if (!chunk.valid) continue;
+        const int dx = chunk.coord.x - new_feet.chunk.x;
+        const int dz = chunk.coord.z - new_feet.chunk.z;
+        const int distance_sq = dx * dx + dz * dz;
+        if (distance_sq <= 25) ++inside_radius;
+        correct_footprint = (++counts[chunk.coord] == 1) && distance_sq <= 36 &&
+            chunk.colliders_loaded == (distance_sq <= 9) && correct_footprint;
+    }
+    for (int z = -5; z <= 5; ++z) {
+        for (int x = -5; x <= 5; ++x) if (x * x + z * z <= 25) ++expected_count;
+    }
     return expect_true(predicted_next_chunk,
                "Hills streamer prefetches the velocity-facing neighbor before the seam") &&
+           expect_true(preserved_meshes, "Activating hills colliders preserves resident terrain mesh identities") &&
            expect_true(bounded,
-               "Hills streamer commits at most two chunk loads and unloads per update");
+               "Hills streamer commits at most two chunk loads and unloads per update") &&
+           expect_true(correct_footprint && inside_radius == expected_count &&
+               app->debug_landscape_chunks_loaded == 0 && app->debug_landscape_chunks_unloaded == 0,
+               "Interrupted hills streaming settles to the new visual and collider radii without duplicate chunks");
 }
 
 bool test_realtime_lighting_defaults() {
@@ -1828,6 +1945,7 @@ bool run_physics_tests() {
     };
     run("worldpos", test_worldpos);
     run("world_texture_pixel_settings_and_paint", test_world_texture_pixel_settings_and_paint);
+    run("developer_grid_coordinates", test_developer_grid_coordinates);
     run("playground_clipboard_view_can_paint", test_playground_clipboard_view_can_paint);
     run("axis_lock_uncrouch_anchor", test_axis_lock_uncrouch_anchor);
     run("floor_collision_settles", test_floor_collision_settles);
@@ -1873,7 +1991,7 @@ bool run_physics_tests() {
     run("player_uncrouches_on_tunnel_roof", test_player_uncrouches_on_tunnel_roof);
     run("player_rotated_box_ramp_transition", test_player_rotated_box_ramp_transition);
     run("player_sprint_jump_from_demo_stairs_to_ramp_does_not_fall_through", test_player_sprint_jump_from_demo_stairs_to_ramp_does_not_fall_through);
-    run("hills_radius_32_streams_without_physics_overload", test_hills_radius_32_streams_without_physics_overload);
+    run("hills_radius_64_streams_without_physics_overload", test_hills_radius_64_streams_without_physics_overload);
     run("hills_prefetches_with_bounded_chunk_commits", test_hills_prefetches_with_bounded_chunk_commits);
     run("realtime_lighting_defaults", test_realtime_lighting_defaults);
     run("pathtrace_comparison_toggle_state", test_pathtrace_comparison_toggle_state);
@@ -2037,8 +2155,9 @@ bool run_visual_test() {
     painted.color = MAGENTA;
     ol::dimension_paint_pixel(dim, painted);
 
+    const ol::u32 emitter_geometry_id = ol::dimension_add_geometry(dim, cube);
     const ol::u32 emitter_id = add_visual_box(
-        dim, dim_id, cube_id, "visual emitter", {2.0f, 4.0f, 3.0f},
+        dim, dim_id, emitter_geometry_id, "visual emitter", {2.0f, 4.0f, 3.0f},
         {1.0f, 1.0f, 1.0f}, {255, 235, 190, 255}, false, false);
     if (ol::MeshInstance* emitter = ol::arena_get(&dim->meshes, emitter_id)) {
         ol::MaterialLayer emission{};
@@ -2102,6 +2221,19 @@ bool run_visual_test() {
         texture_magnifies_nearest(renderer.grass_texture) &&
         texture_magnifies_nearest(renderer.stone_texture) &&
         texture_magnifies_nearest(renderer.roof_texture);
+    Image grid_image = LoadImageFromTexture(renderer.grid_texture);
+    bool grid_pattern_valid = grid_image.width == 64 && grid_image.height == 64;
+    if (grid_pattern_valid) {
+        const Color major = GetImageColor(grid_image, 0, 5);
+        const Color minor = GetImageColor(grid_image, 16, 5);
+        const Color tile = GetImageColor(grid_image, 1, 5);
+        grid_pattern_valid = major.r == major.g && major.g == major.b &&
+            minor.r == minor.g && minor.g == minor.b && tile.r == tile.g && tile.g == tile.b &&
+            major.r < minor.r && minor.r < tile.r && tile.r - major.r <= 32 &&
+            ColorIsEqual(GetImageColor(grid_image, 63, 5), tile) &&
+            ColorIsEqual(GetImageColor(grid_image, 5, 32), minor);
+    }
+    if (IsImageValid(grid_image)) UnloadImage(grid_image);
     bool paint_textures_magnify_nearest = !renderer.sprite_paint_textures.empty() && !renderer.mesh_paint_surfaces.empty();
     for (const ol::SpritePaintTextureCache& cache : renderer.sprite_paint_textures) {
         paint_textures_magnify_nearest = paint_textures_magnify_nearest && texture_magnifies_nearest(cache.texture);
@@ -2188,6 +2320,21 @@ bool run_visual_test() {
     ol::renderer_draw_dimension(&renderer, dim, view, ol::invalid_id);
     const bool painting_keeps_probe_cache = cascade_signature_before_paint != 0 &&
         renderer.radiance_scene_signature == cascade_signature_before_paint;
+    bool emitter_shape_edit_relights = false;
+    ol::MeshGeometry* light_shape = ol::arena_get(&dim->geometries, emitter_geometry_id);
+    if (light_shape && renderer.radiance_emitters_ssbo && renderer.radiance_emitters_capacity) {
+        const ol::u64 previous_key = renderer.radiance_emitter_signature;
+        const float previous_weight = renderer.radiance_emitter_total_weight;
+        std::vector<ol::u8> before(renderer.radiance_emitters_capacity);
+        rlReadShaderBuffer(renderer.radiance_emitters_ssbo, before.data(), renderer.radiance_emitters_capacity, 0);
+        for (ol::u32 i = 0; i < light_shape->vertex_count; ++i) light_shape->vertices[i].x += 2.0f;
+        ol::renderer_draw_dimension(&renderer, dim, view, ol::invalid_id);
+        std::vector<ol::u8> after(renderer.radiance_emitters_capacity);
+        rlReadShaderBuffer(renderer.radiance_emitters_ssbo, after.data(), renderer.radiance_emitters_capacity, 0);
+        emitter_shape_edit_relights = previous_key != renderer.radiance_emitter_signature &&
+            previous_weight == renderer.radiance_emitter_total_weight && before != after &&
+            renderer.debug_radiance_cascade_update_frame == renderer.radiance_frame;
+    }
     dim->pixels_per_meter = 8.0f;
     ol::renderer_draw_dimension(&renderer, dim, view, ol::invalid_id);
     bool lighting_tracks_world_ppm = false;
@@ -2258,6 +2405,7 @@ bool run_visual_test() {
     const ol::MeshLightingSurfaceCache* sky_receiver_surface =
         find_lighting_surface(renderer, sky_receiver_id, {0.0f, 1.0f, 0.0f});
     const ol::u64 first_reflection_frame = renderer.radiance_frame;
+    const ol::u64 sky_cascade_frame = renderer.debug_radiance_cascade_update_frame;
     const ol::u64 first_reflection_camera_signature = first_mirror_surface
         ? first_mirror_surface->resolved_camera_signature : 0;
     const bool first_reflection_updated = first_mirror_surface &&
@@ -2314,7 +2462,8 @@ bool run_visual_test() {
               : receiver_after_player_move->texture.texture)
         : 0;
     const bool moving_player_updates_shadow = moved_local_player && receiver_after_player_move &&
-        renderer.debug_radiance_cascade_update_frame == renderer.radiance_frame &&
+        sky_cascade_frame > 0 && sky_cascade_frame <= first_reflection_frame &&
+        renderer.debug_radiance_cascade_update_frame == sky_cascade_frame &&
         receiver_after_player_move->shadow_mask_signature != 0 &&
         receiver_after_player_move->shadow_mask_signature !=
             receiver_shadow_signature_before_player_move &&
@@ -2358,6 +2507,23 @@ bool run_visual_test() {
             mirror_base_nearest && mirror_history_nearest;
     } else {
         lighting_textures_magnify_nearest = false;
+    }
+
+    bool temporal_history_tracks_jitter = false;
+    if (sky_dim) {
+        renderer.lighting.temporal_frames = 4;
+        renderer.lighting.jitter = true;
+        ol::renderer_render_dimension_to_target(&renderer, sky_dim, sky_view, sky_local_player_id);
+        ol::renderer_render_dimension_to_target(&renderer, sky_dim, sky_view, sky_local_player_id);
+        const auto* accumulated = find_lighting_surface(renderer, sky_receiver_id, {0.0f, 1.0f, 0.0f});
+        const bool has_samples = accumulated && accumulated->temporal_samples == 2 &&
+            IsRenderTextureValid(accumulated->history_texture) &&
+            renderer.debug_radiance_cascade_update_frame == renderer.radiance_frame;
+        renderer.lighting.jitter = false;
+        ol::renderer_render_dimension_to_target(&renderer, sky_dim, sky_view, sky_local_player_id);
+        const auto* deterministic = find_lighting_surface(renderer, sky_receiver_id, {0.0f, 1.0f, 0.0f});
+        temporal_history_tracks_jitter = has_samples && deterministic &&
+            deterministic->temporal_samples == 1 && !IsRenderTextureValid(deterministic->history_texture);
     }
 
     auto cave_app = std::make_unique<ol::DemoApp>();
@@ -2559,6 +2725,17 @@ bool run_visual_test() {
             cave_pathtrace_stationary_exact ? 1 : 0,
             playground_pathtrace_stationary_exact ? 1 : 0);
     }
+    ol::renderer_render_dimension_to_target(&renderer, dim, view, ol::invalid_id);
+    const size_t lighting_faces_before_restart = renderer.lighting_surfaces.size();
+    const size_t painted_faces_before_restart = renderer.mesh_paint_surfaces.size();
+    ol::renderer_shutdown(&renderer);
+    ol::renderer_init(&renderer);
+    ol::renderer_ensure_target(&renderer);
+    ol::renderer_render_dimension_to_target(&renderer, dim, view, ol::invalid_id);
+    const bool rebuilt_after_restart = lighting_faces_before_restart > 0 && painted_faces_before_restart > 0 &&
+        renderer.lighting_surfaces.size() == lighting_faces_before_restart &&
+        renderer.mesh_paint_surfaces.size() == painted_faces_before_restart &&
+        renderer.debug_radiance_cascade_update_frame == renderer.radiance_frame;
     ol::renderer_shutdown(&renderer);
 
     bool transparent_sprite_ray_passes_through = false;
@@ -2612,12 +2789,15 @@ bool run_visual_test() {
                     expect_true(sprite_paint_baked, "Sprite paint is baked into a cached texture instead of decal geometry") &&
                     expect_true(mesh_paint_layer_baked, "Mesh paint is assembled into a mipmapped face texture layer") &&
                     expect_true(world_textures_magnify_nearest, "World textures keep nearest-neighbor magnification") &&
+                    expect_true(grid_pattern_valid, "Meter lines stay thin and neutral across the four-meter tile boundary") &&
                     expect_true(paint_textures_magnify_nearest, "Paint textures keep nearest-neighbor magnification") &&
                     expect_true(lighting_textures_magnify_nearest, "Surface-lighting textures keep nearest-neighbor magnification") &&
                     expect_true(dynamic_shadow_uses_independent_mask,
                         "Player shadows use a persistent mask without consuming temporal history") &&
                     expect_true(radiance_shaders_ready, "Radiance cascade and surface-texel shaders loaded") &&
                     expect_true(painting_keeps_probe_cache, "Painting invalidates surface lighting without rebuilding shared probes") &&
+                    expect_true(emitter_shape_edit_relights, "An equal-area emitter shape edit updates its GPU triangles and probes") &&
+                    expect_true(rebuilt_after_restart, "Restarting the renderer rebuilds probes, lighting surfaces, and paint for the same world") &&
                     expect_true(lighting_tracks_world_ppm, "Changing world pixels-per-meter rebuilds exact surface lighting textures") &&
                     expect_true(paint_tracks_world_ppm, "Changing world pixels-per-meter rebuilds matching paint textures") &&
                     expect_true(sky_only_lighting_active, "Infinite sky lights surface texels without finite emissive meshes") &&
@@ -2626,7 +2806,9 @@ bool run_visual_test() {
                     expect_true(first_reflection_updated && second_reflection_updated,
                         "Visible reflections update on consecutive sub-quarter-meter camera frames without temporal accumulation") &&
                     expect_true(moving_player_updates_shadow,
-                        "Every-frame cascades and receiver texels update a moving player shadow immediately") &&
+                        "Player motion updates the shadow immediately and reuses the sky-only probes") &&
+                    expect_true(temporal_history_tracks_jitter,
+                        "Jitter accumulates compatible diffuse samples and releases history when disabled") &&
                     expect_true(cave_exported, "Cave lighting smoke image exported") &&
                     expect_true(cave_dark > 5000, "Cave image retains dark shadowed regions") &&
                     expect_true(cave_colored_light > 100, "Cave image contains colored emissive illumination") &&
@@ -3240,6 +3422,7 @@ LightingRenderStateSnapshot snapshot_lighting_render_state(
             lighting_diagnostic_hash_add(&result.edge_input_order_hash, geometry->edge_count);
             for (ol::u32 edge_index = 0; edge_index < geometry->edge_count; ++edge_index) {
                 const ol::Edge& edge = geometry->edges[edge_index];
+                if ((edge.groups & mesh->edge_groups) == 0) continue;
                 lighting_diagnostic_hash_add(
                     &result.edge_input_order_hash,
                     static_cast<ol::u64>(edge.a) |
@@ -4156,6 +4339,22 @@ struct PtTriangle {
     Vector3 albedo{};
     Vector3 emission{};
     float reflectivity = 0.0f;
+    ol::u32 texture_id = ol::invalid_id;
+    Vector3 texture_origin{};
+    Vector2 texel_offset{};
+    Vector3 texel_u{};
+    Vector3 texel_v{};
+};
+
+struct PtTexture {
+    int width = 0;
+    int height = 0;
+    std::vector<Vector3> linear_pixels{};
+};
+
+struct PtScene {
+    std::vector<PtTriangle> triangles{};
+    std::array<PtTexture, ol::render_texture_roof + 1> textures{};
 };
 
 struct PtHit {
@@ -4187,8 +4386,57 @@ Matrix pt_matrix_no_translation(Matrix matrix) {
     return matrix;
 }
 
-std::vector<PtTriangle> build_playground_pt_scene(const PlaygroundLightingHarness& harness) {
-    std::vector<PtTriangle> triangles{};
+Texture2D pt_render_texture(const ol::RenderState& renderer, ol::u32 texture_id);
+int pt_wrapped_index(int value, int size);
+
+bool pt_load_texture(PtTexture* texture, Texture2D source) {
+    Image image = LoadImageFromTexture(source);
+    if (!IsImageValid(image)) return false;
+    Color* pixels = LoadImageColors(image);
+    if (pixels) {
+        texture->width = image.width;
+        texture->height = image.height;
+        texture->linear_pixels.reserve(image.width * image.height);
+        for (int i = 0; i < image.width * image.height; ++i) {
+            texture->linear_pixels.push_back(pt_linear_color(pixels[i]));
+        }
+        UnloadImageColors(pixels);
+    }
+    UnloadImage(image);
+    return !texture->linear_pixels.empty();
+}
+
+void pt_texture_axes(Vector3 normal, float ppm, Vector3* texel_u, Vector3* texel_v) {
+    const float x = std::abs(normal.x);
+    const float y = std::abs(normal.y);
+    const float z = std::abs(normal.z);
+    Vector3 u, v;
+    if (y >= x && y >= z) {
+        u = {1.0f, 0.0f, 0.0f};
+        v = {0.0f, 0.0f, std::copysign(1.0f, normal.y)};
+    } else {
+        u = x >= z ? Vector3{0.0f, 0.0f, std::copysign(1.0f, normal.x)}
+                   : Vector3{-std::copysign(1.0f, normal.z), 0.0f, 0.0f};
+        v = {0.0f, -1.0f, 0.0f};
+    }
+    // Project the dominant-axis convention into the actual plane, including slopes.
+    u = Vector3Normalize(u - normal * Vector3DotProduct(u, normal));
+    v = v - normal * Vector3DotProduct(v, normal);
+    v = Vector3Normalize(v - u * Vector3DotProduct(v, u));
+    *texel_u = u * ppm;
+    *texel_v = v * ppm;
+}
+
+// The reference evaluates grid coordinates from physical metres, independent
+// of the renderer's UV matrices and camera-relative grid phases.
+Vector2 pt_grid_meters(Vector3 position, Vector3 normal) {
+    const Vector3 n{std::abs(normal.x), std::abs(normal.y), std::abs(normal.z)};
+    if (n.y >= n.x && n.y >= n.z) return {position.x, position.z};
+    return n.x >= n.z ? Vector2{position.z, position.y} : Vector2{position.x, position.y};
+}
+
+PtScene build_playground_pt_scene(const PlaygroundLightingHarness& harness) {
+    PtScene scene{};
     const ol::WorldPos world_origin = test_pos(
         harness.app->dimension_id, {}, harness.dim->chunk_size_m);
     for (ol::u32 mesh_slot = 0; mesh_slot < harness.dim->meshes.count; ++mesh_slot) {
@@ -4206,27 +4454,50 @@ std::vector<PtTriangle> build_playground_pt_scene(const PlaygroundLightingHarnes
         const Vector3 albedo = pt_linear_color(ol::resolve_mesh_color(&mesh));
         const Vector3 emission = ol::resolve_mesh_emission(&mesh);
         const float reflectivity = ol::resolve_mesh_reflectivity(&mesh);
+        const bool textured = mesh.texture_id > 0 && mesh.texture_id < scene.textures.size();
+        if (textured && scene.textures[mesh.texture_id].linear_pixels.empty() &&
+            !pt_load_texture(&scene.textures[mesh.texture_id], pt_render_texture(harness.renderer, mesh.texture_id))) {
+            return {};
+        }
         for (ol::u32 triangle_index = 0; triangle_index < geometry->triangle_count; ++triangle_index) {
             const ol::Triangle source = geometry->triangles[triangle_index];
             const Vector3 a = vertices[source.a];
             const Vector3 b = vertices[source.b];
             const Vector3 c = vertices[source.c];
-            if (ol::safe_len(Vector3CrossProduct(b - a, c - a)) <= 0.000001f) continue;
-            triangles.push_back({a, b, c, albedo, emission, reflectivity});
+            const Vector3 cross = Vector3CrossProduct(b - a, c - a);
+            if (ol::safe_len(cross) <= 0.000001f) continue;
+            PtTriangle triangle{a, b, c, albedo, emission, reflectivity};
+            if (textured) {
+                triangle.texture_id = mesh.texture_id;
+                const PtTexture& texture = scene.textures[mesh.texture_id];
+                if (ol::world_tiled_material(mesh.texture_id)) {
+                    const Vector2 x = pt_grid_meters({1,0,0}, cross);
+                    const Vector2 y = pt_grid_meters({0,1,0}, cross);
+                    const Vector2 z = pt_grid_meters({0,0,1}, cross);
+                    triangle.texel_u = Vector3{x.x, y.x, z.x} * (texture.width / 4.0f);
+                    triangle.texel_v = Vector3{x.y, y.y, z.y} * (texture.height / 4.0f);
+                } else {
+                    triangle.texture_origin = origin;
+                    triangle.texel_offset = {0.5f * texture.width, 0.5f * texture.height};
+                    pt_texture_axes(Vector3Normalize(cross), harness.dim->pixels_per_meter, &triangle.texel_u, &triangle.texel_v);
+                }
+            }
+            scene.triangles.push_back(triangle);
         }
     }
-    return triangles;
+    return scene;
 }
 
 PtHit trace_pt_scene(
-    const std::vector<PtTriangle>& triangles,
+    const PtScene& scene,
     Vector3 origin,
     Vector3 direction,
     float maximum_distance = 100.0f) {
     constexpr float epsilon = 0.002f;
     PtHit best{};
     best.t = maximum_distance;
-    for (const PtTriangle& triangle : triangles) {
+    const PtTriangle* closest = nullptr;
+    for (const PtTriangle& triangle : scene.triangles) {
         const Vector3 edge1 = triangle.b - triangle.a;
         const Vector3 edge2 = triangle.c - triangle.a;
         const Vector3 p = Vector3CrossProduct(direction, edge2);
@@ -4241,6 +4512,7 @@ PtHit trace_pt_scene(
         if (v < -0.00001f || u + v > 1.00001f) continue;
         const float t = Vector3DotProduct(edge2, q) * inverse_determinant;
         if (t <= epsilon || t >= best.t) continue;
+        closest = &triangle;
         Vector3 normal = Vector3Normalize(Vector3CrossProduct(edge1, edge2));
         const bool front_facing = Vector3DotProduct(normal, direction) < 0.0f;
         if (!front_facing) normal = normal * -1.0f;
@@ -4252,6 +4524,15 @@ PtHit trace_pt_scene(
         best.albedo = triangle.albedo;
         best.emission = triangle.emission;
         best.reflectivity = triangle.reflectivity;
+    }
+    if (closest && ol::id_valid(closest->texture_id)) {
+        const PtTexture& texture = scene.textures[closest->texture_id];
+        const Vector3 local = best.position - closest->texture_origin;
+        const int x = pt_wrapped_index(static_cast<int>(std::floor(
+            closest->texel_offset.x + Vector3DotProduct(local, closest->texel_u))), texture.width);
+        const int y = pt_wrapped_index(static_cast<int>(std::floor(
+            closest->texel_offset.y + Vector3DotProduct(local, closest->texel_v))), texture.height);
+        best.albedo = pt_component_multiply(best.albedo, texture.linear_pixels[y * texture.width + x]);
     }
     return best;
 }
@@ -4300,7 +4581,7 @@ Vector3 pt_environment(const ol::Dimension* dim, Vector3 direction) {
 }
 
 Vector3 trace_pt_sample(
-    const std::vector<PtTriangle>& triangles,
+    const PtScene& scene,
     const ol::Dimension* dim,
     Vector3 surface_position,
     Vector3 surface_normal,
@@ -4313,7 +4594,7 @@ Vector3 trace_pt_sample(
     Vector3 origin = surface_position + surface_normal * (4.0f * epsilon);
     Vector3 direction = pt_cosine_hemisphere(surface_normal, &random_seed);
     for (int depth = 0; depth < 6; ++depth) {
-        const PtHit hit = trace_pt_scene(triangles, origin, direction);
+        const PtHit hit = trace_pt_scene(scene, origin, direction);
         if (!hit.exists) {
             radiance = radiance + pt_component_multiply(
                 throughput, pt_environment(dim, direction));
@@ -4436,12 +4717,13 @@ bool read_pt_surface_texel(
         if (IsImageValid(base_image)) UnloadImage(base_image);
         return false;
     }
-    const int base_x = pt_wrapped_index(
-        static_cast<int>(std::floor(0.5f * static_cast<float>(base_image.width) + grid_u)),
-        base_image.width);
-    const int base_y = pt_wrapped_index(
-        static_cast<int>(std::floor(0.5f * static_cast<float>(base_image.height) + grid_v)),
-        base_image.height);
+    Vector2 base_pixel{0.5f * base_image.width + grid_u, 0.5f * base_image.height + grid_v};
+    if (ol::world_tiled_material(mesh->texture_id)) {
+        const Vector2 meters = pt_grid_meters(mesh_origin + local_center, surface->normal);
+        base_pixel = {meters.x * base_image.width / 4.0f, meters.y * base_image.height / 4.0f};
+    }
+    const int base_x = pt_wrapped_index(static_cast<int>(std::floor(base_pixel.x)), base_image.width);
+    const int base_y = pt_wrapped_index(static_cast<int>(std::floor(base_pixel.y)), base_image.height);
     const Color base_color = base_pixels[base_y * base_image.width + base_x];
     UnloadImageColors(base_pixels);
     UnloadImage(base_image);
@@ -4509,7 +4791,11 @@ bool run_playground_pathtrace_reference_test() {
     for (const PtSampleDefinition& sample : sample_definitions) {
         warm_pt_surface(&harness, sample, camera_feet);
     }
-    const std::vector<PtTriangle> scene = build_playground_pt_scene(harness);
+    const PtScene scene = build_playground_pt_scene(harness);
+    if (scene.triangles.empty()) {
+        shutdown_playground_lighting_harness(&harness);
+        return expect_true(false, "Playground reference loaded its geometry and material textures");
+    }
     constexpr int path_count = 16384;
     double total_error = 0.0;
     double maximum_error = 0.0;
@@ -4562,7 +4848,7 @@ bool run_playground_pathtrace_reference_test() {
     std::printf(
         "path reference summary triangles=%zu texels=%d paths_per_texel=%d "
         "mean_abs=%.4f max_abs=%.4f\n",
-        scene.size(), valid_samples, path_count, mean_error, maximum_error);
+        scene.triangles.size(), valid_samples, path_count, mean_error, maximum_error);
     const bool ok = valid_samples == static_cast<int>(sample_definitions.size()) &&
         std::isfinite(mean_error) && mean_error <= 0.04 && maximum_error <= 0.10;
     shutdown_playground_lighting_harness(&harness);
@@ -4570,7 +4856,7 @@ bool run_playground_pathtrace_reference_test() {
 }
 
 Vector3 trace_pt_camera_sample(
-    const std::vector<PtTriangle>& triangles,
+    const PtScene& scene,
     const ol::Dimension* dim,
     Vector3 origin,
     Vector3 direction,
@@ -4580,7 +4866,7 @@ Vector3 trace_pt_camera_sample(
     Vector3 radiance{};
     Vector3 throughput = {1.0f, 1.0f, 1.0f};
     for (int depth = 0; depth < 6; ++depth) {
-        const PtHit hit = trace_pt_scene(triangles, origin, direction);
+        const PtHit hit = trace_pt_scene(scene, origin, direction);
         if (!hit.exists) {
             radiance = radiance + pt_component_multiply(
                 throughput, pt_environment(dim, direction));
@@ -4631,6 +4917,161 @@ struct CaveSeamTexelCapture {
     Vector3 display{};
     int valid_mip_level = -1;
 };
+
+// Independent midpoint quadrature on the three cube faces visible from the
+// positive floor quadrant. The reference never selects a triangle or casts a ray.
+float cube_floor_reference(float x, float z) {
+    constexpr int samples = 20;
+    float irradiance = 0.0f;
+    auto add = [&](Vector3 delta, float projected_emitter_distance) {
+        const float distance2 = Vector3LengthSqr(delta);
+        irradiance += delta.y * std::max(0.0f, projected_emitter_distance) / (distance2 * distance2);
+    };
+    for (int i = 0; i < samples; ++i) {
+        for (int j = 0; j < samples; ++j) {
+            const float u = (static_cast<float>(i) + 0.5f) / samples - 0.5f;
+            const float v = (static_cast<float>(j) + 0.5f) / samples - 0.5f;
+            add({u - x, 0.6f, v - z}, 0.6f);
+            add({0.5f - x, 1.1f + u, v - z}, x - 0.5f);
+            add({u - x, 1.1f + v, 0.5f - z}, z - 0.5f);
+        }
+    }
+    const float linear = irradiance * (0.15f * 24.0f / (PI * samples * samples));
+    return pt_display_color({linear, linear, linear}).x * 255.0f;
+}
+
+bool check_cube_lamp_seams(ol::RenderState* renderer) {
+    auto world = std::make_unique<ol::World>();
+    ol::world_init(world.get());
+    const ol::u32 dimension = ol::world_add_dimension(world.get(), "cube irradiance", 16.0f, 64.0f);
+    ol::Dimension* dim = ol::world_get_dimension(world.get(), dimension);
+    dim->sky_top = BLACK;
+    dim->sky_bottom = BLACK;
+    dim->ambient = 0.0f;
+    dim->pixels_per_meter = 32.0f;
+
+    ol::MeshGeometry plane{};
+    plane.vertex_count = 4;
+    plane.vertices[0] = {-3, 0, -3}; plane.vertices[1] = {-3, 0, 3};
+    plane.vertices[2] = {3, 0, 3}; plane.vertices[3] = {3, 0, -3};
+    plane.triangle_count = 2;
+    plane.triangles[0] = {0, 1, 2}; plane.triangles[1] = {0, 2, 3};
+    ol::MeshInstance floor{};
+    floor.geometry = ol::dimension_add_geometry(dim, plane);
+    floor.origin = test_pos(dimension, {}, dim->chunk_size_m);
+    floor.se3 = MatrixIdentity();
+    floor.color = WHITE;
+    floor.lit = true;
+    floor.bounds_radius = 5.0f;
+    const ol::u32 floor_id = ol::dimension_add_mesh(dim, floor);
+    ol::MeshInstance lamp{};
+    lamp.geometry = ol::dimension_add_geometry(dim, ol::make_box_geometry("lamp", {1, 1, 1}));
+    lamp.origin = test_pos(dimension, {0, 1.1f, 0}, dim->chunk_size_m);
+    lamp.se3 = MatrixIdentity();
+    ol::MaterialLayer material{};
+    material.has_emission = true;
+    material.emission_color = WHITE;
+    material.emission = 0.15f;
+    ol::material_stack_push(&lamp.materials, material);
+    ol::dimension_add_mesh(dim, lamp);
+
+    renderer->lighting.shadow_samples = 1;
+    renderer->lighting.indirect_samples = 1;
+    renderer->lighting.jitter = false;
+    ol::CameraView view{};
+    view.anchor = test_pos(dimension, {0, 0, 4}, dim->chunk_size_m);
+    view.eye_height = 3.0f;
+    view.pitch = -0.60f;
+    std::array<std::array<int, 80>, 2> original{};
+    float maximum_error = 0.0f;
+    float maximum_gradient_error = 0.0f;
+    int maximum_diagonal_change = 0;
+    for (int split = 0; split < 2; ++split) {
+        if (split == 1) {
+            // Both triangulations describe exactly the same six square faces.
+            constexpr ol::u16 faces[][4] = {
+                {0,3,2,1}, {4,5,6,7}, {0,1,5,4}, {3,7,6,2}, {1,2,6,5}, {0,4,7,3}};
+            ol::MeshGeometry* cube = ol::arena_get(&dim->geometries, lamp.geometry);
+            for (int f = 0; f < 6; ++f) {
+                const auto& v = faces[f];
+                cube->triangles[2*f] = {v[1], v[2], v[3]};
+                cube->triangles[2*f+1] = {v[1], v[3], v[0]};
+            }
+        }
+        ol::renderer_render_dimension_to_target(renderer, dim, view, ol::invalid_id);
+        const auto* face = find_lighting_surface(*renderer, floor_id, {0, 1, 0});
+        if (!face || !face->fully_initialized || face->valid_mip_level != 0) return false;
+        Image image = LoadImageFromTexture(face->texture.texture);
+        if (!IsImageValid(image)) return false;
+        if (split == 0) {
+            std::filesystem::create_directories("test-output");
+            ExportImage(image, "test-output/cube-lamp-white-receiver.png");
+        }
+        Color* pixels = LoadImageColors(image);
+        bool valid = pixels != nullptr;
+        for (int strip = 0; valid && strip < 2; ++strip) {
+            float previous_error = 0.0f;
+            for (int i = 0; i < 80; ++i) {
+                const float x = (static_cast<float>(i) + 4.5f) / dim->pixels_per_meter;
+                const float z = strip == 0 ? 31.5f / dim->pixels_per_meter : x;
+                const Vector3 p = {x, 0.0f, z};
+                const int u = static_cast<int>(std::floor(Vector3DotProduct(p, face->tangent) * dim->pixels_per_meter)) - face->grid_min_u;
+                const int v = static_cast<int>(std::floor(Vector3DotProduct(p, face->bitangent) * dim->pixels_per_meter)) - face->grid_min_v;
+                if (u < 0 || v < 0 || u >= image.width || v >= image.height) { valid = false; break; }
+                const int measured = pixels[v * image.width + u].r;
+                const float error = static_cast<float>(measured) - cube_floor_reference(x, z);
+                maximum_error = std::max(maximum_error, std::abs(error));
+                if (i > 0) maximum_gradient_error = std::max(maximum_gradient_error, std::abs(error - previous_error));
+                previous_error = error;
+                if (split == 0) original[strip][i] = measured;
+                else maximum_diagonal_change = std::max(maximum_diagonal_change, std::abs(measured - original[strip][i]));
+            }
+        }
+        if (pixels) UnloadImageColors(pixels);
+        UnloadImage(image);
+        if (!valid) return false;
+    }
+    std::printf("cube lamp 160 texels/two triangulations: max byte error %.2f, gradient error %.2f, diagonal change %d\n",
+        maximum_error, maximum_gradient_error, maximum_diagonal_change);
+    return maximum_error <= 3.0f && maximum_gradient_error <= 2.0f && maximum_diagonal_change <= 2;
+}
+
+bool check_glancing_shell_join(PlaygroundLightingHarness* harness) {
+    const Vector3 feet{19.5f, 0.0f, -0.2f};
+    const ol::CameraView view = lighting_checkpoint_view(*harness, feet, 0.786f, 0.720f);
+    for (int frame = 0; frame < 5; ++frame) {
+        ol::renderer_render_dimension_to_target(
+            &harness->renderer, harness->dim, view, harness->app->local_player_id);
+    }
+    Image image = LoadImageFromTexture(harness->renderer.target.texture);
+    if (!IsImageValid(image)) return false;
+    ImageFlipVertical(&image);
+    const Vector3 eye = feet + Vector3{0, view.eye_height, 0};
+    const Camera3D camera{eye, eye + ol::forward_from_angles(view.yaw, view.pitch),
+                          {0,1,0}, harness->renderer.fov, CAMERA_PERSPECTIVE};
+    // The ceiling and east wall both consist of closed boxes joined at Z=0.
+    // Sample across their projected joins, keeping away from the wall corner.
+    const Vector3 points[] = {{22,10,0}, {24,10,0}, {26,10,0}, {32,8,0}, {32,6,0}, {32,4,0}};
+    float minimum_ratio = 1.0f;
+    bool valid = true;
+    for (const Vector3 point : points) {
+        const Vector2 pixel = GetWorldToScreenEx(point, camera, image.width, image.height);
+        const int x = static_cast<int>(std::floor(pixel.x));
+        const int y = static_cast<int>(std::floor(pixel.y));
+        if (x < 4 || x + 4 >= image.width || y < 0 || y >= image.height) { valid = false; break; }
+        auto peak = [&](int dx) {
+            const Color c = GetImageColor(image, x + dx, y);
+            return static_cast<int>(std::max({c.r, c.g, c.b}));
+        };
+        const int neighbor = std::min(peak(-4), peak(4));
+        const int join = std::min({peak(-1), peak(0), peak(1)});
+        if (neighbor < 16) { valid = false; break; }
+        minimum_ratio = std::min(minimum_ratio, static_cast<float>(join) / neighbor);
+    }
+    UnloadImage(image);
+    std::printf("cave glancing tile join: minimum brightness / nearby surface = %.3f\n", minimum_ratio);
+    return valid && minimum_ratio > 0.50f;
+}
 
 bool run_cave_anchor_seam_regression_test() {
     SetTraceLogLevel(LOG_WARNING);
@@ -4703,6 +5144,10 @@ bool run_cave_anchor_seam_regression_test() {
         before.anchor.z == 0 && after.anchor.z == 1 && returned.anchor.z == 0 &&
         before.valid_mip_level == 0 && after.valid_mip_level == 0 &&
         returned.valid_mip_level == 0 && crossing_delta <= 2 && return_delta <= 2;
+    ok = expect_true(check_glancing_shell_join(&harness),
+        "Glancing ceiling and wall tile joins retain their exterior lighting") && ok;
+    ok = expect_true(check_cube_lamp_seams(&harness.renderer),
+        "Unobstructed cube irradiance follows independent area integration across faces and triangle diagonals") && ok;
     shutdown_playground_lighting_harness(&harness);
     CloseWindow();
     return expect_true(
@@ -4739,7 +5184,7 @@ bool run_cave_pathtrace_reference_test() {
     // so its first reflected path must terminate on emissive geometry.
     constexpr Vector3 common_camera = {14.0f, 3.0625f, 12.0f};
     constexpr Vector3 mirror_camera = {14.0f, 3.0625f, 8.0625f};
-    constexpr std::array<CavePtSampleDefinition, 4> sample_definitions = {{
+    constexpr std::array<CavePtSampleDefinition, 6> sample_definitions = {{
         {{"warm-direct", "cave floor 1 2", {0.0f, 1.0f, 0.0f}, {2.03125f, 0.0f, 20.03125f}},
             common_camera, "direct emissive", 0.05},
         {{"arch-shadow", "cave floor 1 1", {0.0f, 1.0f, 0.0f}, {6.03125f, 0.0f, 7.53125f}},
@@ -4748,6 +5193,12 @@ bool run_cave_pathtrace_reference_test() {
             common_camera, "ordinary diffuse", 0.05},
         {{"mirror-cyan", "cave mirror panel", {-1.0f, 0.0f, 0.0f}, {31.8675f, 4.03125f, 8.03125f}},
             mirror_camera, "camera-ray mirror", 0.03},
+        // Adjacent mirror texels straddle the floor's world Z=8 m major line
+        // under the cyan emitter. A flat secondary albedo loses this contrast.
+        {{"mirror-line", "cave mirror panel", {-1.0f, 0.0f, 0.0f}, {31.8675f, 1.46875f, 8.03125f}},
+            mirror_camera, "reflected grid", 0.05},
+        {{"mirror-tile", "cave mirror panel", {-1.0f, 0.0f, 0.0f}, {31.8675f, 1.46875f, 8.09375f}},
+            mirror_camera, "reflected grid", 0.05},
     }};
 
     // Resolve diffuse faces first and the view-dependent mirror last, preserving
@@ -4758,7 +5209,12 @@ bool run_cave_pathtrace_reference_test() {
             sample.camera_position - Vector3{0.0f, 2.0f, 0.0f});
     }
 
-    const std::vector<PtTriangle> scene = build_playground_pt_scene(harness);
+    const PtScene scene = build_playground_pt_scene(harness);
+    if (scene.triangles.empty()) {
+        shutdown_playground_lighting_harness(&harness);
+        CloseWindow();
+        return expect_true(false, "Cave reference loaded its geometry and material textures");
+    }
     constexpr int path_count = 16384;
     double total_error = 0.0;
     double maximum_error = 0.0;
@@ -4846,10 +5302,13 @@ bool run_cave_pathtrace_reference_test() {
     const bool representative_transport =
         rc_luminance[0] > rc_luminance[1] + 0.02f &&
         pt_luminance[0] > pt_luminance[1] + 0.02f;
+    ok = expect_true(rc_luminance[5] > rc_luminance[4] + 0.02f &&
+        pt_luminance[5] > pt_luminance[4] + 0.02f,
+        "Both renderers preserve the reflected floor grid contrast") && ok;
     std::printf(
         "cave path summary triangles=%zu texels=%d paths_per_texel=%d "
         "mean_abs=%.4f max_abs=%.4f mirror_ray=%s direct_over_shadow=%s\n",
-        scene.size(), valid_samples, path_count, mean_error, maximum_error,
+        scene.triangles.size(), valid_samples, path_count, mean_error, maximum_error,
         mirror_semantics_valid ? "emissive" : "invalid",
         representative_transport ? "yes" : "no");
     ok = valid_samples == static_cast<int>(sample_definitions.size()) &&
@@ -5654,6 +6113,70 @@ bool run_cave_stationary_regression_test() {
         "Stationary cave seam keeps live lighting and prepared cascades without surface-prewarm or static rebuild work");
 }
 
+bool check_open_sky_lighting_distance() {
+    auto world = std::make_unique<ol::World>();
+    ol::world_init(world.get());
+    const ol::u32 id = ol::world_add_dimension(world.get(), "open sky", 16.0f, 4.0f);
+    ol::Dimension* dim = ol::world_get_dimension(world.get(), id);
+    dim->quality_render_radius_chunks = 1;
+    dim->render_radius_chunks = 8;
+    dim->ambient = 0.54f;
+    dim->sky_top = dim->sky_bottom = {112, 158, 214, 255};
+    dim->fog_color = {190, 202, 216, 255};
+    const Color albedo{166, 176, 201, 255};
+    ol::MeshGeometry cube = ol::make_box_geometry("terrain", {1, 1, 1});
+    cube.lod_geometry = ol::dimension_add_geometry(dim, cube);
+    const ol::u32 shape = ol::dimension_add_geometry(dim, cube);
+    const ol::u32 tile_id = add_visual_box(dim, id, shape, "tile", {0, -0.5f, -40}, {16, 1, 16}, albedo, true, false);
+    ol::arena_get(&dim->meshes, tile_id)->texture_id = ol::invalid_id;
+    ol::CameraView view{};
+    view.anchor = test_pos(id, {}, dim->chunk_size_m);
+    view.eye_height = 14.0f;
+    view.pitch = -std::atan2(view.eye_height, 40.0f);
+
+    ol::RenderState renderer{};
+    ol::renderer_init(&renderer);
+    ol::renderer_ensure_target(&renderer);
+    renderer.lighting.cascade_iterations = 1;
+    renderer.radiance_neighbor_surface_prewarm = false;
+    // A uniform sky over an isolated horizontal receiver has a known diffuse
+    // integral. The centre is 40 metres from the anchor and already in fog.
+    const float fog = (std::hypot(40.0f, view.eye_height) - 16.0f) / 112.0f;
+    const auto expected_channel = [&](int tint, int sky, int fog_color) {
+        const float irradiance = 0.55f * std::pow(sky / 255.0f, 2.2f) + dim->ambient * 0.08f;
+        const float x = std::pow(tint / 255.0f, 2.2f) * irradiance;
+        const float mapped = (x * (2.51f * x + 0.03f)) / (x * (2.43f * x + 0.59f) + 0.14f);
+        return static_cast<int>(std::round((1.0f - fog) * 255.0f * std::pow(mapped, 1.0f / 2.2f) + fog * fog_color));
+    };
+    const int expected[3] = {
+        expected_channel(albedo.r, dim->sky_top.r, dim->fog_color.r),
+        expected_channel(albedo.g, dim->sky_top.g, dim->fog_color.g),
+        expected_channel(albedo.b, dim->sky_top.b, dim->fog_color.b)};
+    int worst_error = 0;
+    bool close_resolved = false;
+    for (int radius : {2, 5}) {
+        renderer.lighting.lighting_radius_chunks = radius;
+        ol::renderer_render_dimension_to_target(&renderer, dim, view, ol::invalid_id);
+        if (radius == 5) {
+            const auto* face = find_lighting_surface(renderer, tile_id, {0, 1, 0});
+            close_resolved = face && face->resolved_scene_signature == renderer.radiance_scene_signature &&
+                IsRenderTextureValid(face->texture);
+        }
+        Image image = capture_render_target(&renderer);
+        // Stay clear of the crosshair while sampling the same level ground.
+        const Color actual = IsImageValid(image)
+            ? GetImageColor(image, image.width / 2 + 7, image.height / 2) : BLACK;
+        if (IsImageValid(image)) UnloadImage(image);
+        worst_error = std::max({worst_error, std::abs(actual.r - expected[0]),
+            std::abs(actual.g - expected[1]), std::abs(actual.b - expected[2])});
+        std::printf("open-sky radius=%d pixel=(%d,%d,%d) expected=(%d,%d,%d)\n",
+            radius, actual.r, actual.g, actual.b, expected[0], expected[1], expected[2]);
+    }
+    ol::renderer_shutdown(&renderer);
+    return expect_true(close_resolved && worst_error <= 3,
+        "Open terrain matches diffuse sky radiance, exposure and fog on both sides of the detailed-lighting radius");
+}
+
 bool run_cave_surface_distance_regression_test() {
     SetTraceLogLevel(LOG_WARNING);
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
@@ -5729,6 +6252,7 @@ bool run_cave_surface_distance_regression_test() {
         "Large cave faces stay lit while their nearest texels are inside the lighting radius") && ok;
 
     shutdown_playground_lighting_harness(&harness);
+    ok = check_open_sky_lighting_distance() && ok;
     CloseWindow();
     return ok;
 }
@@ -6623,6 +7147,342 @@ bool run_edge_compare_test() {
     return ok;
 }
 
+bool check_hills_house_appearance(const ol::Dimension* dim, ol::u32 dimension_id, const ol::StreamedWorldChunk& chunk) {
+    using Segment = std::array<Vector3, 2>;
+    std::array<std::vector<Segment>, 2> contours;
+    const ol::MeshInstance* floor = nullptr;
+    const ol::MeshInstance* roof = nullptr;
+    int plaster_panels = 0;
+    bool materials_match = true;
+    const ol::WorldPos origin{dimension_id, chunk.coord, {}};
+    for (ol::u32 i = 0; i < chunk.mesh_count; ++i) {
+        const auto* mesh = ol::arena_get(&dim->meshes, chunk.meshes[i]);
+        if (!mesh) return false;
+        if (std::strcmp(mesh->name, "landscape terrain") == 0) continue;
+        if (std::strcmp(mesh->name, "hill house floor") == 0) floor = mesh;
+        if (std::strcmp(mesh->name, "hill house roof") == 0) roof = mesh;
+        if (std::strstr(mesh->name, "wall") || std::strstr(mesh->name, "front ")) {
+            ++plaster_panels;
+            materials_match &= mesh->texture_id == ol::render_texture_stone;
+        }
+        materials_match &= mesh->texture_id != ol::render_texture_grid;
+        if (!mesh->draw_edges) continue;
+        const Vector3 offset = ol::world_delta_meters(mesh->origin, origin, dim->chunk_size_m);
+        auto* geometry = ol::arena_get(&dim->geometries, mesh->geometry);
+        for (auto& segments : contours) {
+            if (!geometry) return false;
+            for (ol::u32 e = 0; e < geometry->edge_count; ++e) {
+                const ol::Edge edge = geometry->edges[e];
+                if ((edge.groups & mesh->edge_groups) == 0) continue;
+                segments.push_back({offset + Vector3Transform(geometry->vertices[edge.a], mesh->se3),
+                                    offset + Vector3Transform(geometry->vertices[edge.b], mesh->se3)});
+            }
+            geometry = ol::arena_get(&dim->geometries, geometry->lod_geometry);
+        }
+    }
+    bool ok = expect_true(floor && roof && plaster_panels == 5 && materials_match &&
+        roof->texture_id == ol::render_texture_roof, "All house wall panels share plaster and the roof uses slate");
+    if (!floor || !roof) return false;
+    const auto corner = [&](const ol::MeshInstance& mesh, int x, int y, int z) {
+        return ol::world_delta_meters(mesh.origin, origin, dim->chunk_size_m) +
+            Vector3Transform({0.5f * x, 0.5f * y, 0.5f * z}, mesh.se3);
+    };
+    std::vector<Segment> exterior;
+    for (int sign : {-1, 1}) {
+        for (const auto* slab : {floor, roof}) {
+            const int face = slab == roof ? 1 : -1;
+            exterior.push_back({corner(*slab, sign, face, -1), corner(*slab, sign, face, 1)});
+            exterior.push_back({corner(*slab, -1, face, sign), corner(*slab, 1, face, sign)});
+        }
+        for (int z : {-1, 1}) {
+            const Vector3 bottom = corner(*floor, sign, 1, z);
+            const Vector3 top{bottom.x, corner(*roof, sign, -1, z).y, bottom.z};
+            exterior.push_back({bottom, top});
+        }
+    }
+    for (const auto& segments : contours) {
+        bool matches = segments.size() == exterior.size();
+        for (const Segment& want : exterior) {
+            // Slabs and walls overlap slightly at their physical corners.
+            const auto nearby = [](Vector3 a, Vector3 b) { return Vector3Distance(a, b) < 0.12f; };
+            matches &= std::any_of(segments.begin(), segments.end(), [&](const Segment& got) {
+                return (nearby(want[0], got[0]) && nearby(want[1], got[1])) ||
+                       (nearby(want[0], got[1]) && nearby(want[1], got[0]));
+            });
+        }
+        ok = expect_true(matches, "The house draws only its twelve exterior contour segments at each LOD") && ok;
+    }
+    return ok;
+}
+
+bool check_plaster_albedo(Texture2D texture) {
+    Image image = LoadImageFromTexture(texture);
+    if (!IsImageValid(image)) return false;
+    int low = 255, high = 0, largest_step = 0;
+    for (int y = 0; y < image.height; ++y) {
+        for (int x = 0; x < image.width; ++x) {
+            const Color c = GetImageColor(image, x, y);
+            low = std::min(low, static_cast<int>(c.r));
+            high = std::max(high, static_cast<int>(c.r));
+            for (Color neighbor : {GetImageColor(image, (x + 1) % image.width, y),
+                                   GetImageColor(image, x, (y + 1) % image.height)}) {
+                largest_step = std::max({largest_step, std::abs(c.r - neighbor.r),
+                    std::abs(c.g - neighbor.g), std::abs(c.b - neighbor.b)});
+            }
+        }
+    }
+    UnloadImage(image);
+    return expect_true(high - low > 3 && largest_step < 32,
+        "Plaster has visible surface variation and soft transitions across the repeating tile");
+}
+
+bool run_hills_paint_distance_test() {
+    SetTraceLogLevel(LOG_WARNING);
+    SetConfigFlags(FLAG_WINDOW_HIDDEN);
+    InitWindow(960, 540, "ol hills wall paint distance");
+    auto app = std::make_unique<ol::DemoApp>();
+    std::snprintf(app->world_name, sizeof(app->world_name), "hills");
+    std::snprintf(app->session_name, sizeof(app->session_name), "paint-distance");
+    app->profile.render_radius_chunks = 12;
+    app->profile.session_count = 1;
+    auto& session = app->profile.sessions[0];
+    session.valid = true;
+    std::snprintf(session.name, sizeof(session.name), "%s", app->session_name);
+    std::snprintf(session.world_name, sizeof(session.world_name), "hills");
+    session.player_count = 1;
+    session.players[0].valid = true;
+    session.players[0].peer_id = app->net.local_peer_id;
+    session.players[0].chunk = {-17, 0, -4};
+    session.players[0].local = {8.0f, 5.0f, 2.0f};
+    ol::demo_generate_world(app.get());
+    auto* dim = ol::world_get_dimension(&app->world, app->dimension_id);
+    auto& renderer = app->renderer;
+    ol::renderer_init(&renderer);
+    renderer.lighting.lighting_radius_chunks = 2;
+    ol::renderer_ensure_target(&renderer);
+
+    const auto owner = std::find_if(app->streamed_chunks.begin(), app->streamed_chunks.end(),
+        [](const ol::StreamedWorldChunk& chunk) { return chunk.valid && chunk.coord.x == -17 && chunk.coord.z == -4; });
+    bool ok = expect_true(owner != app->streamed_chunks.end(), "Saved hills house belongs to a loaded chunk") &&
+        check_hills_house_appearance(dim, app->dimension_id, *owner);
+    ok = check_plaster_albedo(renderer.stone_texture) && ok;
+    // Isolate the streamed house wall so genuine intervening hills cannot hide
+    // the paint while the camera backs straight out of the lighting radius.
+    ol::u32 id = ol::invalid_id;
+    for (ol::u32 slot = 0; slot < dim->meshes.count; ++slot) {
+        auto& mesh = dim->meshes.data[slot];
+        const bool wall = mesh.origin.chunk.x == -17 && mesh.origin.chunk.z == -4 &&
+                          std::strcmp(mesh.name, "hill house back wall") == 0;
+        mesh.visible = wall;
+        if (wall) id = ol::arena_id_at_slot(&dim->meshes, slot);
+    }
+    for (ol::u32 i = 0; i < dim->players.count; ++i) dim->players.data[i].connected = false;
+    ok = expect_true(id != ol::invalid_id, "The saved hills location contains its generated house wall") && ok;
+    if (id != ol::invalid_id) {
+        const ol::MeshInstance wall = *ol::arena_get(&dim->meshes, id);
+        const ol::WorldPos zero = test_pos(app->dimension_id, {}, dim->chunk_size_m);
+        const Vector3 center = ol::world_delta_meters(wall.origin, zero, dim->chunk_size_m) -
+                               Vector3{0, 0, 0.5f * wall.se3.m10};
+        constexpr float distances[] = {8, 16, 28, 30, 32, 35, 40, 48, 56, 72, 80, 96};
+        auto render = [&](float distance) {
+            const auto view = make_edge_compare_camera(app->dimension_id, dim,
+                {"paint retreat", center - Vector3{0, 0, distance}, center});
+            ol::renderer_render_dimension_to_target(&renderer, dim, view, app->local_player_id);
+        };
+        std::vector<Image> bare;
+        for (float d : distances) {
+            render(d);
+            bare.push_back(capture_render_target(&renderer));
+        }
+        // Replay marks whose saved mesh ID has been recycled for a different
+        // object. The owner then streams back under a new ID while the old ID
+        // stays live. The thin lines exercise mip coverage at a distance.
+        ol::dimension_remove_mesh(dim, id);
+        ol::MeshInstance decoy = wall;
+        decoy.visible = false;
+        decoy.origin.chunk.x += 2;
+        const ol::u32 stale_id = ol::dimension_add_mesh(dim, decoy);
+        for (int y = -10; y <= 10; ++y) {
+            for (int x = -48; x <= 48; ++x) {
+                if (y != -10 && y != 10 && std::abs(x) != 48 && x != 2*y) continue;
+                ol::PaintedPixel mark{};
+                mark.center = ol::worldpos_offset(wall.origin,
+                    {(x + 0.5f) / dim->pixels_per_meter, (y + 0.5f) / dim->pixels_per_meter,
+                     -0.5f * wall.se3.m10}, dim->chunk_size_m);
+                mark.normal = {0, 0, -1};
+                mark.tangent = {1, 0, 0};
+                mark.color = BLUE;
+                mark.mesh_id = stale_id;
+                ol::dimension_paint_pixel(dim, mark);
+            }
+        }
+        render(8);
+        const ol::u32 restored_id = ol::dimension_add_mesh(dim, wall);
+        for (size_t i = 0; i < bare.size(); ++i) {
+            const float d = distances[i];
+            render(d);
+            Image painted = capture_render_target(&renderer);
+            int changed = 0;
+            int peak = 0;
+            if (IsImageValid(painted) && IsImageValid(bare[i])) {
+                // Work only inside the projected central part of the wall.
+                const int half_w = std::min(painted.width / 2, static_cast<int>(std::ceil(3.4f * painted.height / d)));
+                const int half_h = std::min(painted.height / 2, static_cast<int>(std::ceil(0.9f * painted.height / d)));
+                for (int dy = -half_h; dy < half_h; ++dy) {
+                    for (int dx = -half_w; dx < half_w; ++dx) {
+                        const int x = painted.width / 2 + dx, y = painted.height / 2 + dy;
+                        const Color a = GetImageColor(bare[i], x, y), b = GetImageColor(painted, x, y);
+                        const int blue_gain = (b.b - b.r) - (a.b - a.r);
+                        peak = std::max(peak, blue_gain);
+                        if (blue_gain >= 3) ++changed;
+                    }
+                }
+            }
+            std::printf("hills wall paint distance %.0fm: blue pixels=%d peak=%d\n", d, changed, peak);
+            ok = expect_true(changed >= 3 && peak >= 5,
+                "World-space ink remains visible across lighting, LOD, and edge-distance transitions") && ok;
+            UnloadImage(painted);
+            UnloadImage(bare[i]);
+        }
+        ok = expect_true(restored_id != stale_id && std::all_of(dim->painted_pixels.begin(), dim->painted_pixels.end(),
+            [&](const ol::PaintedPixel& pixel) { return pixel.mesh_id == restored_id; }),
+            "Pending saved marks reattach to the streamed wall while the recycled mesh ID stays live") && ok;
+    }
+    ol::renderer_shutdown(&renderer);
+    CloseWindow();
+    return ok;
+}
+
+bool run_hills_distance_benchmark() {
+    SetTraceLogLevel(LOG_WARNING);
+    SetConfigFlags(FLAG_WINDOW_HIDDEN);
+    InitWindow(1720, 720, "ol hills distance benchmark");
+    bool ok = true;
+    for (int radius : {16, 32, 64}) {
+        auto app = std::make_unique<ol::DemoApp>();
+        std::snprintf(app->world_name, sizeof(app->world_name), "hills");
+        std::snprintf(app->session_name, sizeof(app->session_name), "horizon");
+        app->profile.render_radius_chunks = radius;
+        app->profile.session_count = 1;
+        auto& session = app->profile.sessions[0];
+        session.valid = true;
+        std::snprintf(session.name, sizeof(session.name), "%s", app->session_name);
+        std::snprintf(session.world_name, sizeof(session.world_name), "hills");
+        session.player_count = 1;
+        auto& pose = session.players[0];
+        pose.valid = true;
+        pose.peer_id = app->net.local_peer_id;
+        pose.chunk = {-1, 0, -32};
+        pose.local = {5.663856f, 1.251055f, 10.398110f};
+        pose.yaw = -4.239405f;
+        pose.pitch = -0.079199f;
+        ol::demo_generate_world(app.get());
+        auto* dim = ol::world_get_dimension(&app->world, app->dimension_id);
+        auto* player = dim ? ol::arena_get(&dim->players, app->local_player_id) : nullptr;
+        if (!expect_true(player != nullptr, "Hills horizon pose loaded")) { ok = false; break; }
+
+        auto& renderer = app->renderer;
+        ol::renderer_init(&renderer);
+        renderer.lighting.probe_extra_levels = 1;
+        renderer.lighting.indirect_samples = 16;
+        renderer.lighting.shadow_samples = 4;
+        renderer.lighting.lighting_radius_chunks = 2;
+        renderer.lighting.temporal_frames = 16;
+        ol::CameraView view{};
+        view.anchor = ol::player_feet_pos(dim, player);
+        view.eye_height = player->eye_height;
+        view.pitch = pose.pitch;
+        enum class Motion { held, pan, walk };
+        for (Motion motion : {Motion::held, Motion::pan, Motion::walk}) {
+            std::vector<double> times;
+            const int sample_frames = motion == Motion::walk ? 300 : 200;
+            const char* label = motion == Motion::walk ? "walk" : (motion == Motion::pan ? "pan" : "held");
+            double total = 0.0;
+            int over_budget = 0;
+            for (int frame = -60; frame < sample_frames; ++frame) {
+                view.yaw = pose.yaw;
+                if (motion == Motion::pan) view.yaw += 0.38f * std::sin(frame * 0.0125f);
+                const double start = GetTime();
+                if (motion == Motion::walk) {
+                    ol::PlayerControllerInput input{};
+                    if (frame >= 0) input.move.y = 1.0f;
+                    ol::player_controller_step(dim, player, input, 1.0f / 60.0f);
+                    ol::demo_update_landscape_streaming(app.get(), dim, player);
+                    view.anchor = ol::player_feet_pos(dim, player);
+                    view.eye_height = player->eye_height + player->camera_y_offset;
+                }
+                ol::renderer_render_dimension_to_target(&renderer, dim, view, app->local_player_id);
+                rlDrawRenderBatchActive();
+                glFinish();
+                if (frame < 0) continue;
+                const double elapsed = (GetTime() - start) * 1000.0;
+                times.push_back(elapsed);
+                total += elapsed;
+                if (elapsed > 1000.0 / 120.0) ++over_budget;
+            }
+            std::printf("hills horizon radius=%d mode=%s target=%dx%d frames=%d avg=%.3fms "
+                "p95=%.3fms p99=%.3fms max=%.3fms over_8.33ms=%d visible_meshes=%u\n",
+                radius, label, renderer.native_w, renderer.native_h, sample_frames,
+                total / sample_frames, cave_motion_value_percentile(times, 0.95),
+                cave_motion_value_percentile(times, 0.99), *std::max_element(times.begin(), times.end()),
+                over_budget, renderer.debug_visible_mesh_count);
+            ok = expect_true(renderer.debug_visible_mesh_count > 1000 && renderer.debug_radiance_surface_count > 0,
+                "Horizon benchmark exercises distant terrain and nearby lighting") && ok;
+        }
+        ol::renderer_shutdown(&renderer);
+    }
+    CloseWindow();
+    return ok;
+}
+
+struct TestDepthBuffer {
+    std::vector<float> pixels{};
+    int width = 0;
+    int height = 0;
+};
+
+TestDepthBuffer read_test_depth_target(const ol::RenderState& renderer);
+
+bool test_hills_outer_ring_rendering(ol::RenderState& renderer, ol::Dimension* dim,
+                                    ol::CameraView view, ol::u32 local_player) {
+    // Isolate real streamed terrain on the horizon so a nearer hill cannot
+    // conceal the ring being tested. The renderer still performs its normal
+    // chunk culling, LOD selection, clipping and depth write.
+    std::vector<bool> old_visibility(dim->meshes.count);
+    for (ol::u32 slot = 0; slot < dim->meshes.count; ++slot) {
+        auto& mesh = dim->meshes.data[slot];
+        old_visibility[slot] = mesh.visible;
+        const auto c = mesh.origin.chunk;
+        const int dx = c.x - view.anchor.chunk.x, dy = c.y - view.anchor.chunk.y, dz = c.z - view.anchor.chunk.z;
+        const int distance_sq = dx*dx + dy*dy + dz*dz;
+        mesh.visible = mesh.visible && std::strcmp(mesh.name, "landscape terrain") == 0 &&
+            dz <= -63 && distance_sq > 63*63 && distance_sq <= 64*64;
+    }
+    const float old_fov = renderer.fov;
+    renderer.fov = 18.0f;
+    view.yaw = 0.0f;
+    view.pitch = -0.11f;
+    view.eye_height = 112.0f;
+    dim->render_radius_chunks = 63;
+    ol::renderer_render_dimension_to_target(&renderer, dim, view, local_player);
+    const auto outside = read_test_depth_target(renderer);
+    const auto meshes_at_63 = renderer.debug_visible_mesh_count;
+    dim->render_radius_chunks = 64;
+    ol::renderer_render_dimension_to_target(&renderer, dim, view, local_player);
+    const auto inside = read_test_depth_target(renderer);
+    const auto meshes_at_64 = renderer.debug_visible_mesh_count;
+    size_t terrain_pixels = 0;
+    for (size_t i = 0; i < inside.pixels.size(); ++i) {
+        if (inside.pixels[i] < outside.pixels[i]) ++terrain_pixels;
+    }
+    for (ol::u32 slot = 0; slot < dim->meshes.count; ++slot) dim->meshes.data[slot].visible = old_visibility[slot];
+    renderer.fov = old_fov;
+    std::printf("Hills outer ring: meshes at 63=%u at 64=%u terrain depth pixels=%zu\n",
+        meshes_at_63, meshes_at_64, terrain_pixels);
+    return expect_true(meshes_at_63 == 0 && meshes_at_64 > 0 && terrain_pixels > 0,
+        "Terrain between radii 63 and 64 writes pixels only at the maximum render distance");
+}
+
 bool run_hills_render_benchmark() {
     SetTraceLogLevel(LOG_WARNING);
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
@@ -6681,6 +7541,8 @@ bool run_hills_render_benchmark() {
         const ol::CameraView view = dim ? make_edge_compare_camera(app->dimension_id, dim, view_def) : ol::CameraView{};
         ok = expect_true(dim != nullptr, "Hills benchmark generated a dimension") && ok;
         if (!dim) continue;
+
+        if (radius == 64) ok = test_hills_outer_ring_rendering(renderer, dim, view, app->local_player_id) && ok;
 
         // Keep one real mesh paint cache alive so the benchmark covers saved
         // painted sessions. Its steady update cost must not scale with the
@@ -6770,6 +7632,24 @@ bool run_hills_render_benchmark() {
                 ol::renderer_render_dimension_to_target(&renderer, hills_dim, hills_view, diag_app->local_player_id);
                 Image hills_shader_depth = capture_render_target(&renderer);
                 ok = expect_true(export_captured_image(hills_shader_depth, shader_path), "Hills overlap shader-depth image exported") && ok;
+                const TestDepthBuffer instanced_depth = read_test_depth_target(renderer);
+                renderer.instance_meshes = false;
+                ol::renderer_render_dimension_to_target(&renderer, hills_dim, hills_view, diag_app->local_player_id);
+                Image legacy_color = capture_render_target(&renderer);
+                const TestDepthBuffer legacy_depth = read_test_depth_target(renderer);
+                renderer.instance_meshes = true;
+                const ImageDiffStats instanced_diff = compare_images(hills_shader_depth, legacy_color, 0);
+                float max_depth_delta = 0.0f;
+                for (size_t i = 0; i < legacy_depth.pixels.size(); ++i) {
+                    max_depth_delta = std::max(max_depth_delta, std::fabs(instanced_depth.pixels[i] - legacy_depth.pixels[i]));
+                }
+                std::printf("hills instancing compare %s: changed=%llu mean_abs=%.5f max_delta=%d depth_max=%.9f\n",
+                    diag_view.view.name, static_cast<unsigned long long>(instanced_diff.changed_pixels),
+                    instanced_diff.mean_abs_rgb, instanced_diff.max_delta, max_depth_delta);
+                ok = expect_true(renderer.mesh_instance_vao != 0 && instanced_diff.max_delta <= 1 &&
+                    max_depth_delta <= 2.0f / 16777215.0f,
+                    "Instanced hills meshes preserve material color and depth at framebuffer precision") && ok;
+                UnloadImage(legacy_color);
 
                 renderer.frustum_cull_meshes = false;
                 ol::renderer_render_dimension_to_target(
@@ -6873,7 +7753,9 @@ bool run_hills_render_benchmark() {
                 visible_triangles += geometry->triangle_count;
                 if (mesh->draw_edges) {
                     ++visible_edge_mesh_refs;
-                    visible_edges += geometry->edge_count;
+                    for (ol::u32 e = 0; e < geometry->edge_count; ++e) {
+                        if (geometry->edges[e].groups & mesh->edge_groups) ++visible_edges;
+                    }
                 }
             }
         }
@@ -7131,9 +8013,17 @@ bool run_hills_render_benchmark() {
                 ++boundary_updated_surface_count;
             }
             if (boundary_updated_surface_count == 0) boundary_min_chunk_distance = 0.0f;
+            ok = expect_true(
+                before_signature != renderer.radiance_scene_signature &&
+                renderer.debug_radiance_cascade_update_frame == boundary_radiance_frame &&
+                (boundary_neighbor_promoted ||
+                 (boundary_sync_fallback_surfaces > 0 && boundary_sync_fallback_texels > 0)),
+                "Hills boundary uses a staged promotion or reports an explicit synchronous fallback") && ok;
             const double steady_start = GetTime();
             ol::renderer_render_dimension_to_target(&renderer, dim, after_boundary, app->local_player_id);
             const double steady_ms = (GetTime() - steady_start) * 1000.0;
+            ok = expect_true(renderer.debug_radiance_cascade_update_frame == boundary_radiance_frame,
+                "Hills reuses the boundary cascade on the following stationary frame") && ok;
             std::printf(
                 "hills lighting boundary: frame_ms=%.3f steady_ms=%.3f scene=%.3f topology=%.3f cascade=%.3f background=%d promoted=%d surfaces=%u updates=%u allocations=%u updated_surfaces=%u total_texels=%llu max_texels=%llu submitted_texels=%llu fallback_surfaces=%u fallback_texels=%llu chunk_distance=[%.3f,%.3f] static_tris=%u dynamic_tris=%u\n",
                 boundary_ms,
@@ -7156,13 +8046,6 @@ bool run_hills_render_benchmark() {
                 boundary_max_chunk_distance,
                 renderer.debug_radiance_triangle_count,
                 renderer.debug_radiance_dynamic_triangle_count);
-            ok = expect_true(
-                before_signature != renderer.radiance_scene_signature &&
-                renderer.debug_radiance_cascade_update_frame == renderer.radiance_frame &&
-                (boundary_neighbor_promoted ||
-                 (boundary_sync_fallback_surfaces > 0 && boundary_sync_fallback_texels > 0)),
-                "Hills boundary uses a staged promotion or reports an explicit synchronous fallback") && ok;
-
             // Model a roughly 10 m/s run through the same seam.  This captures the
             // approach frames where staging should make progress, not just the one
             // promotion/fallback frame.
@@ -7201,6 +8084,7 @@ bool run_hills_render_benchmark() {
             ol::u32 moving_fallback_surfaces = 0;
             ol::u32 moving_max_fallback_surfaces = 0;
             ol::u32 moving_promotions = 0;
+            ol::u32 moving_probe_submissions = 0;
             ol::u32 moving_scene_ready_frames = 0;
             ol::u32 moving_cascade_ready_frames = 0;
             ol::u32 moving_max_prepared_surfaces = 0;
@@ -7223,6 +8107,9 @@ bool run_hills_render_benchmark() {
                 ol::renderer_render_dimension_to_target(
                     &renderer, dim, moving_view, app->local_player_id);
                 moving_frame_ms.push_back((GetTime() - frame_start) * 1000.0);
+                if (renderer.debug_radiance_cascade_update_frame == renderer.radiance_frame) {
+                    ++moving_probe_submissions;
+                }
                 moving_neighbor_texels += renderer.debug_radiance_neighbor_texels_this_frame;
                 moving_surface_texels_submitted +=
                     renderer.debug_radiance_surface_texels_submitted;
@@ -7283,7 +8170,8 @@ bool run_hills_render_benchmark() {
                 moving_max_prepared_surfaces > 0 &&
                 moving_max_complete_surfaces > 0 &&
                 moving_fallback_texels <= moving_surface_texels_submitted &&
-                renderer.debug_radiance_cascade_update_frame == renderer.radiance_frame,
+                moving_probe_submissions >= moving_promotions &&
+                moving_probe_submissions < moving_seam_frames,
                 "Moving hills seam promotes prepared lighting with bounded explicit fallback work") && ok;
             ol::PlayerEntity* stream_player = ol::arena_get(&dim->players, app->local_player_id);
             double maximum_stream_commit_ms = 0.0;
@@ -7314,12 +8202,6 @@ bool run_hills_render_benchmark() {
     CloseWindow();
     return ok;
 }
-
-struct TestDepthBuffer {
-    std::vector<float> pixels{};
-    int width = 0;
-    int height = 0;
-};
 
 struct TestProjectedPoint {
     Vector2 screen{};
@@ -7648,6 +8530,8 @@ bool run_menu_visual_test() {
         ol::pause_control_lighting_temporal_frames, pause_point(830.0f, 410.0f)) == 16;
     const bool lighting_radius_choice = ol::demo_pause_value_from_mouse(
         ol::pause_control_lighting_radius, pause_point(1030.0f, 490.0f)) == ol::pause_lighting_radius_max;
+    const bool render_radius_choice = ol::demo_pause_value_from_mouse(
+        ol::pause_control_render_radius, pause_point(470.0f, 304.0f)) == 64;
 
     UnloadRenderTexture(target);
     ol::renderer_shutdown(&renderer);
@@ -7660,6 +8544,7 @@ bool run_menu_visual_test() {
                     expect_true(pause_bright > 500, "Pause smoke image contains readable controls") &&
                     expect_true(pause_enabled_accent > 300, "Pause smoke image contains enabled toggles") &&
                     expect_true(probe_hit && enabled_hit && corner_hit, "Pause lighting controls have matching hit regions") &&
+                    expect_true(render_radius_choice, "Pause render radius slider reaches 64 chunks") &&
                     expect_true(indirect_choice && shadow_choice && temporal_choice && lighting_radius_choice,
                         "Pause lighting sliders return discrete Trivox quality choices");
     if (ok) std::printf("menu visual test passed: %s %s\n", out_path, pause_out_path);
@@ -7702,13 +8587,25 @@ bool test_hills_house_block_contact_keeps_floor_support() {
 
 } // namespace
 
+int run_structure_x_gameplay_tests();
+int run_linked_world_tests();
+
+bool run_portcube_control_test();
+bool run_structure_puzzle_tests();
+
 int main(int argc, char** argv) {
+    if (argc==2 && std::strcmp(argv[1],"--portcube-controls")==0) return run_portcube_control_test()?0:1;
+    if (argc==2 && std::strcmp(argv[1],"--structure-puzzles")==0) return run_structure_puzzle_tests()?0:1;
+    if (argc == 2 && std::strcmp(argv[1], "--structure-gameplay") == 0) return run_structure_x_gameplay_tests();
+    if (argc == 2 && std::strcmp(argv[1], "--linked-worlds") == 0) return run_linked_world_tests();
     bool run_physics = argc == 1;
     bool run_visual = argc == 1;
     bool run_menu = argc == 1;
     bool run_edge_compare = false;
     bool run_edge_visibility = false;
     bool run_hills_benchmark = false;
+    bool run_hills_distance = false;
+    bool run_hills_paint = false;
     bool run_lighting_roundtrip = false;
     bool run_lighting_route_regression = false;
     bool run_lighting_user_route_regression = false;
@@ -7731,6 +8628,8 @@ int main(int argc, char** argv) {
         if (std::strcmp(argv[i], "--edge-compare") == 0) run_edge_compare = true;
         if (std::strcmp(argv[i], "--edge-visibility") == 0) run_edge_visibility = true;
         if (std::strcmp(argv[i], "--hills-render-benchmark") == 0) run_hills_benchmark = true;
+        if (std::strcmp(argv[i], "--hills-paint-distance") == 0) run_hills_paint = true;
+        if (std::strcmp(argv[i], "--hills-distance-benchmark") == 0) run_hills_distance = true;
         if (std::strcmp(argv[i], "--lighting-roundtrip") == 0) run_lighting_roundtrip = true;
         if (std::strcmp(argv[i], "--lighting-route-regression") == 0) run_lighting_route_regression = true;
         if (std::strcmp(argv[i], "--lighting-user-route-regression") == 0) run_lighting_user_route_regression = true;
@@ -7753,6 +8652,7 @@ int main(int argc, char** argv) {
     if (run_edge_compare) ok = run_edge_compare_test() && ok;
     if (run_edge_visibility) ok = run_edge_visibility_test() && ok;
     if (run_hills_benchmark) ok = run_hills_render_benchmark() && ok;
+    if (run_hills_distance) ok = run_hills_distance_benchmark() && ok;
     if (run_lighting_roundtrip) ok = run_lighting_roundtrip_test() && ok;
     if (run_lighting_route_regression) ok = run_lighting_route_regression_test() && ok;
     if (run_lighting_user_route_regression) ok = run_lighting_user_route_regression_test() && ok;
@@ -7760,6 +8660,7 @@ int main(int argc, char** argv) {
     if (run_lighting_render_state_diagnostic) ok = run_lighting_render_state_diagnostic_test() && ok;
     if (run_lighting_cave_pathtrace) ok = run_cave_pathtrace_reference_test() && ok;
     if (run_lighting_cave_seam) ok = run_cave_anchor_seam_regression_test() && ok;
+    if (run_hills_paint) ok = run_hills_paint_distance_test() && ok;
     if (run_cave_render_benchmark_flag) {
         ok = run_cave_render_benchmark(960, 540, "standard") && ok;
     }

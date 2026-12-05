@@ -325,6 +325,17 @@ static void collide_all(Dimension* dim) {
         for (u32 box_slot = 0; box_slot < dim->physics.boxes.count; ++box_slot) {
             collide_mass_box(dim, mass, &dim->physics.boxes.data[box_slot]);
         }
+        if (!mass->fixed && !dim->static_triangles.empty() && collision_filters_match(mass->filter, {})) {
+            const Vector3 step = world_delta_meters(mass->pos, mass->prev, dim->chunk_size_m);
+            TriangleContact hit{};
+            if (physics_sweep_static_triangles(dim, mass->prev, {}, {}, step, step, mass->radius, &hit)) {
+                const float inward = std::min(0.0f, Vector3DotProduct(step, hit.normal));
+                move_mass(mass, hit.normal * (hit.penetration - inward*(1.0f-hit.time)), dim->chunk_size_m);
+                const Vector3 velocity = step - hit.normal * (inward*(1.0f+mass->bounce));
+                mass->prev = worldpos_offset(mass->pos, -velocity, dim->chunk_size_m);
+                if (hit.normal.y > .45f) mass->touched_ground = true;
+            }
+        }
 
         const PhysicsCell c = physics_cell_for_pos(mass->pos, dim->chunk_size_m, dim->physics.hash.cell_size);
         for (i64 dz = -1; dz <= 1; ++dz) {
@@ -350,6 +361,24 @@ static void collide_all(Dimension* dim) {
         for (u32 box_slot = 0; box_slot < dim->physics.boxes.count; ++box_slot) {
             collide_link_box(dim, link, &dim->physics.boxes.data[box_slot]);
         }
+        if (dim->static_triangles.empty() || !collision_filters_match(link->filter, {})) continue;
+        auto* a = arena_get(&dim->physics.masses, link->a);
+        auto* b = arena_get(&dim->physics.masses, link->b);
+        if (!a || !b || (a->fixed && b->fixed)) continue;
+        const Vector3 axis = world_delta_meters(b->prev,a->prev,dim->chunk_size_m);
+        const Vector3 da = world_delta_meters(a->pos,a->prev,dim->chunk_size_m);
+        const Vector3 db = world_delta_meters(b->pos,b->prev,dim->chunk_size_m);
+        TriangleContact hit{};
+        if (!physics_sweep_static_triangles(dim,a->prev,{},axis,da,db,link->radius,&hit)) continue;
+        const float t = hit.axis_fraction;
+        const float wa = a->fixed ? 0 : a->inv_mass*(1-t), wb = b->fixed ? 0 : b->inv_mass*t;
+        const float denominator = (1-t)*wa+t*wb;
+        if (denominator <= 1e-8f) continue;
+        const float inward = std::min(0.0f,Vector3DotProduct(da*(1-t)+db*t,hit.normal));
+        const Vector3 push = hit.normal * ((hit.penetration - inward*(1-hit.time)) / denominator);
+        move_mass(a,push*wa,dim->chunk_size_m);
+        move_mass(b,push*wb,dim->chunk_size_m);
+        if (hit.normal.y > .45f) a->touched_ground = b->touched_ground = true;
     }
 }
 

@@ -2,6 +2,7 @@
 
 #include "engine/arena.h"
 #include "engine/physics.h"
+#include "engine/portal.h"
 
 #include "raylib.h"
 
@@ -27,9 +28,14 @@ struct Edge {
     u16 a = 0;
     u16 b = 0;
     u8 thickness_px = 2;
+    u8 groups = 0xff;
 };
 
+struct TriangleUVs { std::array<Vector2, 3> uv{}; };
+
 struct MeshGeometry {
+    bool has_uvs = false;
+    std::array<TriangleUVs, max_triangles_per_geometry> triangle_uvs{};
     char name[48]{};
     u32 vertex_count = 0;
     std::array<Vector3, max_vertices_per_geometry> vertices{};
@@ -76,8 +82,10 @@ struct MeshInstance {
     u32 vertex_shader_id = invalid_id;
     MaterialStack materials{};
     float bounds_radius = 1.0f;
+    bool ray_only = false;
     bool lit = true;
     bool draw_edges = true;
+    u8 edge_groups = 0xff;
     bool visible = true;
 };
 
@@ -110,9 +118,9 @@ struct PaintedPixel {
 struct Chunk {
     ChunkCoord coord{};
     u32 mesh_count = 0;
-    std::array<u32, max_mesh_refs_per_chunk> meshes{};
+    std::vector<u32> meshes;
     u32 sprite_count = 0;
-    std::array<u32, max_sprite_refs_per_chunk> sprites{};
+    std::vector<u32> sprites;
 };
 
 struct ChunkCoordHash {
@@ -161,7 +169,23 @@ struct PlayerEntity {
     WorldPos aim_ray_end{};
 };
 
+struct PunctualLight {
+    WorldPos position{};
+    Vector3 direction{0,-1,0};
+    Vector3 intensity{1,1,1};
+    float range = 10;
+    float cone_cos = -1;
+};
+
+struct WaterSurface {
+    WorldPos origin{};
+    Matrix basis = MatrixIdentity();
+    std::vector<Vector3> vertices;
+    float time = 0.0f;
+};
 struct Dimension {
+    WaterSurface water;
+    std::vector<PunctualLight> punctual_lights;
     char name[64]{};
     float chunk_size_m = 16.0f;
     float meter_size_px = 64.0f;
@@ -169,24 +193,34 @@ struct Dimension {
     i32 render_radius_chunks = 6;
     i32 quality_render_radius_chunks = 3;
     float ambient = 0.32f;
+    float fog_end_m = 0;
+    u32 sky_texture_id = invalid_id;
     Color sky_top = {92, 137, 202, 255};
     Color sky_bottom = {198, 218, 242, 255};
     Color fog_color = {182, 204, 222, 255};
 
-    Arena<max_chunks, Chunk> chunks{};
+    Arena<max_chunks, Chunk, true> chunks{};
     std::unordered_map<ChunkCoord, u32, ChunkCoordHash, ChunkCoordEqual> chunk_lookup{};
-    Arena<max_mesh_geometries, MeshGeometry> geometries{};
-    Arena<max_meshes, MeshInstance> meshes{};
+    Arena<max_mesh_geometries, MeshGeometry, true> geometries{};
+    Arena<max_meshes, MeshInstance, true> meshes{};
     Arena<max_sprites, SpriteInstance> sprites{};
     Arena<max_players, PlayerEntity> players{};
     std::vector<PaintedPixel> painted_pixels{};
+    std::vector<Portal> portals{};
+    // Streamed terrain pieces are immutable between insertion and removal.
+    // Worlds opting in must bump mesh_topology_revision for in-place mesh
+    // edits; ordinary dynamic dimensions are checked for edits automatically.
+    bool portal_meshes_immutable = false;
+    std::vector<StaticTriangle> static_triangles{};
+    std::unordered_map<ChunkCoord, std::vector<u32>, ChunkCoordHash, ChunkCoordEqual> triangle_chunks{};
+    std::vector<u32> large_triangles{};
     u64 paint_revision = 1;
     u64 mesh_topology_revision = 1;
     PhysicsWorld physics{};
 };
 
 struct World {
-    Arena<max_dimensions, Dimension> dimensions{};
+    Arena<max_dimensions, Dimension, true> dimensions{};
 };
 
 void world_init(World* world);
@@ -197,6 +231,7 @@ const Dimension* world_get_dimension(const World* world, u32 dimension_id);
 u32 dimension_find_chunk(const Dimension* dim, ChunkCoord coord);
 u32 dimension_get_or_add_chunk(Dimension* dim, ChunkCoord coord);
 u32 dimension_add_geometry(Dimension* dim, const MeshGeometry& geometry);
+void dimension_add_static_triangle(Dimension* dim, WorldPos origin, Vector3 a, Vector3 b, Vector3 c);
 u32 dimension_add_mesh(Dimension* dim, MeshInstance mesh);
 u32 dimension_add_sprite(Dimension* dim, SpriteInstance sprite);
 bool dimension_paint_pixel(Dimension* dim, PaintedPixel pixel);

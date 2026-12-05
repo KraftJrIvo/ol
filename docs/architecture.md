@@ -1,7 +1,7 @@
 # OL Architecture Notes
 
 This is the first working foundation, not the final engine. The code is deliberately
-plain C++: structs, fixed arenas, free functions, and raw IDs. The goal is to keep
+plain C++ with structs, bounded arenas, free functions and raw IDs. The goal is to keep
 future interactive editing possible without committing to a heavy object model.
 
 ## World And Coordinates
@@ -9,6 +9,11 @@ future interactive editing possible without committing to a heavy object model.
 A `World` owns named `Dimension` records. A dimension has constant `chunk_size_m`
 and `meter_size_px`, render radii, sky/fog colors, chunks, visual records, and
 physics state.
+
+Chunk and mesh arenas allocate dense 256-entry pages as a dimension grows.
+Increasing the Hills render radius to 64 loads the terrain out to 1,024 metres
+and prefetches one more chunk ring. Collider generation stays within three
+chunks of the player. Reducing the radius releases the unused arena pages.
 
 Large coordinates use `WorldPos`:
 
@@ -30,10 +35,19 @@ contains their origin for now; broad bounds crossing multiple chunks should be a
 when streaming/editing grows.
 
 The hills demo predicts the next x/z chunk from player velocity while the player is
-still five meters from a seam. It keeps the old visible ring resident, prepares the
-new ring in distance order, and commits at most two chunk loads and two unloads per
-update. Collision-bearing neighbors are prioritized, avoiding a complete procedural
-ring rebuild on the seam frame.
+still five meters from a seam. It keeps the old visible ring resident and prepares
+new terrain in distance order, with collision-bearing neighbors first. Walking
+commits up to two loads and two unloads per update through radius 32, rising to
+four of each at radius 64. Large view-distance changes fill or release the disk
+incrementally with a 0.75 ms streaming budget.
+
+## Portals and linked sessions
+
+A portal has a source frame, destination frame and aperture shape. Both frames are chunk-relative and can have different orientations and scales. Each fixed step sweeps the player's motion segment against local apertures, transforms the remaining displacement, view direction and velocity, and continues in the destination dimension. Upright passages preserve floor contact across doorways of different heights. The same mapping carries Structure-X physics objects through its cuts and PortCube.
+
+Camera rays test the aperture against foreground depth, traverse the destination BVH, and can pass through up to three nested apertures. Cascades use a direction-dependent radiance cache per entrance. The comparison tracer samples destination geometry, materials, lights and sky independently. Changing a remote emitter, an aperture or scene geometry invalidates portal lighting. Surface lighting supports finite emitters and ranged omni/spot lights with shadows. Authored diffuse materials retain their own UV resolution when composited with the surface lightmap.
+
+A linked session owns the hub, three original OL maps, six Structure-X rooms and five School areas. Legacy single-map sessions keep their dimension layout. Player and paint records include a dimension ID. Structure-X progress includes the PortCube's room and digits, open passages, inventory and puzzle undo state. Online sessions route shared Structure-X actions to the host and restore its state for joining clients.
 
 ## Mesh Edges
 
@@ -57,15 +71,21 @@ test benchmark as reference paths. Image comparisons cover representative hills
 views and keep the shader path within a very small edge-pixel tolerance.
 
 This gives stable pixel-width contours while avoiding 3D line-strip artifacts.
-Contour selection is still explicit authoring data; the demo hand-authors combined
-contours for multi-box stairs and the tunnel instead of deriving arbitrary merged
-object outlines.
+Contour selection is explicit authoring data. The stairs and tunnel use combined
+contour meshes. Hills houses share a box mesh and select edge groups per instance.
+The roof and foundation supply their outer perimeters, and the side walls supply
+the four upright corners. Wall joints, doorway panels and furniture contribute no
+extra lines.
 
-Large streamed dimensions retain a coordinate-to-chunk hash and conservatively cull
-mesh bounds against the camera frustum before parallel mesh/edge preparation. The
-unculled reference remains in the visual benchmark, where representative playground
-and hills views must be pixel-exact. Paint-cache validation hashes only meshes that
-actually own saved paint instead of every far streamed mesh.
+Large streamed dimensions retain a coordinate-to-chunk hash. The renderer computes
+the camera frustum once per frame and culls mesh bounds before drawing. The
+OpenGL instanced path uploads each visible shape once per frame and sends transforms,
+material parameters and tint per instance. It groups consecutive compatible meshes
+to preserve depth and blend order. Edges retain the CPU projection path. The hills
+benchmark compares color and depth against the original submission path at three
+radius-32 poses. Paint-cache validation hashes meshes that own saved paint.
+Entering the physics radius adds colliders to resident terrain and buildings while
+preserving their mesh IDs and lighting caches.
 
 ## Rendering Backend Boundary
 
@@ -100,19 +120,26 @@ feature OpenGL cannot provide.
 
 ## World Texture Pixels
 
-Each dimension owns a `pixels_per_meter` setting (16 by default). Mesh faces use
-centered planar world-space UVs, so one meter always spans that many texture texels
-and non-integer face dimensions expose symmetric partial edge texels. Generated
-mipmaps and anisotropic filtering reduce noise at oblique angles without changing
-the world-space texel scale. Sprite source pixels use the same setting to determine
-their size in meters.
+The developer grid has one thin neutral line per meter and a stronger line every
+four meters. Floors and ceilings use world X/Z, side walls use Z/Y or X/Y,
+and slopes use the plane selected by their dominant normal axis. Meshes share
+the grid's world origin. The renderer reduces chunk coordinates modulo the tile
+period before projection to preserve sub-texel precision in distant chunks.
+The hills' lime-plaster walls and slate roofs use the same four-metre world
+projection. Both albedo maps have 64 texels per side. Adjoining wall pieces
+share a texture phase, and the doorway lintel uses a solid timber tint.
+
+Each dimension owns a `pixels_per_meter` setting (16 by default). Other mesh
+materials use centered planar UVs at this density. Generated mipmaps and
+anisotropic filtering reduce noise at oblique angles. Sprite source pixels use
+the same setting to determine their size in meters.
 
 Painted mesh texels are assembled into filtered per-mesh, per-face texture layers.
-Each layer uses the same world-space texel grid as its authored texture and receives
-mipmaps and anisotropic filtering as one continuous image. The layer is rendered
-across the complete face with hardware depth bias, so close views do not expose a gap.
-Its polygons carry face-clipping bounds for partial edge texels and fade over the
-same chunk range as authored mesh edges. Sprite paint stores sprite-local texel
+Each layer uses the face's paint texel grid at the dimension's density. Its
+premultiplied mipmaps preserve the coverage and color of thin strokes. The
+raster pass draws paint on the wall's active mesh geometry and applies its
+distance fog. The lighting overlay shades the same paint and fades into this
+painted base as the camera leaves the lighting radius. Sprite paint stores sprite-local texel
 coordinates and is baked into a cached per-sprite texture copy whenever those
 pixels change; sprites therefore have no paint decal geometry. This keeps paint stable when hills chunks
 unload and reload. Paint, replacement, and five-texel-diameter erase operations are
@@ -134,39 +161,48 @@ references once and preserve unaffected GPU textures.
 ## Surface-Texel Radiance Cascades
 
 Lighting follows the radiance-cascade near/far tradeoff without using Trivox's
-full-screen camera-ray resolve. A four-chunk world-anchored probe volume is centred on
-the active chunk centre. Each of its four distance intervals has a separately
-world-snapped lattice, progressively trading probe spatial density for angular
-density; RGB stores incoming radiance and alpha stores segment occlusion. The integer
-half-chunk phase calculation remains exact even at million-chunk coordinates.
-Adjacent chunks sample one shared active volume rather than independent per-chunk
-atlases. At the default eight base probes this uses 8 m level-zero spacing (rather
-than the former 6 m spacing over three chunks) without increasing atlas size. The
-larger overlap keeps ordinary seam-near receivers on corresponding probes; it is a
-finite trace window, not a guarantee that every texel of an arbitrarily large face is
-inside full-quality coverage. Its outer region still uses cascade coverage and
-presentation fades.
+full-screen camera-ray resolve. Four distance intervals share a four-chunk span.
+Each has a world-snapped lattice, with progressively fewer spatial probes and
+more angular samples. RGB stores incoming radiance and alpha stores segment
+occlusion. An octahedral map represents the whole sphere at each probe. Each tile
+has a one-texel folded border so hardware bilinear filtering can cross its seams.
+The integer half-chunk phase calculation preserves the lattice at
+million-chunk coordinates.
 
-World geometry is uploaded as exact transformed triangles and reordered into a
-median-split GPU BVH. Static nearby non-emissive geometry keeps a cached BVH, while
-player bodies are ordinary 32-sided triangle meshes in a small dynamic BVH rebuilt
-each frame; the lighting shaders contain no player-cylinder intersection primitive.
-Material-emissive triangles instead enter a compact dynamic area-and-power CDF that is
-refreshed without rebuilding static scene or surface topology. This is acceleration
-data, not a point-light entity or chunk-light list. Triangles retain their
-emissive-mesh and coplanar-surface grouping. Direct sampling represents every source
-before spending extra samples, selects a receiver-facing surface by area, luminance,
-orientation, and distance, then samples one of that surface's real triangles by area.
-Conditional on the chosen surface, this is exact area sampling over its constituent
-triangles: the sampled point stays on authored emissive geometry rather than an
-approximate point source. It also avoids accidentally choosing only the back faces of
-a closed mesh. Emissive geometry is visible to camera
+Each level centers its window on the static geometry along axes where the first
+and last probe centers can bracket the whole scene. On wider axes, the window
+follows the active chunk. This keeps small rooms on the same probes as the camera
+crosses a seam while terrain can stream through the finite window. Adjacent
+chunks share the atlas. The default eight base probes give 8 m spacing for
+16 m chunks. The outer region uses cascade coverage and presentation fades.
+
+The static lighting BVH groups exact transformed triangles using an eight-bin
+surface-area heuristic on all three axes. Both the active scene and the staged
+neighbor use this builder. Degenerate or deep nodes use a median split.
+Each node stores the index to visit when the ray misses its bounds. This lets
+the shaders skip whole subtrees and trace shadow rays without a per-ray stack.
+Reflections and diffuse bounces sample the hit triangle's authored planar texture.
+Player bodies are 32-sided triangle meshes in a separate median-split BVH. Changes
+to the connected players, their positions, dimensions, colors, or the world anchor
+trigger a rebuild and upload.
+Material-emissive triangles have a separate power-weighted sampling table. The
+renderer updates it when an emitter's geometry, transform, or emission changes.
+For each represented mesh, the direct-light shader integrates projected solid
+angle over the visible side of every emitting face. It clips triangles at the
+receiver horizon and blends to area quadrature at small angular extents.
+This keeps an unobstructed cube's irradiance smooth across its faces and their
+triangle diagonals. Shadow samples select actual triangles in proportion to
+their integrated contributions and test visibility with the configured ray
+budget. When there are more meshes than rays, stratified power sampling selects
+the represented meshes. The surface resolve and probe cascade share this code.
+Emissive geometry is visible to camera
 and specular rays, but shadow, sky-visibility, and ordinary diffuse-cascade rays use
 the non-emissive occluder BVHs and pass through it. The visible flying light cubes
 therefore illuminate without casting artificial self-shadows; an emissive hit is
-transported only after a specular path explicitly reaches it. Cascade passes trace the
-active scene every rendered frame, evaluate exact finite intervals and world-texture
-emitter/sky visibility, and iterate diffuse bounce transport. The unchanged visual sky
+transported only after a specular path explicitly reaches it. Cascade passes trace
+finite intervals, evaluate emitter and sky visibility, and iterate diffuse bounce
+transport. They run on changes to the scene, emitters, anchor, or lighting settings.
+Jittered sampling retraces the probes each rendered frame. The visual sky
 gradient also acts as an infinite overhead emitter when a traced upward ray escapes
 the scene.
 
@@ -181,9 +217,9 @@ context; unfinished or stale work is rejected, and old GPU targets are retired o
 later frames instead of being destroyed in one seam frame. Production enables exact
 target-anchor surface preparation only when the emitter signature has remained stable
 for at least two frames and the camera is moving toward the selected seam. It
-prioritizes predicted-viewport/front-facing diffuse faces and spends at most 64K
-texels and eight new target allocations per moving frame; it spends no surface work
-while stationary. This content-driven policy handles static-light playground/hills
+selects front-facing diffuse surfaces visible from the predicted crossing position,
+including lateral movement. The limit is 64K texels and eight new target allocations
+per moving frame. This content-driven policy handles static-light playground/hills
 seams without baking colors which are already stale before promotion. The animated
 cave emitters consequently submit zero automatic surface-prewarm texels.
 
@@ -192,7 +228,7 @@ it is the forced animated-emitter benchmark path, with a deliberately smaller 16
 texel/one-allocation budget; it is not the production policy. The prepared
 emitter-buffer signature travels with the scene so a static destination is not
 falsely treated as a moving-light update. The newly active cascade traces in the
-promotion frame and every rendered frame afterward.
+promotion frame with the latest emitter state.
 
 At a promoted adjacent anchor, a compatible carried face texture is used only as
 storage. Every texel that can contribute to the arrival frame is synchronously
@@ -219,14 +255,18 @@ while minification uses mipmaps for stable oblique views.
 
 Moving-player shadows do not duplicate that filtered color cache. Each affected
 diffuse face lazily owns a persistent single-channel R8 multiplier mask, initialized
-to white; the renderer updates or clears only the union of the current and previous
+to white. With one player under sky lighting, the renderer projects the player's
+bounding cylinder along the sampled sky rays to limit the mask update. The shader
+still tests the exact player mesh within that rectangle. For moving players,
+the renderer updates or clears only the union of the current and previous
 player footprints and composites the mask over the stable color lightmap at draw time.
 An RGBA attachment is only a compatibility fallback when a driver rejects an R8 color
 target--the normal update path never copies the stable RGBA lightmap. Consequently the
 base texture keeps its nearest magnification and trilinear/anisotropic minification,
 while the independent mask uses nearest magnification and linear minification.
-Temporal history is a third, separate target allocated only when temporal accumulation
-is actually enabled; it is not reused as dynamic-shadow scratch storage.
+Temporal accumulation uses a separate target for jittered diffuse samples with
+a history length greater than one. A full-face resolve blends history only when
+the previous full-resolution coverage, scene, emitters, and paint match.
 
 Explicitly reflective, camera-facing faces remain full-resolved at their world texel
 centres each time the camera, emitter, scene, paint, or player signature changes. They
@@ -237,14 +277,16 @@ diffuse budget, or reuse partially updated coarse mips that could preserve stale
 highlights.
 
 Lighting work decays with continuous world distance without changing the authored
-world-texel grid. The shared cascade remains a live every-frame pass. Projected texel
+world-texel grid. Projected texel
 density selects L0-L3 for animated diffuse receivers, while nearby regions touched by
 moving dynamic meshes are refreshed
-immediately. Across the transition to the lighting radius, the presented contribution
-blends continuously toward ambient and new far face targets are allocated/resolved
-through a bounded queue. Re-anchoring the finite trace window preserves its overlapping
-world-space probe phase and face caches; texels at the finite outer coverage edge may
-still enter the normal fade. Outside the radius the normal ambient/fog path remains.
+immediately. The raster mesh pass integrates the unoccluded sky on each face using
+the close solver's diffuse samples, material albedo, ambient term and tone mapping.
+Detailed shadows, local light and bounce blend into that base per fragment as the
+surface approaches the lighting radius. Both passes apply fog at the same distance
+from the eye. New far face targets are allocated and resolved through a bounded
+queue. Re-anchoring the finite trace window preserves its overlapping world-space
+probe phase and face caches.
 Indirect samples also fade at the shared probe volume boundary rather than clamping
 out-of-volume surfaces to its outer probes. Probe density, cascade iterations,
 direct-shadow and indirect sample counts, temporal history, lighting radius, jitter,
@@ -259,8 +301,8 @@ The exhaustive lighting regressions also contain a renderer-independent determin
 CPU path tracer. It follows complete scene paths for fixed world-surface texels and
 compares their converged display values with the RC-resolved textures. Playground
 samples cover varied sky/emitter exposure; cave samples cover direct emission,
-occluded/indirect transport, ceiling diffuse transport, and a camera-aligned mirror
-path. Separate route tests cross axes, corners, and chunk seams in different
+occluded/indirect transport, ceiling diffuse transport, and mirror rays hitting an
+emitter and adjacent light and dark floor texels. Separate route tests cross axes, corners, and chunk seams in different
 subdivisions and headings, then require exact final images, visible surface state,
 sampler state, and hard cache-state consistency against fresh-session references. A
 partial cache may legitimately retain different invalid offscreen backing after a
@@ -272,8 +314,6 @@ mismatches. A continuous-motion matrix additionally crosses
 the origin and both adjacent 16 m seams forward and backward, turns in place, walks
 the quality-fade boundary, and repeats at million-chunk coordinates while measuring
 fixed world-texel and whole-face deltas on every frame.
-The final cave RC-to-independent-path-tracer comparison had a maximum absolute error
-of `0.0185`.
 
 For interactive comparisons, `P` switches to a deterministic full-frame GPU path
 tracer at the current native render resolution. Its static BVH covers the complete
@@ -289,21 +329,12 @@ buffer; they are not currently participants in the path integral.
 
 The command-line performance regressions are:
 
-- `ol_tests --hills-render-benchmark`: streamed hills boundaries, edge paths, and
-  lighting submissions at several visual radii. On the reference machine, automatic
-  stable-emitter target-surface preparation produced a 7.323 ms moving-seam average,
-  9.752 ms p95, and 12.242 ms maximum. The steady radius-20 lighting case took
-  3.082 ms total, including 0.270 ms of lighting overhead. These figures characterize
-  that machine/build rather than setting a universal FPS guarantee.
+- `ol_tests --hills-render-benchmark` covers streamed hills boundaries, edge paths,
+  and lighting submissions at several visual radii.
 - `ol_tests --cave-render-benchmark`: three animated-emitter views compared with a
   conservative legacy invalidation baseline, including submitted diffuse texels,
   static rebuilds, common-state cache reuse, and isolated bright reflection
-  components. `--cave-render-benchmark-hd` runs the same workload at 1920x1080. The
-  final reference-machine dynamic-path measurements were 7.514 ms average/13.598 ms
-  p95/14.060 ms maximum versus 20.288 ms legacy at 960x540, and 9.019 ms
-  average/17.084 ms p95/17.943 ms maximum versus 20.208 ms legacy at 1920x1080.
-  Common state averaged 4.00 updates, 38.92 cache hits, and 5.00 SSBO binds per frame
-  in that run; these are comparative measurements, not a cross-machine guarantee.
+  components. `--cave-render-benchmark-hd` runs the same workload at 1920x1080.
 - `ol_tests --cave-motion-benchmark`: a fixed-step 960x540 walking route beginning
   at the reported south-wall pose, followed by a legal z=16 seam crossing and
   return. It times 180 synchronized stationary frames, every named motion phase,
@@ -318,11 +349,8 @@ The command-line performance regressions are:
   texels plus the eliminated counterfactual full-face RGBA copy, while `draw` reports
   candidate, origin-gated, and unresolved faces. `--cave-motion-benchmark-hd`
   exercises the same code, route, and assertions at 1920x1080. Both modes keep
-  stationary and moving buckets separate so a high idle FPS cannot hide walking
-  hitches, and walking is the primary acceptance bucket. Production walking measured
-  12.438 ms average/13.930 ms p95/18.968 ms p99/19.386 ms maximum at 960x540 and
-  14.954/16.966/19.019/22.806 ms respectively at 1920x1080; the HD stationary p99
-  was 17.031 ms. Forced animated-emitter prewarm was slower and remains default-off.
+  stationary and moving buckets separate. The [README](../README.md#tests) records
+  the before-and-after measurements for the production walking route.
 
 Material layers can override color and independently add colored emission strength
 or reflectivity. Emission and reflectivity are resolved per mesh, so materially
@@ -380,7 +408,7 @@ still useful for good prediction, but the server remains the source of truth.
 ## Steamworks Path
 
 `engine/net.cpp` has a null/offline implementation by default and a Steamworks path
-behind `OL_USE_STEAMWORKS`. The current Steam path initializes Steam, creates/joins
-lobbies, tracks lobby ownership, and defines packet types for the authoritative
-snapshot/input model. The packet application is intentionally thin until the gameplay
-state that must persist is less volatile.
+behind `OL_USE_STEAMWORKS`. It creates and joins lobbies, tracks ownership and exchanges
+dimension-relative player poses. The host applies Structure-X actions and publishes
+the resulting cube, inventory and puzzle state. Joining players receive the saved
+paint for each dimension before they finish restoring the session.

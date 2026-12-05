@@ -1,24 +1,38 @@
 #include "demo/demo.h"
 #include "demo/menu.h"
+#include "demo/hub.h"
+#include "demo/structure_x_puzzles.h"
+#include "demo/school_worlds.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <thread>
 
 namespace ol {
 
-static void record_current_world_state(DemoApp* app);
-static void save_profile(DemoApp* app);
+static bool network_guest(const DemoApp* app) {
+    return app->net.mode == net_client && app->net.in_lobby && !app->net.lobby_owner;
+}
+
+static PlayerEntity* local_player(DemoApp* app, Dimension* dim);
+static void remove_remote_player(Dimension* dim, u32 player_id);
 static CameraView make_player_camera_view(DemoApp* app, Dimension* dim, const PlayerEntity* player);
-static bool sync_session_from_network(DemoApp* app, Dimension* dim, PlayerEntity* player);
-static bool update_network_state(DemoApp* app, Dimension* dim, PlayerEntity* player);
+static bool sync_session_from_network(DemoApp* app);
+bool demo_request_structure_action(DemoApp* app, int level, const std::string& action) {
+    if (!network_guest(app))
+        return false;
+    net_send_structure_message(&app->net, app->net.host_peer_id, net_packet_structure_action, level, action);
+    return true;
+}
 
 static void add_text_char(char* text, size_t cap, int c) {
     if (c < 32 || c > 126) return;
@@ -76,6 +90,7 @@ static void update_previous_key(DemoApp* app, int key) {
 }
 
 static void capture_frame_input(DemoApp* app) {
+    ++app->input_frame;
     std::array<bool, 512> queued_keys{};
     for (int key = GetKeyPressed(); key != 0; key = GetKeyPressed()) {
         if (key_in_history_range(key)) queued_keys[static_cast<u32>(key)] = true;
@@ -96,6 +111,7 @@ static void capture_frame_input(DemoApp* app) {
     input.plus_pressed = frame_key_pressed(app, KEY_EQUAL, queued_keys) || frame_key_pressed(app, KEY_KP_ADD, queued_keys);
     input.minus_pressed = frame_key_pressed(app, KEY_MINUS, queued_keys) || frame_key_pressed(app, KEY_KP_SUBTRACT, queued_keys);
     input.f3_pressed = frame_key_pressed(app, KEY_F3, queued_keys);
+    input.f5_pressed = frame_key_pressed(app, KEY_F5, queued_keys);
     input.p_pressed = frame_key_pressed(app, KEY_P, queued_keys);
     input.f11_pressed = frame_key_pressed(app, KEY_F11, queued_keys);
     input.r_pressed = frame_key_pressed(app, KEY_R, queued_keys);
@@ -117,16 +133,25 @@ static constexpr const char* world_playground_name = "playground";
 static constexpr const char* world_hills_name = "hills";
 static constexpr const char* world_cave_name = "cave";
 static constexpr const char* world_choices[] = {
-    world_playground_name,
-    world_hills_name,
-    world_cave_name,
+    "hub", "Structure-X", world_playground_name, world_hills_name, world_cave_name, "school-flat207", "school-hub", "school-well", "school-white", "school-isle",
 };
 static constexpr u32 world_choice_count = static_cast<u32>(sizeof(world_choices) / sizeof(world_choices[0]));
 
 static const char* canonical_world_name(const char* name) {
-    if (name && std::strcmp(name, world_hills_name) == 0) return world_hills_name;
-    if (name && std::strcmp(name, world_cave_name) == 0) return world_cave_name;
+    for (const char* choice : world_choices) if (name && std::strcmp(name, choice) == 0) return choice;
+    if (name && std::strcmp(name, "structure-x") == 0) return "Structure-X";
     return world_playground_name;
+}
+
+static bool uses_linked_layout(const char* name) {
+    const char* world = canonical_world_name(name);
+    return std::strcmp(world, world_playground_name) != 0 && std::strcmp(world, world_hills_name) != 0 &&
+           std::strcmp(world, world_cave_name) != 0;
+}
+
+static bool same_world_layout(const char* a, const char* b) {
+    return std::strcmp(canonical_world_name(a), canonical_world_name(b)) == 0 ||
+           (uses_linked_layout(a) && uses_linked_layout(b));
 }
 
 static bool is_landscape_world(const char* name) {
@@ -236,11 +261,8 @@ static void set_dimension_render_radius(DemoApp* app, Dimension* dim, int radius
 
     dim->render_radius_chunks = clamped;
     dim->quality_render_radius_chunks = static_cast<i32>(fminf(
-        static_cast<float>(default_quality_radius_for_world(app->world_name)),
+        static_cast<float>(default_quality_radius_for_world(dim->name)),
         static_cast<float>(dim->render_radius_chunks)));
-    if (app->landscape_streaming) {
-        app->landscape_stream_center_valid = false;
-    }
     if (persist) {
         app->profile.render_radius_chunks = clamped;
         mark_profile_dirty(app);
@@ -376,7 +398,7 @@ static const SavedPlayerState* find_saved_player(const SavedSessionState* sessio
 
 static bool saved_player_state_equal(const SavedPlayerState& a, const SavedPlayerState& b) {
     return a.valid == b.valid &&
-        a.peer_id == b.peer_id &&
+        a.peer_id == b.peer_id && a.dimension_id == b.dimension_id &&
         std::strcmp(a.name, b.name) == 0 &&
         ColorToInt(a.color) == ColorToInt(b.color) &&
         chunk_equal(a.chunk, b.chunk) &&
@@ -437,11 +459,12 @@ static void decode_text_token(const char* token, char* dst, size_t dst_cap) {
     dst[out] = 0;
 }
 
-static void load_profile(DemoApp* app) {
+void demo_load_profile(DemoApp* app) {
     app->profile = DemoProfile{};
 
     std::FILE* file = std::fopen("ol_state.txt", "r");
     if (!file) {
+        copy_world_name(app->profile.world_name, sizeof(app->profile.world_name), "hub");
         copy_text(app->player_name, sizeof(app->player_name), app->profile.player_name);
         copy_text(app->session_name, sizeof(app->session_name), app->profile.session_name);
         copy_world_name(app->world_name, sizeof(app->world_name), app->profile.world_name);
@@ -528,6 +551,8 @@ static void load_profile(DemoApp* app) {
             if (current) {
                 copy_world_name(current->world_name, sizeof(current->world_name), world[0] ? world : world_playground_name);
             }
+        } else if (std::strcmp(cmd, "sx") == 0 && current) {
+            if (const char* payload = std::strtok(nullptr, " \t\r\n")) current->structure_progress += payload;
         } else if (std::strcmp(cmd, "end") == 0) {
             current = nullptr;
         } else if (std::strcmp(cmd, "px") == 0 && current) {
@@ -572,6 +597,7 @@ static void load_profile(DemoApp* app) {
                 pixel.chunk = old_center.chunk;
                 pixel.local = old_center.local;
             }
+            if (const char* id = std::strtok(nullptr, " \t\r\n")) pixel.dimension_id = static_cast<u32>(std::atoi(id));
             current->painted_pixels.push_back(pixel);
         } else if (std::strcmp(cmd, "p") == 0 && current) {
             const char* peer = std::strtok(nullptr, " \t\r\n");
@@ -606,6 +632,7 @@ static void load_profile(DemoApp* app) {
                 static_cast<unsigned char>(clampf(static_cast<float>(std::atoi(cb)), 0.0f, 255.0f)),
                 255
             };
+            if (const char* id = std::strtok(nullptr, " \t\r\n")) state.dimension_id = static_cast<u32>(std::atoi(id));
             decode_text_token(name, state.name, sizeof(state.name));
             upsert_player_state(current, state);
         }
@@ -678,6 +705,8 @@ static bool write_profile_snapshot(const DemoProfile& profile) {
         char encoded_world[128]{};
         encode_text_token(session.world_name[0] ? session.world_name : world_playground_name, encoded_world, sizeof(encoded_world));
         std::fprintf(file, "begin %s %s\n", encoded, encoded_world);
+        for (size_t pos = 0; pos < session.structure_progress.size(); pos += 128)
+            std::fprintf(file, "sx %.128s\n", session.structure_progress.c_str() + pos);
         for (u32 p = 0; p < session.player_count; ++p) {
             const SavedPlayerState& player = session.players[p];
             if (!player.valid) continue;
@@ -685,7 +714,7 @@ static bool write_profile_snapshot(const DemoProfile& profile) {
             encode_text_token(player.name, encoded_name, sizeof(encoded_name));
             std::fprintf(
                 file,
-                "p %llu %d %d %d %.6f %.6f %.6f %.6f %.6f %.6f %.6f %u %u %u %s\n",
+                "p %llu %d %d %d %.6f %.6f %.6f %.6f %.6f %.6f %.6f %u %u %u %s %u\n",
                 static_cast<unsigned long long>(player.peer_id),
                 player.chunk.x,
                 player.chunk.y,
@@ -700,12 +729,12 @@ static bool write_profile_snapshot(const DemoProfile& profile) {
                 static_cast<unsigned>(player.color.r),
                 static_cast<unsigned>(player.color.g),
                 static_cast<unsigned>(player.color.b),
-                encoded_name);
+                encoded_name, player.dimension_id);
         }
         for (const SavedPaintPixel& pixel : session.painted_pixels) {
             std::fprintf(
                 file,
-                "px %d %d %d %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %u %u %u %.6f %.6f %.6f %.6f %u %d %d %u\n",
+                "px %d %d %d %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %.6f %u %u %u %.6f %.6f %.6f %.6f %u %d %d %u %u\n",
                 pixel.chunk.x, pixel.chunk.y, pixel.chunk.z,
                 pixel.local.x, pixel.local.y, pixel.local.z,
                 pixel.normal.x, pixel.normal.y, pixel.normal.z,
@@ -715,7 +744,7 @@ static bool write_profile_snapshot(const DemoProfile& profile) {
                 static_cast<unsigned>(pixel.color.b),
                 pixel.quad_offset.x, pixel.quad_offset.y,
                 pixel.quad_half_size.x, pixel.quad_half_size.y,
-                pixel.sprite_id, pixel.sprite_pixel_x, pixel.sprite_pixel_y, pixel.mesh_id);
+                pixel.sprite_id, pixel.sprite_pixel_x, pixel.sprite_pixel_y, pixel.mesh_id, pixel.dimension_id);
         }
         std::fprintf(file, "end\n");
     }
@@ -818,7 +847,7 @@ static void queue_profile_save(DemoApp* app) {
     ++app->debug_profile_autosaves_queued;
 }
 
-static void save_profile(DemoApp* app) {
+void demo_save_profile(DemoApp* app) {
     if (!app) return;
     sync_profile_from_app(app);
     flush_profile_save_worker(app);
@@ -899,11 +928,18 @@ static float landscape_tile_height(float x, float z, float chunk_size) {
 }
 
 static WorldPos default_player_spawn(const DemoApp* app, u32 dimension_id, float chunk_size) {
-    if (app && is_landscape_world(app->world_name)) {
+    if (app && app->linked_worlds) {
+        for (size_t i = 0; i < app->structure_dimensions.size(); ++i)
+            if (app->structure_dimensions[i] == dimension_id) return demo_pos(dimension_id, structure_x_spawn(static_cast<int>(i)), chunk_size);
+        for (size_t i = 0; i < app->school_dimensions.size(); ++i)
+            if (app->school_dimensions[i] == dimension_id) return demo_pos(dimension_id, school_world_spawn(static_cast<int>(i)), chunk_size);
+        if (app->hub_dimension == dimension_id) return demo_pos(dimension_id, {0, 0.05f, 2}, chunk_size);
+    }
+    if (app && dimension_id == app->hills_dimension) {
         const float y = landscape_tile_height(0.0f, 8.0f, chunk_size) + 0.08f;
         return demo_pos(dimension_id, {0.0f, y, 8.0f}, chunk_size);
     }
-    if (app && is_cave_world(app->world_name)) {
+    if (app && dimension_id == app->cave_dimension) {
         return demo_pos(dimension_id, {8.0f, 0.0f, 27.0f}, chunk_size);
     }
     return demo_pos(dimension_id, {0.0f, 0.0f, 8.0f}, chunk_size);
@@ -1037,37 +1073,13 @@ static void reset_cave_animation(DemoApp* app) {
 
 static void clear_streamed_chunk_records(DemoApp* app) {
     app->streamed_chunks.clear();
-    app->streamed_chunks.reserve(512);
+    app->free_streamed_slots.clear();
+    app->pending_chunk_loads.clear();
+    app->pending_chunk_unloads.clear();
     app->landscape_stream_center_valid = false;
+    app->landscape_bulk_resize = false;
     app->debug_landscape_chunks_loaded = 0;
     app->debug_landscape_chunks_unloaded = 0;
-}
-
-static bool streamed_chunk_matches(const StreamedWorldChunk& chunk, ChunkCoord coord) {
-    return chunk.valid && chunk.coord.x == coord.x && chunk.coord.z == coord.z;
-}
-
-static StreamedWorldChunk* find_streamed_chunk(DemoApp* app, ChunkCoord coord) {
-    for (StreamedWorldChunk& chunk : app->streamed_chunks) {
-        if (streamed_chunk_matches(chunk, coord)) return &chunk;
-    }
-    return nullptr;
-}
-
-static StreamedWorldChunk* acquire_streamed_chunk_record(DemoApp* app, ChunkCoord coord) {
-    if (StreamedWorldChunk* existing = find_streamed_chunk(app, coord)) return existing;
-    for (StreamedWorldChunk& chunk : app->streamed_chunks) {
-        if (chunk.valid) continue;
-        chunk = StreamedWorldChunk{};
-        chunk.valid = true;
-        chunk.coord = coord;
-        return &chunk;
-    }
-    app->streamed_chunks.push_back(StreamedWorldChunk{});
-    StreamedWorldChunk& chunk = app->streamed_chunks.back();
-    chunk.valid = true;
-    chunk.coord = coord;
-    return &chunk;
 }
 
 static void record_streamed_mesh(StreamedWorldChunk* chunk, u32 mesh_id) {
@@ -1078,6 +1090,26 @@ static void record_streamed_mesh(StreamedWorldChunk* chunk, u32 mesh_id) {
 static void record_streamed_box(StreamedWorldChunk* chunk, u32 box_id) {
     if (!chunk || !id_valid(box_id) || chunk->box_count >= max_streamed_chunk_boxes) return;
     chunk->boxes[chunk->box_count++] = box_id;
+}
+
+static void add_streamed_collider(Dimension* dim, StreamedWorldChunk* chunk, WorldPos pos, Vector3 half, Color color) {
+    BoxCollider box{};
+    box.pos = pos;
+    box.half = half;
+    box.color = color;
+    record_streamed_box(chunk, physics_add_box(&dim->physics, box));
+}
+
+static void load_resident_chunk_colliders(Dimension* dim, StreamedWorldChunk* chunk) {
+    // The hills generator emits axis-aligned boxes. Promoting a resident chunk
+    // to the physics radius must preserve the mesh IDs used by paint and lighting.
+    for (u32 i = 0; i < chunk->mesh_count; ++i) {
+        const MeshInstance* mesh = arena_get(&dim->meshes, chunk->meshes[i]);
+        if (!mesh) continue;
+        const Vector3 half = {mesh->se3.m0 * 0.5f, mesh->se3.m5 * 0.5f, mesh->se3.m10 * 0.5f};
+        add_streamed_collider(dim, chunk, mesh->origin, half, mesh->color);
+    }
+    chunk->colliders_loaded = true;
 }
 
 static void unload_streamed_chunk_colliders(Dimension* dim, StreamedWorldChunk* chunk) {
@@ -1109,26 +1141,27 @@ static Color landscape_ground_color(float height, float noise) {
     return {r, g, b, 255};
 }
 
-static void add_streamed_box(DemoApp* app, Dimension* dim, StreamedWorldChunk* chunk, const char* name, Vector3 center, Vector3 size, Color color, bool collider, bool lit, bool draw_edges) {
+enum HouseEdgeGroup : u8 {
+    house_floor_bottom = 1,
+    house_roof_top = 2,
+    house_left_corners = 4,
+    house_right_corners = 8,
+};
+
+static void add_streamed_box(DemoApp* app, Dimension* dim, StreamedWorldChunk* chunk, const char* name, Vector3 center, Vector3 size, Color color, bool collider, u32 texture_id = invalid_id, u8 edge_groups = 0) {
     if (!app || !dim || !chunk) return;
 
     const u32 mesh_id = add_visual_box(dim, app->dimension_id, app->landscape_cube_geom, name, center, size, color);
     if (MeshInstance* mesh = arena_get(&dim->meshes, mesh_id)) {
-        mesh->lit = lit;
-        mesh->draw_edges = draw_edges;
-        if (std::strstr(name, "terrain")) mesh->texture_id = render_texture_grass;
-        else if (std::strstr(name, "roof")) mesh->texture_id = render_texture_roof;
-        else if (std::strstr(name, "wall") || std::strstr(name, "floor")) mesh->texture_id = render_texture_stone;
-        else mesh->texture_id = render_texture_grid;
+        mesh->draw_edges = edge_groups != 0;
+        mesh->edge_groups = edge_groups;
+        mesh->texture_id = texture_id;
     }
     record_streamed_mesh(chunk, mesh_id);
 
-    if (!collider) return;
-    BoxCollider box{};
-    box.pos = demo_pos(app->dimension_id, center, dim->chunk_size_m);
-    box.half = size * 0.5f;
-    box.color = color;
-    record_streamed_box(chunk, physics_add_box(&dim->physics, box));
+    if (collider) {
+        add_streamed_collider(dim, chunk, demo_pos(app->dimension_id, center, dim->chunk_size_m), size * 0.5f, color);
+    }
 }
 
 static void add_landscape_building(DemoApp* app, Dimension* dim, StreamedWorldChunk* chunk, ChunkCoord coord, bool collider) {
@@ -1138,37 +1171,40 @@ static void add_landscape_building(DemoApp* app, Dimension* dim, StreamedWorldCh
     const float base_y = landscape_tile_height(base_x, base_z, chunk_size) + 0.08f;
     const u32 variant = hash_coords(coord.x, coord.z, 221) % 3u;
 
-    const Color wall = variant == 0 ? Color{164, 156, 128, 255} : (variant == 1 ? Color{122, 145, 164, 255} : Color{151, 126, 160, 255});
-    const Color roof = variant == 0 ? Color{93, 103, 118, 255} : (variant == 1 ? Color{92, 87, 104, 255} : Color{116, 90, 96, 255});
-    const Color floor = {132, 120, 94, 255};
+    constexpr Color wall_tints[] = {{255, 245, 228, 255}, {218, 240, 251, 255}, {251, 232, 222, 255}};
+    constexpr Color roof_tints[] = {{239, 245, 249, 255}, {213, 234, 236, 255}, {246, 225, 207, 255}};
+    const Color wall = wall_tints[variant];
+    const Color roof = roof_tints[variant];
+    const Color timber = {155, 118, 83, 255};
+    const Color floor = {171, 164, 149, 255};
 
-    add_streamed_box(app, dim, chunk, "hill house floor", {base_x, base_y - 0.10f, base_z}, {8.4f, 0.32f, 8.4f}, floor, collider, true, true);
-    add_streamed_box(app, dim, chunk, "hill house back wall", {base_x, base_y + 1.45f, base_z - 4.05f}, {7.70f, 2.9f, 0.35f}, wall, collider, true, true);
-    add_streamed_box(app, dim, chunk, "hill house left wall", {base_x - 4.05f, base_y + 1.45f, base_z}, {0.35f, 2.9f, 8.4f}, wall, collider, true, true);
-    add_streamed_box(app, dim, chunk, "hill house right wall", {base_x + 4.05f, base_y + 1.45f, base_z}, {0.35f, 2.9f, 8.4f}, wall, collider, true, true);
-    add_streamed_box(app, dim, chunk, "hill house front left", {base_x - 2.6625f, base_y + 1.45f, base_z + 4.05f}, {2.425f, 2.9f, 0.35f}, wall, collider, true, true);
-    add_streamed_box(app, dim, chunk, "hill house front right", {base_x + 2.6625f, base_y + 1.45f, base_z + 4.05f}, {2.425f, 2.9f, 0.35f}, wall, collider, true, true);
-    add_streamed_box(app, dim, chunk, "hill house lintel", {base_x, base_y + 2.55f, base_z + 4.05f}, {2.9f, 0.70f, 0.35f}, wall, collider, true, true);
-    add_streamed_box(app, dim, chunk, "hill house roof", {base_x, base_y + 3.10f, base_z}, {8.9f, 0.45f, 8.9f}, roof, collider, true, true);
+    add_streamed_box(app, dim, chunk, "hill house floor", {base_x, base_y - 0.10f, base_z}, {8.4f, 0.32f, 8.4f}, floor, collider, render_texture_stone, house_floor_bottom);
+    add_streamed_box(app, dim, chunk, "hill house back wall", {base_x, base_y + 1.45f, base_z - 4.05f}, {7.75f, 2.9f, 0.35f}, wall, collider, render_texture_stone);
+    add_streamed_box(app, dim, chunk, "hill house left wall", {base_x - 4.05f, base_y + 1.45f, base_z}, {0.35f, 2.9f, 8.45f}, wall, collider, render_texture_stone, house_left_corners);
+    add_streamed_box(app, dim, chunk, "hill house right wall", {base_x + 4.05f, base_y + 1.45f, base_z}, {0.35f, 2.9f, 8.45f}, wall, collider, render_texture_stone, house_right_corners);
+    add_streamed_box(app, dim, chunk, "hill house front left", {base_x - 2.6625f, base_y + 1.45f, base_z + 4.05f}, {2.425f, 2.9f, 0.35f}, wall, collider, render_texture_stone);
+    add_streamed_box(app, dim, chunk, "hill house front right", {base_x + 2.6625f, base_y + 1.45f, base_z + 4.05f}, {2.425f, 2.9f, 0.35f}, wall, collider, render_texture_stone);
+    add_streamed_box(app, dim, chunk, "hill house lintel", {base_x, base_y + 2.55f, base_z + 4.05f}, {2.9f, 0.70f, 0.35f}, timber, collider);
+    add_streamed_box(app, dim, chunk, "hill house roof", {base_x, base_y + 3.10f, base_z}, {8.9f, 0.45f, 8.9f}, roof, collider, render_texture_roof, house_roof_top);
 
     if (variant == 0) {
-        add_streamed_box(app, dim, chunk, "interior table", {base_x - 1.2f, base_y + 0.45f, base_z - 0.8f}, {2.3f, 0.55f, 1.2f}, {112, 82, 58, 255}, collider, true, true);
-        add_streamed_box(app, dim, chunk, "interior shelf", {base_x + 3.05f, base_y + 1.0f, base_z - 1.8f}, {0.45f, 1.8f, 3.0f}, {92, 72, 56, 255}, collider, true, true);
-        add_streamed_box(app, dim, chunk, "interior crate", {base_x + 1.5f, base_y + 0.35f, base_z + 1.8f}, {0.9f, 0.7f, 0.9f}, {154, 111, 67, 255}, collider, true, true);
+        add_streamed_box(app, dim, chunk, "interior table", {base_x - 1.2f, base_y + 0.45f, base_z - 0.8f}, {2.3f, 0.55f, 1.2f}, {112, 82, 58, 255}, collider);
+        add_streamed_box(app, dim, chunk, "interior shelf", {base_x + 3.05f, base_y + 1.0f, base_z - 1.8f}, {0.45f, 1.8f, 3.0f}, {92, 72, 56, 255}, collider);
+        add_streamed_box(app, dim, chunk, "interior crate", {base_x + 1.5f, base_y + 0.35f, base_z + 1.8f}, {0.9f, 0.7f, 0.9f}, {154, 111, 67, 255}, collider);
     } else if (variant == 1) {
-        add_streamed_box(app, dim, chunk, "interior plinth", {base_x, base_y + 0.65f, base_z - 0.4f}, {1.2f, 1.1f, 1.2f}, {88, 116, 142, 255}, collider, true, true);
-        add_streamed_box(app, dim, chunk, "interior bench a", {base_x - 2.2f, base_y + 0.28f, base_z + 1.7f}, {2.6f, 0.35f, 0.7f}, {112, 96, 78, 255}, collider, true, true);
-        add_streamed_box(app, dim, chunk, "interior bench b", {base_x + 2.2f, base_y + 0.28f, base_z + 1.7f}, {2.6f, 0.35f, 0.7f}, {112, 96, 78, 255}, collider, true, true);
+        add_streamed_box(app, dim, chunk, "interior plinth", {base_x, base_y + 0.65f, base_z - 0.4f}, {1.2f, 1.1f, 1.2f}, {88, 116, 142, 255}, collider);
+        add_streamed_box(app, dim, chunk, "interior bench a", {base_x - 2.2f, base_y + 0.28f, base_z + 1.7f}, {2.6f, 0.35f, 0.7f}, {112, 96, 78, 255}, collider);
+        add_streamed_box(app, dim, chunk, "interior bench b", {base_x + 2.2f, base_y + 0.28f, base_z + 1.7f}, {2.6f, 0.35f, 0.7f}, {112, 96, 78, 255}, collider);
     } else {
-        add_streamed_box(app, dim, chunk, "interior pillar a", {base_x - 2.4f, base_y + 1.15f, base_z - 2.0f}, {0.45f, 2.3f, 0.45f}, {118, 96, 132, 255}, collider, true, true);
-        add_streamed_box(app, dim, chunk, "interior pillar b", {base_x + 2.4f, base_y + 1.15f, base_z - 2.0f}, {0.45f, 2.3f, 0.45f}, {118, 96, 132, 255}, collider, true, true);
-        add_streamed_box(app, dim, chunk, "interior low wall", {base_x, base_y + 0.45f, base_z + 0.7f}, {3.4f, 0.75f, 0.45f}, {102, 84, 118, 255}, collider, true, true);
+        add_streamed_box(app, dim, chunk, "interior pillar a", {base_x - 2.4f, base_y + 1.15f, base_z - 2.0f}, {0.45f, 2.3f, 0.45f}, {118, 96, 132, 255}, collider);
+        add_streamed_box(app, dim, chunk, "interior pillar b", {base_x + 2.4f, base_y + 1.15f, base_z - 2.0f}, {0.45f, 2.3f, 0.45f}, {118, 96, 132, 255}, collider);
+        add_streamed_box(app, dim, chunk, "interior low wall", {base_x, base_y + 0.45f, base_z + 0.7f}, {3.4f, 0.75f, 0.45f}, {102, 84, 118, 255}, collider);
     }
 }
 
-static void generate_landscape_chunk(DemoApp* app, Dimension* dim, ChunkCoord coord, bool collidable) {
-    StreamedWorldChunk* chunk = acquire_streamed_chunk_record(app, coord);
-    if (!chunk || chunk->mesh_count > 0 || chunk->box_count > 0) return;
+static void generate_landscape_chunk(DemoApp* app, Dimension* dim, StreamedWorldChunk* chunk, ChunkCoord coord, bool collidable) {
+    chunk->valid = true;
+    chunk->coord = coord;
     chunk->colliders_loaded = collidable;
 
     const float chunk_size = dim->chunk_size_m;
@@ -1192,9 +1228,7 @@ static void generate_landscape_chunk(DemoApp* app, Dimension* dim, ChunkCoord co
                 {cx, terrain_bottom + h * 0.5f, cz},
                 {tile + 0.08f, h, tile + 0.08f},
                 landscape_ground_color(top, n),
-                collidable,
-                true,
-                false);
+                collidable, render_texture_grass);
         }
     }
 
@@ -1209,82 +1243,119 @@ static void generate_landscape_chunk(DemoApp* app, Dimension* dim, ChunkCoord co
     }
 }
 
-static void ensure_landscape_chunks_around(DemoApp* app, Dimension* dim, WorldPos center) {
-    if (!app || !dim || !app->landscape_streaming) return;
-    const bool initial_fill = !app->landscape_stream_center_valid;
-    app->landscape_stream_center_valid = true;
-    app->landscape_stream_center = center.chunk;
-    app->debug_landscape_chunks_loaded = 0;
-    app->debug_landscape_chunks_unloaded = 0;
-
-    const i32 radius = dim->render_radius_chunks + 1;
+static void plan_landscape_streaming(DemoApp* app, ChunkCoord center, i32 radius) {
+    app->pending_chunk_loads.clear();
+    app->pending_chunk_unloads.clear();
     const i32 keep_radius = radius + 1;
-    constexpr i32 landscape_collider_radius_chunks = 3;
-    const i32 collider_radius = radius < landscape_collider_radius_chunks ? radius : landscape_collider_radius_chunks;
+    const i32 collider_radius = std::min(radius, 3);
     const i32 collider_radius_sq = collider_radius * collider_radius;
-    const i32 cx = center.chunk.x;
-    const i32 cz = center.chunk.z;
     const i32 keep_diameter = keep_radius * 2 + 1;
-    const u32 reserve_count = static_cast<u32>(keep_diameter * keep_diameter);
-    if (app->streamed_chunks.capacity() < reserve_count) {
-        app->streamed_chunks.reserve(reserve_count);
-    }
+    app->streamed_chunks.reserve(keep_diameter * keep_diameter);
 
-    constexpr u32 streamed_chunk_commit_budget = 2;
-    const u32 unload_budget = initial_fill ? std::numeric_limits<u32>::max() : streamed_chunk_commit_budget;
-    for (StreamedWorldChunk& chunk : app->streamed_chunks) {
+    const i32 diameter = radius * 2 + 1;
+    std::vector<u32> resident(diameter * diameter, invalid_id);
+    for (u32 slot = 0; slot < app->streamed_chunks.size(); ++slot) {
+        const StreamedWorldChunk& chunk = app->streamed_chunks[slot];
         if (!chunk.valid) continue;
-        const i32 dx = chunk.coord.x - cx;
-        const i32 dz = chunk.coord.z - cz;
-        const i32 dist_sq = dx * dx + dz * dz;
-        if (dist_sq > keep_radius * keep_radius) {
-            if (app->debug_landscape_chunks_unloaded >= unload_budget) continue;
-            unload_streamed_chunk(dim, &chunk);
-            ++app->debug_landscape_chunks_unloaded;
-        } else if (dist_sq > collider_radius_sq && chunk.colliders_loaded) {
-            if (app->debug_landscape_chunks_unloaded >= unload_budget) continue;
-            unload_streamed_chunk_colliders(dim, &chunk);
-            ++app->debug_landscape_chunks_unloaded;
+        const i64 dx = static_cast<i64>(chunk.coord.x) - center.x;
+        const i64 dz = static_cast<i64>(chunk.coord.z) - center.z;
+        if (std::abs(dx) > keep_radius || std::abs(dz) > keep_radius ||
+            dx * dx + dz * dz > keep_radius * keep_radius) {
+            app->pending_chunk_unloads.push_back({slot, false});
+            continue;
+        }
+        const i64 distance_sq = dx * dx + dz * dz;
+        if (distance_sq > collider_radius_sq && chunk.colliders_loaded) {
+            app->pending_chunk_unloads.push_back({slot, true});
+        }
+        if (distance_sq <= radius * radius) {
+            resident[(dz + radius) * diameter + dx + radius] = slot;
         }
     }
 
-    struct PendingChunk {
-        ChunkCoord coord{};
-        i32 distance_sq = 0;
-        bool collidable = false;
-        bool rebuild = false;
-    };
-    std::vector<PendingChunk> pending{};
-    pending.reserve(static_cast<size_t>((radius * 2 + 1) * (radius * 2 + 1)));
     for (i32 dz = -radius; dz <= radius; ++dz) {
         for (i32 dx = -radius; dx <= radius; ++dx) {
             const i32 distance_sq = dx * dx + dz * dz;
             if (distance_sq > radius * radius) continue;
-            const ChunkCoord coord{cx + dx, 0, cz + dz};
+            const u32 slot = resident[(dz + radius) * diameter + dx + radius];
             const bool collidable = distance_sq <= collider_radius_sq;
-            StreamedWorldChunk* chunk = find_streamed_chunk(app, coord);
-            if (!chunk || (collidable && !chunk->colliders_loaded)) {
-                pending.push_back({coord, distance_sq, collidable, chunk != nullptr});
+            if (!id_valid(slot) || (collidable && !app->streamed_chunks[slot].colliders_loaded)) {
+                app->pending_chunk_loads.push_back({{center.x + dx, 0, center.z + dz}, distance_sq, collidable, slot});
             }
         }
     }
-    std::stable_sort(pending.begin(), pending.end(), [](const PendingChunk& a, const PendingChunk& b) {
+    // Pop requests from the back while retaining the original unload and nearest-first load order.
+    std::reverse(app->pending_chunk_unloads.begin(), app->pending_chunk_unloads.end());
+    std::sort(app->pending_chunk_loads.rbegin(), app->pending_chunk_loads.rend(), [](const LandscapeChunkLoad& a, const LandscapeChunkLoad& b) {
         if (a.collidable != b.collidable) return a.collidable;
         if (a.distance_sq != b.distance_sq) return a.distance_sq < b.distance_sq;
         if (a.coord.z != b.coord.z) return a.coord.z < b.coord.z;
         return a.coord.x < b.coord.x;
     });
-    const u32 load_budget = initial_fill ? std::numeric_limits<u32>::max() : streamed_chunk_commit_budget;
-    for (const PendingChunk& request : pending) {
-        if (app->debug_landscape_chunks_loaded >= load_budget) break;
-        if (request.rebuild) {
-            if (StreamedWorldChunk* chunk = find_streamed_chunk(app, request.coord)) {
-                unload_streamed_chunk(dim, chunk);
-            }
+}
+
+static void release_streamed_slot(DemoApp* app, Dimension* dim, u32 slot) {
+    unload_streamed_chunk(dim, &app->streamed_chunks[slot]);
+    app->free_streamed_slots.push_back(slot);
+    std::push_heap(app->free_streamed_slots.begin(), app->free_streamed_slots.end(), std::greater<u32>{});
+}
+
+static void ensure_landscape_chunks_around(DemoApp* app, Dimension* dim, WorldPos center) {
+    if (!app || !dim || !app->landscape_streaming) return;
+    app->debug_landscape_chunks_loaded = 0;
+    app->debug_landscape_chunks_unloaded = 0;
+    const bool initial_fill = !app->landscape_stream_center_valid;
+    const i32 radius = dim->render_radius_chunks + 1;
+    const bool radius_changed = app->landscape_stream_radius != radius;
+    if (initial_fill || radius_changed ||
+        app->landscape_stream_center.x != center.chunk.x || app->landscape_stream_center.z != center.chunk.z) {
+        plan_landscape_streaming(app, center.chunk, radius);
+        if (radius_changed) {
+            app->landscape_bulk_resize = !initial_fill &&
+                std::max(app->pending_chunk_loads.size(), app->pending_chunk_unloads.size()) > 1024;
         }
-        generate_landscape_chunk(app, dim, request.coord, request.collidable);
-        ++app->debug_landscape_chunks_loaded;
+        app->landscape_stream_radius = radius;
+        app->landscape_stream_center_valid = true;
     }
+    app->landscape_stream_center = center.chunk;
+
+    // A moving camera exposes a strip proportional to the disk diameter.
+    // A large slider change instead fills a whole disk. Spread its work over
+    // frames with a short CPU budget while keeping collision loads first.
+    const u32 walking_budget = std::max(2, (dim->render_radius_chunks + 15) / 16);
+    const u32 budget = initial_fill ? std::numeric_limits<u32>::max() :
+        (app->landscape_bulk_resize ? 64u : walking_budget);
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = app->landscape_bulk_resize ?
+        Clock::now() + std::chrono::microseconds(750) : Clock::time_point::max();
+    while (!app->pending_chunk_unloads.empty() && app->debug_landscape_chunks_unloaded < budget) {
+        const LandscapeChunkUnload request = app->pending_chunk_unloads.back();
+        app->pending_chunk_unloads.pop_back();
+        if (request.colliders_only) unload_streamed_chunk_colliders(dim, &app->streamed_chunks[request.slot]);
+        else release_streamed_slot(app, dim, request.slot);
+        ++app->debug_landscape_chunks_unloaded;
+        if (app->landscape_bulk_resize && Clock::now() >= deadline) break;
+    }
+    while (!app->pending_chunk_loads.empty() && app->debug_landscape_chunks_loaded < budget) {
+        const LandscapeChunkLoad request = app->pending_chunk_loads.back();
+        app->pending_chunk_loads.pop_back();
+        ++app->debug_landscape_chunks_loaded;
+        if (id_valid(request.existing_slot)) {
+            load_resident_chunk_colliders(dim, &app->streamed_chunks[request.existing_slot]);
+        } else {
+            StreamedWorldChunk* chunk;
+            if (app->free_streamed_slots.empty()) {
+                chunk = &app->streamed_chunks.emplace_back();
+            } else {
+                std::pop_heap(app->free_streamed_slots.begin(), app->free_streamed_slots.end(), std::greater<u32>{});
+                chunk = &app->streamed_chunks[app->free_streamed_slots.back()];
+                app->free_streamed_slots.pop_back();
+            }
+            generate_landscape_chunk(app, dim, chunk, request.coord, request.collidable);
+        }
+        if (app->landscape_bulk_resize && Clock::now() >= deadline) break;
+    }
+    if (app->pending_chunk_loads.empty() && app->pending_chunk_unloads.empty()) app->landscape_bulk_resize = false;
 }
 
 void demo_update_landscape_streaming(DemoApp* app, Dimension* dim, const PlayerEntity* player) {
@@ -1405,10 +1476,11 @@ static void add_contour_mesh(Dimension* dim, u32 dimension_id, MeshGeometry geom
 }
 
 static const SavedPlayerState* find_current_session_player_state(const DemoApp* app, u64 peer_id) {
+    if (network_guest(app)) return nullptr;
     const SavedSessionState* session = find_session(&app->profile, app->session_name);
     if (session) {
         const char* session_world = session->world_name[0] ? session->world_name : world_playground_name;
-        if (std::strcmp(canonical_world_name(session_world), canonical_world_name(app->world_name)) != 0) {
+        if (!same_world_layout(session_world,app->world_name)) {
             return nullptr;
         }
     }
@@ -1416,12 +1488,13 @@ static const SavedPlayerState* find_current_session_player_state(const DemoApp* 
 }
 
 static void restore_current_session_paint(DemoApp* app, Dimension* dim) {
-    if (!app || !dim) return;
+    if (!app || !dim || network_guest(app)) return;
     const SavedSessionState* session = find_session(&app->profile, app->session_name);
     if (!session) return;
     const char* session_world = session->world_name[0] ? session->world_name : world_playground_name;
-    if (std::strcmp(canonical_world_name(session_world), canonical_world_name(app->world_name)) != 0) return;
+    if (!same_world_layout(session_world,app->world_name)) return;
     for (const SavedPaintPixel& saved : session->painted_pixels) {
+        if (saved.dimension_id != app->dimension_id) continue;
         PaintedPixel pixel{};
         pixel.center = {app->dimension_id, saved.chunk, saved.local};
         pixel.normal = saved.normal;
@@ -1482,20 +1555,9 @@ static void respawn_player_at_default(DemoApp* app, Dimension* dim, PlayerEntity
     mark_profile_dirty(app);
 }
 
-static void apply_current_session_local_spawn(DemoApp* app, Dimension* dim, PlayerEntity* player) {
-    if (!app || !dim || !player) return;
-
-    const SavedPlayerState* saved = find_current_session_player_state(app, local_player_peer_id(app));
-    if (saved) {
-        apply_saved_player_state(dim, app->dimension_id, player, *saved, false);
-    } else {
-        respawn_player_at_default(app, dim, player);
-    }
-}
-
-static void add_local_player_to_generated_world(DemoApp* app, Dimension* dim) {
+static void add_local_player_to_generated_world(DemoApp* app, Dimension* dim, bool direct_start) {
     WorldPos local_spawn = default_player_spawn(app, app->dimension_id, dim->chunk_size_m);
-    const SavedPlayerState* saved_local = find_current_session_player_state(app, local_player_peer_id(app));
+    const SavedPlayerState* saved_local = direct_start ? nullptr : find_current_session_player_state(app, local_player_peer_id(app));
     if (saved_local) {
         local_spawn = saved_player_feet_pos(app->dimension_id, *saved_local);
         canonicalize(&local_spawn, dim->chunk_size_m);
@@ -1520,12 +1582,6 @@ static void add_local_player_to_generated_world(DemoApp* app, Dimension* dim) {
 }
 
 static void generate_playground_world(DemoApp* app) {
-    world_init(&app->world);
-    reset_remote_players(app);
-    clear_streamed_chunk_records(app);
-    reset_cave_animation(app);
-    app->landscape_streaming = false;
-    app->landscape_cube_geom = invalid_id;
     app->dimension_id = world_add_dimension(&app->world, "default", 16.0f, 64.0f);
     Dimension* dim = world_get_dimension(&app->world, app->dimension_id);
     dim->render_radius_chunks = 7;
@@ -1620,18 +1676,11 @@ static void generate_playground_world(DemoApp* app) {
         {120, 160, 255, 255},
         6.0f);
 
-    restore_current_session_paint(app, dim);
-    add_local_player_to_generated_world(app, dim);
 }
 
 static void generate_cave_world(DemoApp* app) {
-    world_init(&app->world);
-    reset_remote_players(app);
-    clear_streamed_chunk_records(app);
-    reset_cave_animation(app);
-    app->landscape_streaming = false;
-    app->landscape_cube_geom = invalid_id;
     app->dimension_id = world_add_dimension(&app->world, "cave", 16.0f, 64.0f);
+    app->cave_dimension = app->dimension_id;
     Dimension* dim = world_get_dimension(&app->world, app->dimension_id);
     if (!dim) return;
 
@@ -1757,19 +1806,15 @@ static void generate_cave_world(DemoApp* app) {
         app->cave_emissive_base_positions[2], {2.0f, 2.0f, 2.0f},
         {190, 90, 255, 255}, 7.0f);
 
-    restore_current_session_paint(app, dim);
-    add_local_player_to_generated_world(app, dim);
 }
 
 static void generate_hills_world(DemoApp* app) {
-    world_init(&app->world);
-    reset_remote_players(app);
-    clear_streamed_chunk_records(app);
-    reset_cave_animation(app);
     app->landscape_streaming = true;
     app->dimension_id = world_add_dimension(&app->world, "hills", 16.0f, 64.0f);
+    app->hills_dimension = app->dimension_id;
     Dimension* dim = world_get_dimension(&app->world, app->dimension_id);
     if (!dim) return;
+    dim->portal_meshes_immutable = true;
 
     dim->render_radius_chunks = 5;
     dim->quality_render_radius_chunks = 3;
@@ -1780,26 +1825,154 @@ static void generate_hills_world(DemoApp* app) {
     apply_profile_render_radius(app, dim);
 
     MeshGeometry cube = make_box_geometry("stream cube", {1.0f, 1.0f, 1.0f});
-    MeshGeometry cube_lod = make_box_geometry("stream cube lod", {0.96f, 0.96f, 0.96f});
+    // Each house component selects just the edges it owns on the exterior.
+    // The same unit box can still be instanced for terrain, walls and furniture.
+    for (u32 i = 0; i < cube.edge_count; ++i) {
+        Edge& edge = cube.edges[i];
+        const Vector3 a = cube.vertices[edge.a];
+        const Vector3 b = cube.vertices[edge.b];
+        if (a.y == b.y) edge.groups = a.y > 0 ? house_roof_top : house_floor_bottom;
+        else edge.groups = a.x < 0 ? house_left_corners : house_right_corners;
+    }
+    // Preserve both the footprint and its outline when selecting the far LOD.
+    MeshGeometry cube_lod = cube;
+    copy_text(cube_lod.name, sizeof(cube_lod.name), "stream cube lod");
     const u32 cube_lod_id = dimension_add_geometry(dim, cube_lod);
     cube.lod_geometry = cube_lod_id;
     app->landscape_cube_geom = dimension_add_geometry(dim, cube);
 
-    restore_current_session_paint(app, dim);
-    add_local_player_to_generated_world(app, dim);
+}
+
+static bool in_structure(const DemoApp* app) {
+    return app->linked_worlds && std::find(app->structure_dimensions.begin(), app->structure_dimensions.end(),
+        app->dimension_id) != app->structure_dimensions.end();
 }
 
 void demo_generate_world(DemoApp* app) {
+    const bool direct_start=app->explicit_world_start;
+    app->explicit_world_start=false;
     char normalized[32]{};
     copy_world_name(normalized, sizeof(normalized), app->world_name);
     copy_text(app->world_name, sizeof(app->world_name), normalized);
-    if (is_landscape_world(app->world_name)) {
-        generate_hills_world(app);
-    } else if (is_cave_world(app->world_name)) {
-        generate_cave_world(app);
-    } else {
+    world_init(&app->world);
+    reset_remote_players(app);
+    app->remote_dimension_ids.fill(invalid_id);
+    clear_streamed_chunk_records(app);
+    reset_cave_animation(app);
+    app->landscape_streaming = false;
+    app->landscape_cube_geom = invalid_id;
+    app->cave_dimension = app->hills_dimension = app->hub_dimension = invalid_id;
+    app->structure_dimensions.fill(invalid_id);
+    app->school_dimensions.clear();
+    app->structure_x = {};
+    app->captured_structure_revision = 0;
+    app->peer_structure_revision.fill(0);
+    app->next_structure_publish=0;
+    app->linked_worlds = uses_linked_layout(normalized);
+    if (app->linked_worlds) {
+        if (IsWindowReady() && app->renderer.white_ready) {
+            if (!app->renderer.content_textures.contains(128)) register_structure_x_textures(&app->renderer);
+            if (!app->renderer.content_textures.contains(32)) register_school_textures(&app->renderer);
+            if (!app->renderer.content_textures.contains(900)) register_hub_signs(&app->renderer);
+        }
+        app->hub_dimension = world_add_dimension(&app->world,"hub",16,64);
         generate_playground_world(app);
+        const u32 playground = app->dimension_id;
+        generate_cave_world(app);
+        generate_hills_world(app);
+        Dimension* hills = world_get_dimension(&app->world,app->hills_dimension);
+        ensure_landscape_chunks_around(app,hills,default_player_spawn(app,app->hills_dimension,hills->chunk_size_m));
+        for (int i=0;i<6;++i)
+            app->structure_dimensions[i] = world_add_dimension(&app->world,structure_x_level_name(i),16,64);
+        for (int i=0;i<school_world_count();++i)
+            app->school_dimensions.push_back(world_add_dimension(&app->world,school_world_name(i),16,64));
+        const auto* session = find_session(&app->profile,app->session_name);
+        if (!network_guest(app) && session && same_world_layout(session->world_name,normalized) && !session->structure_progress.empty()) structure_x_load(&app->structure_x,session->structure_progress);
+        for (int i=0;i<6;++i) {
+            app->dimension_id = app->structure_dimensions[i];
+            structure_x_build(app,world_get_dimension(&app->world,app->dimension_id),i);
+        }
+        for (int i=0;i<school_world_count();++i) {
+            const auto id = app->school_dimensions[i];
+            build_school_world(world_get_dimension(&app->world,id),id,i);
+        }
+        link_school_worlds(&app->world,app->school_dimensions.data());
+        build_portal_hub(app,playground,landscape_tile_height(4,12.5f,hills->chunk_size_m));
+        u32 entry = std::strcmp(normalized,"Structure-X")==0 ? app->structure_dimensions[0] : app->hub_dimension;
+        for (int i=0;i<school_world_count();++i) if (std::strcmp(normalized,school_world_name(i))==0)
+            entry = app->school_dimensions[i];
+        if (const auto* saved = find_current_session_player_state(app,local_player_peer_id(app)))
+            if (!direct_start && world_get_dimension(&app->world,saved->dimension_id)) entry = saved->dimension_id;
+        for (u32 slot=0;slot<app->world.dimensions.count;++slot) {
+            app->dimension_id = arena_id_at_slot(&app->world.dimensions,slot);
+            auto* dim=world_get_dimension(&app->world,app->dimension_id);
+            apply_profile_render_radius(app,dim);
+            restore_current_session_paint(app,dim);
+        }
+        app->dimension_id = entry;
+    } else {
+        if (is_landscape_world(normalized)) generate_hills_world(app);
+        else if (is_cave_world(normalized)) generate_cave_world(app);
+        else generate_playground_world(app);
+        restore_current_session_paint(app,world_get_dimension(&app->world,app->dimension_id));
     }
+    app->landscape_streaming = app->dimension_id == app->hills_dimension;
+    auto* dim = world_get_dimension(&app->world,app->dimension_id);
+    add_local_player_to_generated_world(app,dim,direct_start);
+    if (app->linked_worlds && (direct_start || !find_current_session_player_state(app,local_player_peer_id(app)))) {
+        if (in_structure(app)) local_player(app,dim)->yaw = PI;
+        for (size_t i=0;i<app->school_dimensions.size();++i) {
+            if (app->dimension_id!=app->school_dimensions[i]) continue;
+            local_player(app,dim)->yaw=school_world_spawn_yaw(static_cast<int>(i));
+            local_player(app,dim)->pitch=-.08f;
+        }
+    }
+}
+
+static bool travel_to_position(DemoApp* app, WorldPos dest, float yaw, float pitch) {
+    const u32 id = dest.dimension;
+    auto* from = world_get_dimension(&app->world, app->dimension_id);
+    auto* to = world_get_dimension(&app->world, id);
+    PlayerEntity* player = from ? local_player(app, from) : nullptr;
+    if (!player || !to)
+        return false;
+    canonicalize(&dest, to->chunk_size_m);
+    if (from != to) {
+        if (in_structure(app))
+            structure_x_stop_audio();
+        const u32 new_id = dimension_add_player(to, player->name, player->color, dest, true);
+        auto* next = arena_get(&to->players, new_id);
+        if (!next)
+            return false;
+        const auto bottom = next->bottom_mass, top = next->top_mass, link = next->body_link;
+        *next = *player;
+        next->bottom_mass = bottom;
+        next->top_mass = top;
+        next->body_link = link;
+        remove_remote_player(from, app->local_player_id);
+        app->dimension_id = id;
+        app->local_player_id = new_id;
+        player = next;
+    }
+    player->yaw = yaw;
+    player->pitch = pitch;
+    player->velocity = {};
+    player->grounded_frames = 0;
+    player->on_ground = false;
+    player->aim_ray_active = false;
+    player->jump_start_feet = dest;
+    player_sync_masses_to_pose(to, player, dest);
+    app->last_drag_pixel_valid = false;
+    app->landscape_streaming = id == app->hills_dimension;
+    if (app->landscape_streaming)
+        ensure_landscape_chunks_around(app, to, dest);
+    mark_profile_dirty(app);
+    return true;
+}
+
+bool demo_travel_to(DemoApp* app, u32 id, Vector3 feet, float yaw, float pitch) {
+    auto* dim = world_get_dimension(&app->world, id);
+    return dim && travel_to_position(app, make_world_pos(id, feet, dim->chunk_size_m), yaw, pitch);
 }
 
 void demo_init(DemoApp* app) {
@@ -1831,7 +2004,7 @@ void demo_init(DemoApp* app) {
     std::snprintf(app->session_name, sizeof(app->session_name), "session");
     std::snprintf(app->world_name, sizeof(app->world_name), "%s", world_playground_name);
     app->player_color = {90, 180, 255, 255};
-    load_profile(app);
+    demo_load_profile(app);
     start_profile_save_worker(app);
     InitWindow(1280, 720, "OL");
     SetExitKey(KEY_NULL);
@@ -1841,12 +2014,12 @@ void demo_init(DemoApp* app) {
     renderer_init(&app->renderer);
     apply_profile_lighting_settings(app);
     net_init(&app->net);
-    demo_generate_world(app);
 }
 
 void demo_shutdown(DemoApp* app) {
-    record_current_world_state(app);
-    save_profile(app);
+    structure_x_shutdown_audio();
+    demo_record_world_state(app);
+    demo_save_profile(app);
     stop_profile_save_worker(app);
     net_shutdown(&app->net);
     renderer_shutdown(&app->renderer);
@@ -1883,11 +2056,21 @@ void demo_draw_menu(DemoApp* app) {
         world_choice_count,
         app->session_scroll,
         app->deleting_session_index,
-        delete_progress
+        delete_progress, app->world_scroll
     });
 }
 
 static void enter_game(DemoApp* app) {
+    if (IsWindowReady() && std::strcmp(app->world_name,world_playground_name) &&
+        !is_landscape_world(app->world_name) && !is_cave_world(app->world_name)) {
+        BeginDrawing();
+        ClearBackground({17,24,31,255});
+        const char* title = TextFormat("Opening %s",app->world_name);
+        DrawText(title,(GetScreenWidth()-MeasureText(title,28))/2,GetScreenHeight()/2-30,28,RAYWHITE);
+        const char* status = "Preparing worlds and portal lighting";
+        DrawText(status,(GetScreenWidth()-MeasureText(status,18))/2,GetScreenHeight()/2+12,18,LIGHTGRAY);
+        EndDrawing();
+    }
     demo_generate_world(app);
     app->in_game = true;
     app->paused = false;
@@ -1903,18 +2086,51 @@ static void enter_game(DemoApp* app) {
     DisableCursor();
 }
 
-static void host_game(DemoApp* app) {
-    upsert_session(&app->profile, app->session_name, app->world_name);
+void demo_select_world(DemoApp* app, const char* world_name) {
+    copy_world_name(app->world_name, sizeof(app->world_name), world_name);
+    copy_world_name(app->profile.world_name, sizeof(app->profile.world_name), app->world_name);
+    app->explicit_world_start = true;
     mark_profile_dirty(app);
-    save_profile(app);
+}
+
+bool demo_prepare_host_session(DemoApp* app) {
+    const auto* existing = find_session(&app->profile, app->session_name);
+    if (existing && !same_world_layout(existing->world_name, app->world_name)) {
+        // Different single-world layouts reuse dimension zero. Keep their saved objects
+        // and player positions keyed separately when a host switches the map.
+        const char* group = uses_linked_layout(app->world_name) ? "hub" : app->world_name;
+        char candidate[sizeof(app->session_name)];
+        for (u32 index = 1; index <= max_saved_sessions + 1; ++index) {
+            const std::string suffix =
+                "-" + std::string(group) + (index == 1 ? "" : "-" + std::to_string(index));
+            std::snprintf(candidate, sizeof(candidate), "%.*s%s", int(sizeof(candidate) - 1 - suffix.size()),
+                          app->session_name, suffix.c_str());
+            const auto* other = find_session(&app->profile, candidate);
+            if (other && !same_world_layout(other->world_name, app->world_name))
+                continue;
+            if (!other && app->profile.session_count == max_saved_sessions) {
+                std::snprintf(app->net.status, sizeof(app->net.status),
+                              "Session list full. Remove a session to start another map.");
+                return false;
+            }
+            copy_text(app->session_name, sizeof(app->session_name), candidate);
+            break;
+        }
+    }
+    return upsert_session(&app->profile, app->session_name, app->world_name) != nullptr;
+}
+
+static void host_game(DemoApp* app) {
+    if (!demo_prepare_host_session(app)) return;
+    mark_profile_dirty(app);
+    demo_save_profile(app);
     net_host(&app->net, app->session_name, app->world_name);
     enter_game(app);
 }
 
 static void join_game(DemoApp* app) {
-    upsert_session(&app->profile, app->session_name, app->world_name);
     mark_profile_dirty(app);
-    save_profile(app);
+    demo_save_profile(app);
     net_join_from_clipboard(&app->net);
     if (app->net.pending || app->net.in_lobby) {
         enter_game(app);
@@ -1953,11 +2169,16 @@ static void update_session_delete_hold(DemoApp* app) {
 
     if (GetTime() - app->delete_hold_started >= 3.0) {
         remove_session_at(app, app->deleting_session_index);
-        save_profile(app);
+        demo_save_profile(app);
     }
 }
 
 static void update_menu(DemoApp* app) {
+    if (app->worlds_open) {
+        const float wheel = GetMouseWheelMove();
+        app->world_scroll = std::clamp(app->world_scroll + (wheel < 0) - (wheel > 0), 0,
+            static_cast<int>(world_choice_count - max_visible_world_rows));
+    }
     if (app->sessions_open && app->profile.session_count > max_visible_session_rows) {
         const float wheel = GetMouseWheelMove();
         if (wheel > 0.0f) app->session_scroll--;
@@ -1989,6 +2210,7 @@ static void update_menu(DemoApp* app) {
             app->color_picker_open = false;
             clamp_session_scroll(app);
         } else if (hit.control == menu_control_session_item && hit.session_index >= 0) {
+            app->explicit_world_start=false;
             const SavedSessionState& session = app->profile.sessions[static_cast<u32>(hit.session_index)];
             copy_text(app->session_name, sizeof(app->session_name), session.name);
             copy_text(app->profile.session_name, sizeof(app->profile.session_name), app->session_name);
@@ -2007,11 +2229,7 @@ static void update_menu(DemoApp* app) {
             app->sessions_open = false;
             app->color_picker_open = false;
         } else if (hit.control == menu_control_world_item && hit.world_index >= 0 && static_cast<u32>(hit.world_index) < world_choice_count) {
-            copy_world_name(app->world_name, sizeof(app->world_name), world_choices[static_cast<u32>(hit.world_index)]);
-            copy_world_name(app->profile.world_name, sizeof(app->profile.world_name), app->world_name);
-            if (SavedSessionState* session = find_session(&app->profile, app->session_name)) {
-                copy_world_name(session->world_name, sizeof(session->world_name), app->world_name);
-            }
+            demo_select_world(app,world_choices[app->world_scroll + hit.world_index]);
             app->worlds_open = false;
             mark_profile_dirty(app);
         } else if (hit.control == menu_control_color) {
@@ -2190,6 +2408,8 @@ struct WorldRayHit {
 static constexpr float paint_max_ray_dist_m = 10.0f;
 
 static const Texture2D* demo_texture_handle(const DemoApp* app, u32 texture_id) {
+    const auto it = app->renderer.content_textures.find(texture_id);
+    if (it != app->renderer.content_textures.end()) return &it->second;
     if (texture_id == render_texture_life) return &app->renderer.life_texture;
     if (texture_id == render_texture_cross) return &app->renderer.cross_texture;
     if (texture_id == render_texture_grid) return &app->renderer.grid_texture;
@@ -2371,6 +2591,7 @@ static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_star
             pixel.color = color;
             if (!dimension_paint_pixel(dim, pixel)) continue;
             NetPaintPixel net_pixel{};
+            net_pixel.dimension_id=app->dimension_id;
             net_pixel.chunk = pixel.center.chunk;
             net_pixel.local = pixel.center.local;
             net_pixel.color = color;
@@ -2390,6 +2611,7 @@ static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_star
             painted = dimension_paint_pixel(dim, pixel);
             if (painted) {
                 NetPaintPixel net_pixel{};
+                net_pixel.dimension_id = app->dimension_id;
                 net_pixel.chunk = pixel.center.chunk;
                 net_pixel.local = pixel.center.local;
                 net_pixel.color = color;
@@ -2469,6 +2691,7 @@ static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_star
             (clipped_max_v - clipped_min_v) * 0.5f};
         if (!dimension_paint_pixel(dim, pixel)) return false;
         NetPaintPixel net_pixel{};
+        net_pixel.dimension_id=app->dimension_id;
         net_pixel.chunk = pixel.center.chunk;
         net_pixel.local = pixel.center.local;
         net_pixel.normal = pixel.normal;
@@ -2517,7 +2740,9 @@ static void apply_received_paint_pixels(DemoApp* app, Dimension* dim) {
             continue;
         }
         PaintedPixel pixel{};
-        pixel.center = {app->dimension_id, received.chunk, received.local};
+        auto* destination = world_get_dimension(&app->world,received.dimension_id);
+        if (!destination) continue;
+        pixel.center = {received.dimension_id, received.chunk, received.local};
         pixel.normal = received.normal;
         pixel.tangent = received.tangent;
         pixel.color = received.color;
@@ -2527,8 +2752,8 @@ static void apply_received_paint_pixels(DemoApp* app, Dimension* dim) {
         pixel.sprite_id = received.sprite_id;
         pixel.sprite_pixel_x = received.sprite_pixel_x;
         pixel.sprite_pixel_y = received.sprite_pixel_y;
-        if (received.erase_radius_pixels > 0.0f) dimension_erase_pixels(dim, pixel, received.erase_radius_pixels);
-        else dimension_paint_pixel(dim, pixel);
+        if (received.erase_radius_pixels > 0.0f) dimension_erase_pixels(destination, pixel, received.erase_radius_pixels);
+        else dimension_paint_pixel(destination, pixel);
     }
 }
 
@@ -2547,6 +2772,7 @@ static bool erase_targeted_pixels(DemoApp* app, Dimension* dim, WorldPos ray_sta
     constexpr float erase_radius_pixels = 2.5f;
     const u32 removed = dimension_erase_pixels(dim, target, erase_radius_pixels);
     NetPaintPixel operation{};
+    operation.dimension_id=app->dimension_id;
     operation.chunk = target.center.chunk;
     operation.local = target.center.local;
     operation.normal = target.normal;
@@ -2604,7 +2830,7 @@ static void update_player_aim_ray(DemoApp* app, Dimension* dim, PlayerEntity* pl
 }
 
 static void update_cave_emissive_animation(DemoApp* app, Dimension* dim, float dt) {
-    if (!app || !dim || !is_cave_world(app->world_name)) return;
+    if (!app || !dim || app->dimension_id != app->cave_dimension) return;
     app->cave_animation_time += dt;
     const float t = app->cave_animation_time;
     const Vector3 offsets[] = {
@@ -2635,18 +2861,75 @@ static void update_cave_emissive_animation(DemoApp* app, Dimension* dim, float d
     }
 }
 
-static void fixed_update(DemoApp* app, Dimension* dim, float dt) {
+void demo_fixed_step(DemoApp* app, float dt) {
+    auto* dim = world_get_dimension(&app->world, app->dimension_id);
+    if (!dim)
+        return;
+    if (app->net.lobby_owner)
+        structure_x_service_remote(app, dt);
+    if (in_structure(app)) {
+        structure_x_update(app, dim, dt);
+        dim = world_get_dimension(&app->world, app->dimension_id);
+        if (structure_x_modal(app))
+            return;
+    }
     update_cave_emissive_animation(app, dim, dt);
     PlayerEntity* player = local_player(app, dim);
-    if (!player) return;
+    if (!player)
+        return;
     PlayerControllerInput input{};
     input.move = app->input.move;
     input.jump_pressed = app->input.jump_pressed;
     input.jump_held = app->input.jump_held;
     input.sprint = app->input.sprint;
     input.crouch = app->input.crouch;
+    const WorldPos previous = player_eye_pos(dim, player);
     player_controller_step(dim, player, input, dt);
     physics_step(dim, dt);
+    WorldPos segment_start = previous;
+    for (int hop = 0; hop < portal_max_crossings && !dim->portals.empty(); ++hop) {
+        const auto end = player_eye_pos(dim, player);
+        float fraction = 0;
+        const Portal* gate = portal_first_crossing(dim, segment_start, end, &fraction);
+        if (!gate)
+            break;
+        auto* next_dim = world_get_dimension(&app->world, gate->destination.center.dimension);
+        if (!next_dim)
+            break;
+        const auto map = [&](WorldPos pos) {
+            return portal_map_position(*gate, pos, dim->chunk_size_m, next_dim->chunk_size_m);
+        };
+        const auto target_eye = map(end);
+        const auto up = safe_norm(portal_map_vector(*gate, {0, 1, 0}));
+        // An upright avatar keeps its physical height on either side of a scaled doorway.
+        // Map its feet to keep floor thresholds aligned, including for a crouched player.
+        const auto feet =
+            up.y > .9999f ? map(player_feet_pos(dim, player))
+                          : worldpos_offset(target_eye, {0, -player->eye_height, 0}, next_dim->chunk_size_m);
+        const auto forward =
+            safe_norm(portal_map_vector(*gate, forward_from_angles(player->yaw, player->pitch)));
+        const auto velocity = portal_map_vector(*gate, player->velocity);
+        const auto* mass = arena_get(&dim->physics.masses, player->bottom_mass);
+        const auto displacement =
+            portal_map_vector(*gate, world_delta_meters(mass->pos, mass->prev, dim->chunk_size_m));
+        segment_start = map(
+            worldpos_offset(segment_start, world_delta_meters(end, segment_start, dim->chunk_size_m) * fraction,
+                            dim->chunk_size_m));
+        const auto remaining = world_delta_meters(target_eye, segment_start, next_dim->chunk_size_m);
+        segment_start = worldpos_offset(segment_start, remaining * .001f, next_dim->chunk_size_m);
+        if (in_structure(app))
+            structure_x_cross_held(app, *gate);
+        if (!travel_to_position(app, feet, std::atan2(forward.x, -forward.z),
+                                std::asin(clampf(forward.y, -1, 1))))
+            break;
+        dim = next_dim;
+        player = local_player(app, dim);
+        player->velocity = velocity;
+        for (u32 id : {player->bottom_mass, player->top_mass}) {
+            auto* m = arena_get(&dim->physics.masses, id);
+            m->prev = worldpos_offset(m->pos, -displacement, dim->chunk_size_m);
+        }
+    }
     app->input.jump_pressed = false;
 }
 
@@ -2655,6 +2938,7 @@ static NetPlayerState make_net_player_state(DemoApp* app, Dimension* dim, const 
     if (!dim || !player) return state;
 
     const WorldPos feet = player_feet_pos(dim, player);
+    state.restore_applied = !network_guest(app) || app->joining_restore_applied;
     state.peer_id = app->net.local_peer_id;
     state.player_id = app->local_player_id;
     state.dimension_id = feet.dimension;
@@ -2678,6 +2962,7 @@ static SavedPlayerState saved_state_from_net(const NetPlayerState& state) {
     SavedPlayerState saved{};
     saved.valid = true;
     saved.peer_id = state.peer_id;
+    saved.dimension_id = state.dimension_id;
     copy_text(saved.name, sizeof(saved.name), state.name);
     saved.color = state.color;
     saved.chunk = state.chunk;
@@ -2689,10 +2974,10 @@ static SavedPlayerState saved_state_from_net(const NetPlayerState& state) {
     return saved;
 }
 
-static NetPlayerState net_state_from_saved(const SavedPlayerState& saved, u32 dimension_id) {
+static NetPlayerState net_state_from_saved(const SavedPlayerState& saved) {
     NetPlayerState state{};
     state.peer_id = saved.peer_id;
-    state.dimension_id = dimension_id;
+    state.dimension_id = saved.dimension_id;
     state.chunk = saved.chunk;
     state.local = saved.local;
     state.yaw = saved.yaw;
@@ -2711,7 +2996,7 @@ static void apply_net_player_state_to_local(DemoApp* app, Dimension* dim, Player
     apply_saved_player_state(dim, app->dimension_id, player, saved, false);
 }
 
-static void record_current_world_state(DemoApp* app) {
+void demo_record_world_state(DemoApp* app) {
     copy_text(app->profile.player_name, sizeof(app->profile.player_name), app->player_name);
     copy_text(app->profile.session_name, sizeof(app->profile.session_name), app->session_name);
     copy_world_name(app->profile.world_name, sizeof(app->profile.world_name), app->world_name);
@@ -2735,12 +3020,16 @@ static void record_current_world_state(DemoApp* app) {
     }
     if (!session) return;
 
-    if (session->captured_paint_revision != dim->paint_revision) {
-        session->painted_pixels.clear();
-        session->painted_pixels.reserve(dim->painted_pixels.size());
-        for (u32 i = 0; i < dim->painted_pixels.size(); ++i) {
-            const PaintedPixel& pixel = dim->painted_pixels[i];
+    for (u32 slot=0; slot<app->world.dimensions.count; ++slot) {
+        const u32 paint_dim = arena_id_at_slot(&app->world.dimensions,slot);
+        const auto* source = world_get_dimension(&app->world,paint_dim);
+        if (session->captured_paint_revisions[paint_dim] == source->paint_revision) continue;
+        std::erase_if(session->painted_pixels, [&](const SavedPaintPixel& pixel) { return pixel.dimension_id == paint_dim; });
+        session->painted_pixels.reserve(session->painted_pixels.size()+source->painted_pixels.size());
+        for (u32 i = 0; i < source->painted_pixels.size(); ++i) {
+            const PaintedPixel& pixel = source->painted_pixels[i];
             SavedPaintPixel saved{};
+            saved.dimension_id = paint_dim;
             saved.chunk = pixel.center.chunk;
             saved.local = pixel.center.local;
             saved.normal = pixel.normal;
@@ -2754,24 +3043,28 @@ static void record_current_world_state(DemoApp* app) {
             saved.sprite_pixel_y = pixel.sprite_pixel_y;
             session->painted_pixels.push_back(saved);
         }
-        session->captured_paint_revision = dim->paint_revision;
+        session->captured_paint_revision = source->paint_revision;
+        session->captured_paint_revisions[paint_dim] = source->paint_revision;
         ++app->debug_profile_paint_snapshots;
         changed = true;
     }
 
+    if (app->linked_worlds && app->structure_x.revision != app->captured_structure_revision) {
+        app->captured_structure_revision = app->structure_x.revision;
+        session->structure_progress = structure_x_save(app->structure_x);
+        changed = true;
+    }
     NetPlayerState local = make_net_player_state(app, dim, player);
     local.peer_id = local_player_peer_id(app);
     changed = upsert_player_state(session, saved_state_from_net(local)) || changed;
 
-    for (u32 slot = 0; slot < max_players; ++slot) {
-        const u64 peer_id = app->remote_peer_ids[slot];
-        const u32 player_id = app->remote_player_ids[slot];
-        if (!peer_id || !id_valid(player_id)) continue;
-        const PlayerEntity* remote = arena_get(&dim->players, player_id);
-        if (!remote) continue;
-        NetPlayerState remote_state = make_net_player_state(app, dim, remote);
-        remote_state.peer_id = peer_id;
-        changed = upsert_player_state(session, saved_state_from_net(remote_state)) || changed;
+    // A joining peer sends its default entry until the host restore arrives. Only
+    // confirmed poses can replace its checkpoint, even if the host shuts down mid-join.
+    for (u32 i=0;i<app->net.peer_count;++i) {
+        const auto& remote=app->net.remote_players[i];
+        if (!app->net.remote_player_valid[i] || !remote.restore_applied ||
+            !world_get_dimension(&app->world,remote.dimension_id)) continue;
+        changed=upsert_player_state(session,saved_state_from_net(remote)) || changed;
     }
 
     if (changed) mark_profile_dirty(app);
@@ -2834,7 +3127,7 @@ static void send_saved_restore_if_needed(DemoApp* app, u64 peer_id) {
     const SavedPlayerState* saved = find_current_session_player_state(app, peer_id);
     NetPlayerState restore{};
     if (saved) {
-        restore = net_state_from_saved(*saved, app->dimension_id);
+        restore = net_state_from_saved(*saved);
     } else {
         bool found_current = false;
         for (u32 i = 0; i < app->net.peer_count; ++i) {
@@ -2846,8 +3139,7 @@ static void send_saved_restore_if_needed(DemoApp* app, u64 peer_id) {
         }
         if (!found_current) return;
     }
-    net_send_player_restore(&app->net, peer_id, restore);
-    remember_restore_sent(app, peer_id);
+    if (net_send_player_restore(&app->net,peer_id,restore)) remember_restore_sent(app,peer_id);
 }
 
 static bool paint_history_sent(const DemoApp* app, u64 peer_id) {
@@ -2855,27 +3147,31 @@ static bool paint_history_sent(const DemoApp* app, u64 peer_id) {
     return false;
 }
 
-static void send_paint_history_if_needed(DemoApp* app, const Dimension* dim, u64 peer_id) {
-    if (!app || !dim || !app->net.lobby_owner || !peer_id || paint_history_sent(app, peer_id)) return;
-    for (u32 i = 0; i < dim->painted_pixels.size(); ++i) {
-        const PaintedPixel& pixel = dim->painted_pixels[i];
-        NetPaintPixel net_pixel{};
-        net_pixel.chunk = pixel.center.chunk;
-        net_pixel.local = pixel.center.local;
-        net_pixel.normal = pixel.normal;
-        net_pixel.tangent = pixel.tangent;
-        net_pixel.color = pixel.color;
-        net_pixel.quad_offset = pixel.quad_offset;
-        net_pixel.quad_half_size = pixel.quad_half_size;
-        net_pixel.mesh_id = pixel.mesh_id;
-        net_pixel.sprite_id = pixel.sprite_id;
-        net_pixel.sprite_pixel_x = pixel.sprite_pixel_x;
-        net_pixel.sprite_pixel_y = pixel.sprite_pixel_y;
-        net_send_paint_pixel(&app->net, net_pixel);
+static void send_paint_history_if_needed(DemoApp* app, u64 peer_id) {
+    if (!app || !app->net.lobby_owner || !peer_id || paint_history_sent(app, peer_id))
+        return;
+    for (u32 slot = 0; slot < app->world.dimensions.count; ++slot) {
+        const u32 id = arena_id_at_slot(&app->world.dimensions, slot);
+        for (const auto& pixel : app->world.dimensions.data[slot].painted_pixels) {
+            NetPaintPixel net_pixel{};
+            net_pixel.dimension_id = id;
+            net_pixel.chunk = pixel.center.chunk;
+            net_pixel.local = pixel.center.local;
+            net_pixel.normal = pixel.normal;
+            net_pixel.tangent = pixel.tangent;
+            net_pixel.color = pixel.color;
+            net_pixel.quad_offset = pixel.quad_offset;
+            net_pixel.quad_half_size = pixel.quad_half_size;
+            net_pixel.mesh_id = pixel.mesh_id;
+            net_pixel.sprite_id = pixel.sprite_id;
+            net_pixel.sprite_pixel_x = pixel.sprite_pixel_x;
+            net_pixel.sprite_pixel_y = pixel.sprite_pixel_y;
+            net_send_paint_pixel(&app->net, net_pixel, peer_id);
+        }
     }
     NetPaintPixel complete{};
     complete.erase_radius_pixels = -1.0f;
-    net_send_paint_pixel(&app->net, complete);
+    net_send_paint_pixel(&app->net, complete, peer_id);
     for (u64& sent : app->paint_sync_sent_peer_ids) {
         if (sent == 0) {
             sent = peer_id;
@@ -2935,39 +3231,78 @@ static void remove_remote_player(Dimension* dim, u32 player_id) {
     arena_remove(&dim->players, player_id);
 }
 
+static int structure_level(const DemoApp* app, u32 dim_id) {
+    const auto& ids = app->structure_dimensions;
+    const auto found = std::find(ids.begin(), ids.end(), dim_id);
+    return found == ids.end() || !id_valid(dim_id) ? -1 : static_cast<int>(found - ids.begin());
+}
+
 static void sync_remote_players(DemoApp* app, Dimension* dim) {
-    if (!dim) return;
+    if (!dim)
+        return;
 
     for (u32 slot = 0; slot < max_players; ++slot) {
         const u64 peer_id = app->remote_peer_ids[slot];
-        if (!peer_id || net_peer_present(&app->net, peer_id)) continue;
+        if (!peer_id || net_peer_present(&app->net, peer_id))
+            continue;
         if (id_valid(app->remote_player_ids[slot])) {
-            remove_remote_player(dim, app->remote_player_ids[slot]);
+            if (auto* old = world_get_dimension(&app->world, app->remote_dimension_ids[slot]))
+                remove_remote_player(old, app->remote_player_ids[slot]);
         }
+        if (app->linked_worlds && app->net.lobby_owner)
+            structure_x_release_peer(app, peer_id);
+        app->peer_structure_revision[slot] = 0;
         forget_restore_sent(app, peer_id);
-        for (u64& sent : app->paint_sync_sent_peer_ids) if (sent == peer_id) sent = 0;
+        for (u64& sent : app->paint_sync_sent_peer_ids)
+            if (sent == peer_id)
+                sent = 0;
         app->remote_peer_ids[slot] = 0;
         app->remote_player_ids[slot] = invalid_id;
     }
 
     for (u32 net_idx = 0; net_idx < app->net.peer_count; ++net_idx) {
-        if (!app->net.remote_player_valid[net_idx]) continue;
+        if (!app->net.remote_player_valid[net_idx])
+            continue;
         const NetPlayerState& state = app->net.remote_players[net_idx];
-        if (!state.peer_id || state.peer_id == app->net.local_peer_id) continue;
+        if (!state.peer_id || state.peer_id == app->net.local_peer_id)
+            continue;
 
         const u32 slot = acquire_remote_slot(app, state.peer_id);
-        if (!id_valid(slot)) continue;
+        if (!id_valid(slot))
+            continue;
 
+        dim = world_get_dimension(&app->world, state.dimension_id);
+        if (!dim)
+            continue;
+        if (app->linked_worlds && app->net.lobby_owner && id_valid(app->remote_player_ids[slot])) {
+            const auto old_id = app->remote_dimension_ids[slot];
+            const auto* old_dim = world_get_dimension(&app->world, old_id);
+            const auto* old = old_dim ? arena_get(&old_dim->players, app->remote_player_ids[slot]) : nullptr;
+            const WorldPos incoming{state.dimension_id, state.chunk, state.local};
+            if (old && (old_id != state.dimension_id ||
+                        Vector3LengthSqr(world_delta_meters(incoming, player_feet_pos(old_dim, old),
+                                                            dim->chunk_size_m)) > 100))
+                structure_x_peer_arrived(app, structure_level(app, old_id),
+                                         structure_level(app, state.dimension_id),
+                                         world_delta_meters(incoming, {}, dim->chunk_size_m));
+        }
+        if (app->remote_dimension_ids[slot] != state.dimension_id) {
+            if (auto* old = world_get_dimension(&app->world, app->remote_dimension_ids[slot]))
+                if (id_valid(app->remote_player_ids[slot]))
+                    remove_remote_player(old, app->remote_player_ids[slot]);
+            app->remote_dimension_ids[slot] = state.dimension_id;
+            app->remote_player_ids[slot] = invalid_id;
+        }
         WorldPos feet{};
-        feet.dimension = app->dimension_id;
+        feet.dimension = state.dimension_id;
         feet.chunk = state.chunk;
         feet.local = state.local;
         canonicalize(&feet, dim->chunk_size_m);
 
         const SavedPlayerState* saved = find_current_session_player_state(app, state.peer_id);
         WorldPos spawn_feet = feet;
-        if (saved && !restore_already_sent(app, state.peer_id)) {
-            spawn_feet = saved_player_feet_pos(app->dimension_id, *saved);
+        if (saved && saved->dimension_id == state.dimension_id && !restore_already_sent(app, state.peer_id)) {
+            spawn_feet = saved_player_feet_pos(state.dimension_id, *saved);
             canonicalize(&spawn_feet, dim->chunk_size_m);
         }
 
@@ -2977,29 +3312,31 @@ static void sync_remote_players(DemoApp* app, Dimension* dim) {
         }
 
         PlayerEntity* remote = arena_get(&dim->players, app->remote_player_ids[slot]);
-        if (!remote) continue;
+        if (!remote)
+            continue;
         std::snprintf(remote->name, sizeof(remote->name), "%s", state.name[0] ? state.name : "peer");
         remote->color = state.color;
         remote->yaw = state.yaw;
         remote->pitch = state.pitch;
         remote->body_radius = state.body_radius > 0.0f ? state.body_radius : player_radius_m;
         remote->current_height = state.current_height > 0.0f ? state.current_height : player_stand_height_m;
-        remote->eye_height = remote->current_height < player_stand_height_m - 0.01f ? player_crouch_eye_m : player_stand_eye_m;
+        remote->eye_height =
+            remote->current_height < player_stand_height_m - 0.01f ? player_crouch_eye_m : player_stand_eye_m;
         remote->is_crouching = remote->current_height < player_stand_height_m - 0.01f;
         remote->connected = true;
         remote->local = false;
         remote->aim_ray_active = state.aim_ray_active;
-        remote->aim_ray_start = {app->dimension_id, state.aim_ray_start_chunk, state.aim_ray_start_local};
-        remote->aim_ray_end = {app->dimension_id, state.aim_ray_end_chunk, state.aim_ray_end_local};
+        remote->aim_ray_start = {state.dimension_id, state.aim_ray_start_chunk, state.aim_ray_start_local};
+        remote->aim_ray_end = {state.dimension_id, state.aim_ray_end_chunk, state.aim_ray_end_local};
         canonicalize(&remote->aim_ray_start, dim->chunk_size_m);
         canonicalize(&remote->aim_ray_end, dim->chunk_size_m);
         player_sync_masses_to_pose(dim, remote, feet);
 
-        if (saved && !restore_already_sent(app, state.peer_id)) {
-            apply_saved_player_state(dim, app->dimension_id, remote, *saved, true);
+        if (saved && saved->dimension_id == state.dimension_id && !restore_already_sent(app, state.peer_id)) {
+            apply_saved_player_state(dim, state.dimension_id, remote, *saved, true);
         }
         send_saved_restore_if_needed(app, state.peer_id);
-        send_paint_history_if_needed(app, dim, state.peer_id);
+        send_paint_history_if_needed(app, state.peer_id);
     }
 }
 
@@ -3025,8 +3362,9 @@ static void resume_game(DemoApp* app) {
 }
 
 static void exit_to_first_menu(DemoApp* app) {
-    record_current_world_state(app);
-    save_profile(app);
+    structure_x_stop_audio();
+    demo_record_world_state(app);
+    demo_save_profile(app);
     net_leave(&app->net);
     reset_remote_players(app);
     app->in_game = false;
@@ -3059,13 +3397,14 @@ static void draw_game_scene(DemoApp* app, Dimension* dim, PlayerEntity* player, 
     if (allow_copy_view && app->frame_input.o_pressed) copy_current_view_to_clipboard(dim, view);
     renderer_ensure_target(&app->renderer);
     if (present_to_screen) {
-        renderer_render_dimension_to_target(&app->renderer, dim, view, app->local_player_id);
+        renderer_render_dimension_to_target(&app->renderer, dim, view, app->local_player_id, &app->world);
         BeginDrawing();
         renderer_draw_target_to_screen(&app->renderer);
+        if (in_structure(app)) structure_x_draw_hud(app);
         if (app->profile.show_fps) DrawFPS(10, 10);
         EndDrawing();
     } else {
-        renderer_render_dimension_to_target(&app->renderer, dim, view, app->local_player_id);
+        renderer_render_dimension_to_target(&app->renderer, dim, view, app->local_player_id, &app->world);
     }
 }
 
@@ -3157,10 +3496,9 @@ static bool update_joining_screen(DemoApp* app, Dimension* dim, PlayerEntity* pl
 
     release_cursor_for_blocking_screen(app);
 
-    update_network_state(app, dim, player);
+    demo_update_network_state(app);
     dim = world_get_dimension(&app->world, app->dimension_id);
     player = dim ? local_player(app, dim) : nullptr;
-    if (dim) apply_received_paint_pixels(app, dim);
     if (app->net.in_lobby && dim && player && app->joining_restore_applied && app->joining_paint_history_complete) {
         demo_update_landscape_streaming(app, dim, player);
         if (GetTime() - app->joining_started >= 0.35) {
@@ -3287,12 +3625,12 @@ static void update_pause_menu(DemoApp* app, Dimension* dim) {
     }
 }
 
-static void tick_game_simulation(DemoApp* app, Dimension* dim, float frame_time) {
+static void tick_game_simulation(DemoApp* app, float frame_time) {
     app->fixed_accum += fminf(frame_time, 0.05f);
     constexpr float fixed_dt = 1.0f / 60.0f;
     u32 steps = 0;
     while (app->fixed_accum >= fixed_dt && steps < 3) {
-        fixed_update(app, dim, fixed_dt);
+        demo_fixed_step(app, fixed_dt);
         app->fixed_accum -= fixed_dt;
         ++steps;
     }
@@ -3301,21 +3639,23 @@ static void tick_game_simulation(DemoApp* app, Dimension* dim, float frame_time)
     }
 }
 
-static bool sync_session_from_network(DemoApp* app, Dimension* dim, PlayerEntity* player) {
-    if (!app->net.in_lobby) return false;
+static bool sync_session_from_network(DemoApp* app) {
+    if (!app->net.in_lobby)
+        return false;
 
     const bool entered_lobby = app->net.just_entered_lobby;
-    const bool session_changed = app->net.session_name[0] &&
-        std::strcmp(app->session_name, app->net.session_name) != 0;
-    const bool world_changed = app->net.world_name[0] &&
+    const bool session_changed =
+        app->net.session_name[0] && std::strcmp(app->session_name, app->net.session_name) != 0;
+    const bool world_changed =
+        app->net.world_name[0] &&
         std::strcmp(canonical_world_name(app->world_name), canonical_world_name(app->net.world_name)) != 0;
 
     if (session_changed || world_changed) {
         // Capture and durably flush the old world before changing the keys used to find
         // its session or rebuilding its dimension. Transitions already obscure gameplay,
         // so this is the safe place for the rare synchronous persistence barrier.
-        record_current_world_state(app);
-        save_profile(app);
+        demo_record_world_state(app);
+        demo_save_profile(app);
     }
 
     if (session_changed) {
@@ -3326,23 +3666,21 @@ static bool sync_session_from_network(DemoApp* app, Dimension* dim, PlayerEntity
     }
 
     bool rebuilt_world = false;
-    if (world_changed) {
+    // A lobby's host owns the world state. Even when its map name matches an open
+    // solo save, a new guest starts clean before applying the host's paint and progress.
+    if (world_changed || session_changed || (entered_lobby && network_guest(app))) {
+        app->joining_restore_applied = false;
+        app->joining_paint_history_complete = false;
         copy_world_name(app->world_name, sizeof(app->world_name), app->net.world_name);
         copy_world_name(app->profile.world_name, sizeof(app->profile.world_name), app->world_name);
         app->restore_sent_peer_ids.fill(0);
         mark_profile_dirty(app);
         demo_generate_world(app);
-        dim = world_get_dimension(&app->world, app->dimension_id);
-        player = local_player(app, dim);
         rebuilt_world = true;
     }
 
-    if (session_changed || world_changed) {
+    if ((session_changed || world_changed) && !network_guest(app)) {
         upsert_session(&app->profile, app->session_name, app->world_name);
-    }
-
-    if (session_changed && !world_changed && app->net.mode == net_client && !app->net.lobby_owner) {
-        apply_current_session_local_spawn(app, dim, player);
     }
 
     if (entered_lobby || session_changed || world_changed) {
@@ -3357,24 +3695,96 @@ static bool sync_session_from_network(DemoApp* app, Dimension* dim, PlayerEntity
     return rebuilt_world;
 }
 
-static bool update_network_state(DemoApp* app, Dimension* dim, PlayerEntity* player) {
+static void sync_structure_progress(DemoApp* app) {
+    auto& net = app->net;
+    if (!app->linked_worlds || !net.in_lobby)
+        return;
+    if (network_guest(app)) {
+        if (!net.received_structure_state.empty()) {
+            structure_x_load_shared(app, net.received_structure_state);
+            net.received_structure_state.clear();
+        }
+        return;
+    }
+    if (!net.lobby_owner)
+        return;
+    for (const auto& action : net.structure_actions) {
+        const u32 slot = find_remote_slot(app, action.peer);
+        if (!id_valid(slot) || action.level < 0 || action.level >= 6)
+            continue;
+        app->peer_structure_revision[slot] = 0; // Also reconcile a stale or declined request.
+        const auto id = app->remote_dimension_ids[slot];
+        if (id != app->structure_dimensions[action.level])
+            continue;
+        // The normal host snapshot send below satisfies a guest's refresh request.
+        if (action.text == "room_refresh") continue;
+        auto* dim = world_get_dimension(&app->world, id);
+        auto* player = dim ? arena_get(&dim->players, app->remote_player_ids[slot]) : nullptr;
+        if (!player)
+            continue;
+        const auto eye = world_delta_meters(player_eye_pos(dim, player), {}, dim->chunk_size_m);
+        const auto forward = forward_from_angles(player->yaw, player->pitch);
+        if (action.text.starts_with("item_"))
+            structure_x_handle_item(app, action.level, action.text, action.peer, eye, forward);
+        else if (action.text.starts_with("board "))
+            structure_puzzle_apply_remote(app, action.level, action.text);
+        else if (structure_x_validate_action(app, action.level, action.text, eye, forward))
+            structure_x_activate(app, action.level, action.text);
+    }
+    net.structure_actions.clear();
+    const double now = GetTime();
+    std::string snapshot;
+    for (u32 slot = 0; slot < max_players; ++slot) {
+        const auto peer = app->remote_peer_ids[slot];
+        auto& sent = app->peer_structure_revision[slot];
+        if (!peer || sent == app->structure_x.revision || (sent != 0 && now < app->next_structure_publish))
+            continue;
+        if (snapshot.empty())
+            snapshot = structure_x_save_shared(app->structure_x);
+        if (net_send_structure_message(&net, peer, net_packet_structure_state, 0, snapshot))
+            sent = app->structure_x.revision;
+    }
+    if (!snapshot.empty())
+        app->next_structure_publish = now + .1;
+}
+
+bool demo_update_network_state(DemoApp* app) {
+    auto* dim = world_get_dimension(&app->world, app->dimension_id);
+    auto* player = dim ? local_player(app, dim) : nullptr;
+    if (!player)
+        return false;
     net_set_local_player(&app->net, make_net_player_state(app, dim, player));
     net_update(&app->net);
-    const bool rebuilt_world = sync_session_from_network(app, dim, player);
+    bool rebuilt_world = sync_session_from_network(app);
     if (rebuilt_world) {
         dim = world_get_dimension(&app->world, app->dimension_id);
         player = local_player(app, dim);
-        if (!dim || !player) return true;
+        if (!dim || !player)
+            return true;
         net_set_local_player(&app->net, make_net_player_state(app, dim, player));
     }
 
     NetPlayerState restore{};
     if (net_take_player_restore(&app->net, &restore)) {
-        apply_net_player_state_to_local(app, dim, player, restore);
-        app->joining_restore_applied = true;
+        if (app->linked_worlds && restore.dimension_id != app->dimension_id) {
+            if (auto* dest = world_get_dimension(&app->world, restore.dimension_id)) {
+                const WorldPos wp{restore.dimension_id, restore.chunk, restore.local};
+                if (travel_to_position(app, wp, restore.yaw, restore.pitch)) {
+                    dim = dest;
+                    player = local_player(app, dim);
+                    rebuilt_world = true;
+                }
+            }
+        }
+        if (restore.dimension_id == app->dimension_id) {
+            apply_net_player_state_to_local(app, dim, player, restore);
+            app->joining_restore_applied = true;
+        }
     }
+    apply_received_paint_pixels(app, dim);
     sync_remote_players(app, dim);
-    record_current_world_state(app);
+    sync_structure_progress(app);
+    demo_record_world_state(app);
     autosave_profile_if_needed(app);
     return rebuilt_world;
 }
@@ -3386,16 +3796,17 @@ static void update_game(DemoApp* app) {
 
     if (update_host_left_screen(app)) return;
     if (update_joining_screen(app, dim, player)) return;
-    if (!app->paused && app->frame_input.escape_pressed) {
+    if (!app->paused && app->frame_input.escape_pressed && !(in_structure(app) && structure_x_modal(app))) {
         pause_game(app);
         if (only_local_player(app)) {
             app->fixed_accum = 0.0f;
         } else {
-            tick_game_simulation(app, dim, GetFrameTime());
+            tick_game_simulation(app, GetFrameTime());
+        dim = world_get_dimension(&app->world,app->dimension_id); player = local_player(app,dim);
         }
         demo_update_landscape_streaming(app, dim, player);
         player->aim_ray_active = false;
-        if (update_network_state(app, dim, player)) {
+        if (demo_update_network_state(app)) {
             dim = world_get_dimension(&app->world, app->dimension_id);
             player = local_player(app, dim);
             if (!dim || !player) return;
@@ -3412,11 +3823,14 @@ static void update_game(DemoApp* app) {
             if (only_local_player(app)) {
                 app->fixed_accum = 0.0f;
             } else {
-                tick_game_simulation(app, dim, GetFrameTime());
+                tick_game_simulation(app, GetFrameTime());
+                dim = world_get_dimension(&app->world, app->dimension_id);
+                player = dim ? local_player(app, dim) : nullptr;
+                if (!player) return;
             }
             demo_update_landscape_streaming(app, dim, player);
             player->aim_ray_active = false;
-            if (update_network_state(app, dim, player)) {
+            if (demo_update_network_state(app)) {
                 dim = world_get_dimension(&app->world, app->dimension_id);
                 player = local_player(app, dim);
                 if (!dim || !player) return;
@@ -3438,6 +3852,10 @@ static void update_game(DemoApp* app) {
         if (app->renderer.scale_power != before) mark_profile_dirty(app);
     }
     if (app->frame_input.f3_pressed) app->renderer.draw_physics_debug = !app->renderer.draw_physics_debug;
+    if (!app->paused && in_structure(app) && app->frame_input.f5_pressed) {
+        const auto it=std::find(app->structure_dimensions.begin(),app->structure_dimensions.end(),app->dimension_id);
+        structure_x_reload_room(app,static_cast<int>(it-app->structure_dimensions.begin()));
+    }
     if (app->frame_input.p_pressed) {
         renderer_toggle_pathtrace_comparison(&app->renderer);
     }
@@ -3448,16 +3866,18 @@ static void update_game(DemoApp* app) {
     }
     if (app->frame_input.c_pressed && app->net.in_lobby) net_copy_lobby_to_clipboard(&app->net);
 
-    collect_input(app, player);
-    tick_game_simulation(app, dim, GetFrameTime());
+    if (!in_structure(app) || !structure_x_modal(app)) collect_input(app, player);
+    else app->input = {};
+    tick_game_simulation(app, GetFrameTime());
+        dim = world_get_dimension(&app->world,app->dimension_id); player = local_player(app,dim);
     demo_update_landscape_streaming(app, dim, player);
-    update_player_aim_ray(app, dim, player);
-    if (update_network_state(app, dim, player)) {
+    if (!in_structure(app)) update_player_aim_ray(app, dim, player);
+    else player->aim_ray_active = false;
+    if (demo_update_network_state(app)) {
         dim = world_get_dimension(&app->world, app->dimension_id);
         player = local_player(app, dim);
         if (!dim || !player) return;
     }
-    apply_received_paint_pixels(app, dim);
     if (update_host_left_screen(app)) return;
 
     draw_game_scene(app, dim, player, true, true);
@@ -3489,7 +3909,7 @@ int demo_run_steam_host_smoke(double timeout_s, double hold_s) {
 
     auto* app = new DemoApp();
     demo_init(app);
-    net_host(&app->net, app->session_name, app->world_name);
+    net_host(&app->net, app->session_name, app->world_name, false);
     demo_generate_world(app);
 
     const double start = GetTime();

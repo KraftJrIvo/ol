@@ -5,22 +5,19 @@ partial behavior, or first-pass demo code.
 
 ## Rendering
 
-- Real skyboxes per dimension. Current code has gradient sky colors only.
-- Proper fog volume. Current fog is per-object/per-chunk color mixing, not depth fog.
+- Participating media. The raster renderer supports depth-based fog and per-dimension panoramas.
 - Sprite participation in radiance-cascade lighting. Mesh lighting is evaluated at
   world-surface texel resolution; sprites remain flat texture billboards.
-- Imported texture and normal-map assets. Procedural nearest-neighbor world textures,
-  meter-scaled planar UVs, sprites, and shared painted texels are implemented; a
-  general asset table and normal-map shader path are still pending.
+- Mesh normal maps and general-purpose asset loading. OL currently embeds the authored level geometry, UVs, textures and audio at build time.
 - Custom vertex/fragment shaders per mesh/sprite. Fields exist, but shader loading
   and binding are not implemented.
 - Material stacking beyond color, emission, and reflectivity resolution. Stack
   texture/shader/normal overrides are not yet resolved.
 - A chunk/TLAS lighting accelerator and general BVH refit path. Exact transformed
-  non-emissive triangles currently use a cached static BVH, players use a small
-  per-frame dynamic BVH, and moving emissive meshes use a compact non-occluding
-  triangle/CDF buffer without rebuilding the static region. The static scene still
-  has a guarded triangle cap.
+  non-emissive triangles currently use a cached static BVH, players use a separate
+  BVH that updates when their geometry or material changes, and moving emissive meshes
+  use a compact non-occluding triangle/CDF buffer without rebuilding the static
+  region. The static scene still has a guarded triangle cap.
 - Batched surface-lighting storage and dispatch. The renderer currently caches common
   uniforms/SSBO bindings, keeps stable filtered color separate from a persistent R8
   dynamic-shadow mask, and repairs carried anchor textures over visible L0 regions,
@@ -34,14 +31,12 @@ partial behavior, or first-pass demo code.
 - A compact spherical-harmonic irradiance/probe representation. The current RC path
   still stores directional radiance/occlusion in its atlas; SH irradiance has only
   been identified as a possible future bandwidth and batching improvement.
-- Normal RC reflected and indirect ray hits currently use the hit mesh's resolved
-  flat color. The optional full-frame reference carries authored planar UVs in its
-  separate triangles, but painted pixels reached by a secondary ray still need a
-  GPU paint-atlas indirection.
+- Reflected and indirect rays sample the hit mesh's base texture and material tint.
+  Resolving painted pixels on those secondary hits still needs a GPU paint atlas.
 - Real LOD generation/selection. A mesh can reference one LOD mesh, but there is no
   tool/import pipeline, streaming policy, or per-material LOD behavior.
 - Custom shader sprite paths are not complete.
-- Model/mesh import pipeline. Demo meshes are procedural boxes/wedges only.
+- Interactive, general-purpose mesh import. The included build tools convert Structure-X scenes and School maps.
 
 ## World And Editing
 
@@ -52,10 +47,7 @@ partial behavior, or first-pass demo code.
   demo has velocity-directed prefetch and bounded incremental load/unload commits,
   but other dimensions still generate eagerly.
 - Cross-chunk object bounds. Objects are assigned by origin chunk only.
-- Dimension persistence. Session naming exists in UI, but saving/loading world state
-  is not implemented.
-- Multiple active dimensions with players in different dimensions. The data model
-  supports it; the demo uses one dimension.
+- Saving arbitrary runtime geometry edits. Sessions currently persist dimension-relative poses, paint, Structure-X objects and puzzle progress.
 
 ## Physics
 
@@ -93,8 +85,4 @@ partial behavior, or first-pass demo code.
 
 ## Demo
 
-- Host/connect flow is a UI shell unless built out with Steamworks callbacks and
-  authoritative packets.
-- Player name/color are not persisted.
-- Other players are not yet shown from network snapshots.
 - Procedural playground is minimal and mostly box-based.

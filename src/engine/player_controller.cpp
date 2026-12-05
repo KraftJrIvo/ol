@@ -212,6 +212,20 @@ static bool find_walkable_surface(const Dimension* dim, const PlayerEntity* play
             found = true;
         }
     }
+    if (!dim->static_triangles.empty()) {
+        const float rise = snap_up + .002f;
+        const Vector3 center{0, support_radius + rise, 0};
+        const Vector3 cast{0, -(rise+snap_down+.002f), 0};
+        TriangleContact hit{};
+        if (physics_sweep_static_triangles(dim,feet,center,center,cast,cast,support_radius,&hit,true)) {
+            const double surface_y = feet_y + rise + cast.y*hit.time;
+            if ((!found || surface_y >= best_y) && (!found_center_slope || surface_y >= best_center_slope_y)) {
+                *out_y = surface_y;
+                if (out_normal) *out_normal = hit.normal;
+                return true;
+            }
+        }
+    }
     if (found_center_slope) {
         *out_y = best_center_slope_y;
         if (out_normal) *out_normal = best_center_slope_normal;
@@ -253,6 +267,12 @@ void player_sync_masses_to_pose(Dimension* dim, PlayerEntity* player, WorldPos f
 }
 
 bool player_can_use_height(const Dimension* dim, const PlayerEntity* player, WorldPos feet_pos, float height) {
+    if (!dim->static_triangles.empty()) {
+        const float radius = std::min(player->body_radius, height*.5f);
+        TriangleContact hit{};
+        if (physics_sweep_static_triangles(dim,feet_pos,{0,radius,0},{0,height-radius,0},
+            {},{},std::max(0.0f,radius-.006f),&hit)) return false;
+    }
     for (u32 i = 0; i < dim->physics.boxes.count; ++i) {
         const BoxCollider* box = &dim->physics.boxes.data[i];
         if (!box->axis_aligned) continue;
@@ -587,6 +607,59 @@ static Vector3 approach_horizontal_velocity(Vector3 current, Vector3 target, flo
     return current + delta * (max_delta / len);
 }
 
+static void resolve_triangle_motion(const Dimension* dim, PlayerEntity* player, WorldPos from,
+                                    WorldPos* target, bool horizontal, bool allow_step) {
+    if (dim->static_triangles.empty()) return;
+    const float radius = std::min(player->body_radius, player->current_height*.5f);
+    const Vector3 a{0,radius,0}, b{0,player->current_height-radius,0};
+    Vector3 remaining = world_delta_meters(*target,from,dim->chunk_size_m);
+    WorldPos at = from;
+    for (int i = 0; i < 5 && Vector3LengthSqr(remaining) > 1e-12f; ++i) {
+        TriangleContact hit{};
+        if (!physics_sweep_static_triangles(dim,at,a,b,remaining,remaining,radius,&hit)) {
+            worldpos_add_delta(&at,remaining,dim->chunk_size_m);
+            break;
+        }
+        if (i == 0 && horizontal && allow_step && hit.normal.y < .35f) {
+            // Step across a riser only if the complete capsule clears the way
+            // up, across, and back down to a walkable triangle.
+            const Vector3 lift{0,player_step_up_m+.002f,0};
+            TriangleContact step{};
+            const auto raised = worldpos_offset(at,lift,dim->chunk_size_m);
+            const auto across = worldpos_offset(raised,remaining,dim->chunk_size_m);
+            if (!physics_sweep_static_triangles(dim,at,a,b,lift,lift,radius,&step) &&
+                !physics_sweep_static_triangles(dim,raised,a,b,remaining,remaining,radius,&step) &&
+                physics_sweep_static_triangles(dim,across,a,b,-lift,-lift,radius,&step,true)) {
+                const auto landed = worldpos_offset(across,-lift*step.time,dim->chunk_size_m);
+                if (player_can_use_height(dim,player,landed,player->current_height)) {
+                    at = landed;
+                    player->on_ground = true;
+                    break;
+                }
+            }
+        }
+        Vector3 n = hit.normal;
+        worldpos_add_delta(&at,remaining*hit.time + n*(hit.penetration+.00015f),dim->chunk_size_m);
+        remaining = remaining*(1-hit.time);
+        const float into = Vector3DotProduct(remaining,n);
+        if (!horizontal && std::abs(n.y) >= .35f) {
+            if (n.y > 0 && player->velocity.y <= 0) player->on_ground = true;
+            if (n.y < 0 && player->velocity.y > 0) player->jump_variable_active = false;
+            player->velocity.y = 0;
+            break;
+        }
+        if (horizontal && n.y >= .35f && allow_step) {
+            remaining.y -= std::min(0.0f,into)/n.y;
+            player->on_ground = true;
+        } else {
+            if (horizontal && n.y > 0 && n.y < .35f) n = safe_norm({n.x,0,n.z});
+            remaining -= n*std::min(0.0f,Vector3DotProduct(remaining,n));
+            player->velocity -= n*std::min(0.0f,Vector3DotProduct(player->velocity,n));
+        }
+    }
+    *target = at;
+}
+
 void player_controller_step(Dimension* dim, PlayerEntity* player, const PlayerControllerInput& input, float dt) {
     if (!dim || !player || dt <= 0.0f) return;
 
@@ -673,7 +746,9 @@ void player_controller_step(Dimension* dim, PlayerEntity* player, const PlayerCo
     WorldPos previous_feet = feet;
     worldpos_add_delta(&feet, {0.0f, player->velocity.y * dt, 0.0f}, dim->chunk_size_m);
     resolve_vertical(dim, player, previous_feet, &feet, &player->velocity.y);
+    resolve_triangle_motion(dim,player,previous_feet,&feet,false,false);
 
+    const WorldPos horizontal_start = feet;
     previous_feet = feet;
     worldpos_add_delta(&feet, {player->velocity.x * dt, 0.0f, 0.0f}, dim->chunk_size_m);
     resolve_axis(dim, player, previous_feet, &feet, &player->velocity.x, true, grounded_before);
@@ -692,6 +767,7 @@ void player_controller_step(Dimension* dim, PlayerEntity* player, const PlayerCo
         player->velocity.z = 0.0f;
     }
     resolve_rotated_box_side_penetrations(dim, player, &feet, grounded_before);
+    resolve_triangle_motion(dim,player,horizontal_start,&feet,true,grounded_before);
     if (!player->on_ground) {
         resolve_walkable_landing_crossing(dim, player, frame_start_feet, &feet, &player->velocity.y);
     }

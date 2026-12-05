@@ -421,17 +421,26 @@ static void draw_world_dropdown(const MenuScreen& menu, const MenuLayout& layout
 
     const u32 visible = static_cast<u32>(fminf(
         static_cast<float>(max_visible_world_rows),
-        static_cast<float>(menu.world_count)));
+        static_cast<float>(menu.world_count - menu.world_scroll)));
     const Vector2 mouse = GetMousePosition();
     for (u32 i = 0; i < visible; ++i) {
         Rectangle row = world_row_rect(layout, static_cast<int>(i));
         const bool hot = point_in_rect(mouse, row);
         DrawRectangleRounded(row, 0.08f, 6, hot ? Color{24, 28, 34, 255} : Color{10, 12, 15, 255});
 
-        const char* name = (menu.world_names && menu.world_names[i]) ? menu.world_names[i] : "";
+        const int index = menu.world_scroll + static_cast<int>(i);
+        const char* name = (menu.world_names && menu.world_names[index]) ? menu.world_names[index] : "";
         const float size = fit_text_size(menu.renderer, name, 22.0f * layout.scale, row.width - 24.0f * layout.scale);
         const Vector2 m = measure_ui_text(menu.renderer, name, size);
         draw_ui_text(menu.renderer, name, {row.x + 12.0f * layout.scale, row.y + (row.height - m.y) * 0.5f - 1.0f}, size, WHITE);
+    }
+    if (menu.world_count > max_visible_world_rows) {
+        const float height = layout.world_list.height - 16 * layout.scale;
+        const float thumb = height * max_visible_world_rows / menu.world_count;
+        const float t = static_cast<float>(menu.world_scroll) / (menu.world_count - max_visible_world_rows);
+        DrawRectangleRounded({layout.world_list.x + layout.world_list.width - 9 * layout.scale,
+            layout.world_list.y + 8 * layout.scale + (height - thumb) * t, 4 * layout.scale, thumb},
+            0.8f, 4, Color{185,193,204,255});
     }
 }
 

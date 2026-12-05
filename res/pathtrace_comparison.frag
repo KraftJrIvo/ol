@@ -48,12 +48,15 @@ layout(std430, binding = 15) readonly buffer DynamicBvhNodes {
 
 // texture0 is the exact unlit raster base for the primary hit. This preserves
 // painted pixels as well as the engine's centred planar texture mapping.
+#include "content_texture.glsl"
+#include "punctual_lights.glsl"
 uniform sampler2D texture0;
 uniform sampler2D GRID_TEXTURE;
 uniform sampler2D GRASS_TEXTURE;
 uniform sampler2D STONE_TEXTURE;
 uniform sampler2D ROOF_TEXTURE;
 uniform vec2 RESOLUTION;
+uniform vec4 DEPTH_FOG;
 uniform vec3 CAMERA_POSITION;
 uniform vec3 CAMERA_FORWARD;
 uniform vec3 CAMERA_RIGHT;
@@ -68,6 +71,7 @@ uniform int DYNAMIC_BVH_NODE_COUNT;
 uniform float EMITTER_TOTAL_WEIGHT;
 uniform vec3 SKY_TOP_RADIANCE;
 uniform vec3 SKY_BOTTOM_RADIANCE;
+uniform int SKY_TEXTURE_ID;
 uniform float MAX_TRACE_DISTANCE;
 
 struct Hit {
@@ -100,6 +104,7 @@ vec2 randomVec2(inout uint state) {
 }
 
 vec3 environmentRadiance(vec3 direction) {
+    if (SKY_TEXTURE_ID >= 32) return 0.55 * pow(contentAlbedo(SKY_TEXTURE_ID, contentSkyUV(direction)), vec3(2.2));
     if (direction.y <= 0.0) return vec3(0.0);
     float height = sqrt(clamp(direction.y, 0.0, 1.0));
     return mix(SKY_BOTTOM_RADIANCE, SKY_TOP_RADIANCE, height);
@@ -320,7 +325,11 @@ bool bvhOccluded(
     return false;
 }
 
+#define PORTAL_REFERENCE
+#include "portal_transport.glsl"
+
 bool sceneOccluded(vec3 origin, vec3 direction, float maximumDistance) {
+    if (portalBlocks(origin,direction,maximumDistance)) return true;
     // Emitter meshes intentionally never enter either occluding BVH.
     return bvhOccluded(origin, direction, maximumDistance, false) ||
            bvhOccluded(origin, direction, maximumDistance, true);
@@ -349,6 +358,7 @@ vec3 materialAlbedo(Hit hit) {
     else if (hit.textureId == 4) texel = textureLod(GRASS_TEXTURE, hit.uv, 0.0).rgb;
     else if (hit.textureId == 5) texel = textureLod(STONE_TEXTURE, hit.uv, 0.0).rgb;
     else if (hit.textureId == 6) texel = textureLod(ROOF_TEXTURE, hit.uv, 0.0).rgb;
+    else if (hit.textureId >= 32) texel = contentAlbedo(hit.textureId, hit.uv);
     return hit.albedo * pow(max(texel, vec3(0.0)), vec3(2.2));
 }
 
@@ -472,6 +482,8 @@ vec3 sampleDirectEmitters(Hit surface, inout uint randomState) {
     return result;
 }
 
+#include "punctual_visibility.glsl"
+
 vec3 sampleDirectSky(Hit surface, inout uint randomState) {
     vec3 tangent;
     vec3 bitangent;
@@ -488,7 +500,8 @@ vec3 sampleDirectSky(Hit surface, inout uint randomState) {
     return sky;
 }
 
-vec3 tracePath(vec3 origin, vec3 direction, uint initialState) {
+vec3 tracePath(vec3 origin, vec3 direction, uint initialState, out float firstDistance) {
+    firstDistance = 0.0;
     uint randomState = initialState;
     vec3 radiance = vec3(0.0);
     vec3 throughput = vec3(1.0);
@@ -496,6 +509,13 @@ vec3 tracePath(vec3 origin, vec3 direction, uint initialState) {
     bool primaryRay = true;
     for (int bounce = 0; bounce < MAX_BOUNCES; ++bounce) {
         Hit hit = traceScene(origin, direction, primaryRay);
+        vec3 remote;
+        if (PORTALS_ACTIVE!=0 && portalReferenceIncoming(origin,direction,hit.exists?hit.t:MAX_TRACE_DISTANCE,
+                                               float(randomState & 65535u)/65536.0,MAX_BOUNCES-bounce,primaryRay,remote)) {
+            radiance += throughput*remote;
+            break;
+        }
+        if (primaryRay && hit.exists) firstDistance=hit.t;
         if (!hit.exists) {
             if (previousWasSpecular) radiance += throughput * environmentRadiance(direction);
             break;
@@ -516,8 +536,9 @@ vec3 tracePath(vec3 origin, vec3 direction, uint initialState) {
             origin = hit.position + hit.normal * (4.0 * EPS);
             previousWasSpecular = true;
         } else {
-            vec3 direct = sampleDirectEmitters(hit, randomState) +
-                sampleDirectSky(hit, randomState);
+            float potential;
+            vec3 direct = localPunctual(hit.position,hit.normal,false,potential) + sampleDirectEmitters(hit, randomState) +
+                sampleDirectSky(hit, randomState)+rootPortalPoints(hit.position,hit.normal);
             radiance += throughput * albedo * direct;
             throughput *= albedo;
             vec3 tangent;
@@ -565,13 +586,16 @@ void main() {
     vec3 direction = cameraDirection(gl_FragCoord.xy);
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     vec3 sum = vec3(0.0);
+    float primaryDepth=0.0;
     for (int sampleIndex = 0; sampleIndex < SAMPLES_PER_PIXEL; ++sampleIndex) {
         uint state = uint(pixel.x + pixel.y * int(RESOLUTION.x));
         state ^= uint(sampleIndex + 1) * 277803737u;
         state ^= 0x9e3779b9u;
-        sum += tracePath(CAMERA_POSITION, direction, state);
+        sum += tracePath(CAMERA_POSITION, direction, state, primaryDepth);
     }
     vec3 linearColor = sum / float(SAMPLES_PER_PIXEL);
     vec3 display = pow(acesFilm(max(linearColor, vec3(0.0))), vec3(1.0 / 2.2));
+    if (DEPTH_FOG.w > 0.0) display=mix(display,DEPTH_FOG.rgb,clamp(primaryDepth/DEPTH_FOG.w,0.0,1.0));
+    display=portalCameraFog.rgb+portalCameraFog.a*display;
     finalColor = vec4(display, 1.0);
 }

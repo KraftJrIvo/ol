@@ -1,9 +1,12 @@
 #include "engine/net.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #ifdef OL_USE_STEAMWORKS
 #include "steam/steam_api.h"
@@ -26,7 +29,10 @@ static void net_clear_peers(NetSession* net) {
     net->peer_ids.fill(0);
     net->remote_players.fill(NetPlayerState{});
     net->remote_player_valid.fill(false);
-    net->received_paint_count = 0;
+    net->received_paints.clear();
+    for (auto& queue : net->pending_paints) queue.clear();
+    net->structure_actions.clear();
+    net->received_structure_state.clear();
 }
 
 static bool net_find_peer(const NetSession* net, u64 peer_id, u32* out_idx) {
@@ -59,10 +65,12 @@ static void net_remove_peer_at(NetSession* net, u32 idx) {
     const u32 last = net->peer_count - 1;
     if (idx != last) {
         net->peer_ids[idx] = net->peer_ids[last];
+        net->pending_paints[idx]=std::move(net->pending_paints[last]);
         net->remote_players[idx] = net->remote_players[last];
         net->remote_player_valid[idx] = net->remote_player_valid[last];
     }
     net->peer_ids[last] = 0;
+    net->pending_paints[last].clear();
     net->remote_players[last] = NetPlayerState{};
     net->remote_player_valid[last] = false;
     net->peer_count--;
@@ -102,7 +110,11 @@ struct SteamNetState {
     CCallResult<SteamNetCallbacks, LobbyEnter_t> lobby_enter{};
     bool lobby_metadata_published = false;
     bool member_metadata_published = false;
+    bool copy_host_lobby_id = true;
 };
+
+// Includes dimension-aware paint batches and shared Structure-X actions.
+static constexpr char lobby_protocol_version[] = "0.2";
 
 static SteamNetState* steam_state(NetSession* net) {
     return static_cast<SteamNetState*>(net->steam_state);
@@ -137,7 +149,7 @@ static void steam_publish_lobby_metadata(NetSession* net) {
         SteamMatchmaking()->SetLobbyJoinable(lobby, true);
         SteamMatchmaking()->SetLobbyData(lobby, "name", net->session_name);
         SteamMatchmaking()->SetLobbyData(lobby, "world", net->world_name);
-        SteamMatchmaking()->SetLobbyData(lobby, "ol_version", "0.1");
+        SteamMatchmaking()->SetLobbyData(lobby, "ol_version", lobby_protocol_version);
         state->lobby_metadata_published = true;
     }
 
@@ -194,9 +206,10 @@ static void steam_finish_lobby_enter(NetSession* net, CSteamID lobby, bool creat
 
     steam_publish_lobby_metadata(net);
     if (net->lobby_owner) {
-        steam_copy_lobby_id_to_clipboard(net);
-        net_status(net, "Hosting Steam lobby %llu; id copied to clipboard",
-            static_cast<unsigned long long>(net->lobby_id));
+        const bool copy_id = steam_state(net)->copy_host_lobby_id;
+        if (copy_id) steam_copy_lobby_id_to_clipboard(net);
+        net_status(net, "Hosting Steam lobby %llu%s", static_cast<unsigned long long>(net->lobby_id),
+            copy_id ? " (id copied to clipboard)" : "");
     } else {
         net_status(net, "Joined Steam lobby %llu",
             static_cast<unsigned long long>(net->lobby_id));
@@ -211,7 +224,10 @@ void SteamNetCallbacks::OnLobbyCreated(LobbyCreated_t* res, bool io_failure) {
         net->mode = net_offline;
         net->in_lobby = false;
         net->lobby_owner = false;
-        net_status(net, "Steam lobby creation failed");
+        if (SteamUser() && !SteamUser()->BLoggedOn())
+            net_status(net, "Steam is offline. Reconnect the client to host a lobby.");
+        else
+            net_status(net, "Steam lobby creation failed (result %d)", res ? static_cast<int>(res->m_eResult) : -1);
         return;
     }
 
@@ -230,7 +246,16 @@ void SteamNetCallbacks::OnLobbyEnter(LobbyEnter_t* res, bool io_failure) {
         return;
     }
 
-    steam_finish_lobby_enter(net, CSteamID(res->m_ulSteamIDLobby), false);
+    const CSteamID lobby(res->m_ulSteamIDLobby);
+    const char* version = SteamMatchmaking()->GetLobbyData(lobby, "ol_version");
+    if (version && *version && std::strcmp(version, lobby_protocol_version) != 0) {
+        SteamMatchmaking()->LeaveLobby(lobby);
+        net->mode = net_offline;
+        net->in_lobby = false;
+        net_status(net, "This session uses a different OL network version");
+        return;
+    }
+    steam_finish_lobby_enter(net, lobby, false);
 }
 
 static void steam_on_messages_session_request(SteamNetworkingMessagesSessionRequest_t* request) {
@@ -308,6 +333,86 @@ static void steam_sync_lobby_members(NetSession* net) {
     }
 }
 
+struct StructureHeader {
+    NetPacketType type;
+    int level;
+    u64 lobby_id;
+};
+constexpr size_t structure_snapshot_limit = 128 * 1024;
+static bool receive_structure_message(NetSession* net, u64 from, const void* data, int bytes) {
+    if (bytes <= int(sizeof(StructureHeader)))
+        return false;
+    StructureHeader header;
+    std::memcpy(&header, data, sizeof(header));
+    if (header.type != net_packet_structure_action && header.type != net_packet_structure_state)
+        return false;
+    const char* payload = static_cast<const char*>(data) + sizeof(header);
+    const size_t size = bytes - sizeof(header);
+    if (header.lobby_id != net->lobby_id)
+        return true;
+    if (header.type == net_packet_structure_state && !net->lobby_owner && from == net->host_peer_id &&
+        size <= structure_snapshot_limit)
+        net->received_structure_state.assign(payload, size);
+    if (header.type == net_packet_structure_action && net->lobby_owner && header.level >= 0 &&
+        header.level < 6 && size <= 512 && net->structure_actions.size() < 256)
+        net->structure_actions.push_back({from, header.level, std::string(payload, size)});
+    return true;
+}
+
+struct PaintBatch {
+    NetPacketType type = net_packet_paint_batch;
+    u32 count = 0;
+    u64 lobby = 0;
+    std::array<NetPaintPixel, 128> pixels;
+};
+
+static bool receive_paint_batch(NetSession* net, u64 from, const void* data, int bytes) {
+    constexpr size_t header = offsetof(PaintBatch, pixels);
+    if (bytes < int(header))
+        return false;
+    PaintBatch batch;
+    std::memcpy(&batch, data, header);
+    if (batch.type != net_packet_paint_batch)
+        return false;
+    if (batch.lobby != net->lobby_id || batch.count > batch.pixels.size() ||
+        bytes != header + batch.count * sizeof(NetPaintPixel) ||
+        (!net->lobby_owner && from != net->host_peer_id))
+        return true;
+    std::memcpy(batch.pixels.data(), static_cast<const char*>(data) + header, bytes - header);
+    for (u32 n = 0; n < batch.count; ++n) {
+        const auto& pixel = batch.pixels[n];
+        if (net->lobby_owner && pixel.erase_radius_pixels < 0)
+            continue;
+        net->received_paints.push_back(pixel);
+        if (net->lobby_owner)
+            net_send_paint_pixel(net, pixel);
+    }
+    return true;
+}
+
+static void flush_paint_batches(NetSession* net) {
+    // A late join can carry the entire session drawing. Keep history, its completion
+    // marker and subsequent strokes in-order through Steam send-buffer backpressure.
+    PaintBatch batch;
+    batch.lobby = net->lobby_id;
+    for (u32 i = 0; i < net->peer_count; ++i) {
+        auto& queue = net->pending_paints[i];
+        SteamNetworkingIdentity identity{};
+        identity.SetSteamID64(net->peer_ids[i]);
+        for (int n = 0; n < 4 && !queue.empty(); ++n) {
+            batch.count = static_cast<u32>(std::min(queue.size(), batch.pixels.size()));
+            std::copy_n(queue.begin(), batch.count, batch.pixels.begin());
+            const auto bytes = offsetof(PaintBatch, pixels) + batch.count * sizeof(NetPaintPixel);
+            if (SteamNetworkingMessages()->SendMessageToUser(
+                    identity, &batch, static_cast<uint32>(bytes),
+                    k_nSteamNetworkingSend_Reliable | k_nSteamNetworkingSend_AutoRestartBrokenSession,
+                    0) != k_EResultOK)
+                break;
+            queue.erase(queue.begin(), queue.begin() + batch.count);
+        }
+    }
+}
+
 static void steam_receive(NetSession* net) {
     if (!net->in_lobby || !SteamNetworkingMessages()) return;
 
@@ -318,7 +423,12 @@ static void steam_receive(NetSession* net) {
         if (!msg) continue;
 
         const u64 from = msg->m_identityPeer.GetSteamID64();
-        if (from && from != net->local_peer_id && msg->m_cbSize == static_cast<int>(sizeof(NetPlayerStatePacket))) {
+        if (!net_find_peer(net,from,nullptr) || receive_structure_message(net,from,msg->m_pData,msg->m_cbSize) ||
+            receive_paint_batch(net,from,msg->m_pData,msg->m_cbSize)) {
+            msg->Release();
+            continue;
+        }
+        if (msg->m_cbSize == static_cast<int>(sizeof(NetPlayerStatePacket))) {
             steam_accept_peer_session(from);
 
             NetPlayerStatePacket packet{};
@@ -335,20 +445,12 @@ static void steam_receive(NetSession* net) {
                     net->remote_players[peer_idx] = packet.player;
                     net->remote_player_valid[peer_idx] = true;
                 }
-            } else if (packet.type == net_packet_restore_player) {
+            } else if (packet.type == net_packet_restore_player && !net->lobby_owner && from == net->host_peer_id) {
                 net->restore_player = packet.player;
                 net->restore_player.peer_id = net->local_peer_id;
                 net->restore_player_valid = true;
             }
-        } else if (from && from != net->local_peer_id && msg->m_cbSize == static_cast<int>(sizeof(NetPaintPixelPacket))) {
-            steam_accept_peer_session(from);
-            NetPaintPixelPacket packet{};
-            std::memcpy(&packet, msg->m_pData, sizeof(packet));
-            if (packet.type == net_packet_paint_pixel &&
-                (!packet.lobby_id || !net->lobby_id || packet.lobby_id == net->lobby_id) &&
-                net->received_paint_count < net->received_paints.size()) {
-                net->received_paints[net->received_paint_count++] = packet.pixel;
-            }
+
         }
 
         msg->Release();
@@ -432,7 +534,7 @@ void net_shutdown(NetSession* net) {
 #endif
 }
 
-void net_host(NetSession* net, const char* session_name, const char* world_name) {
+void net_host(NetSession* net, const char* session_name, const char* world_name, bool copy_lobby_id) {
     std::snprintf(net->session_name, sizeof(net->session_name), "%s",
         session_name && session_name[0] ? session_name : "session");
     std::snprintf(net->world_name, sizeof(net->world_name), "%s",
@@ -453,6 +555,7 @@ void net_host(NetSession* net, const char* session_name, const char* world_name)
     if (net->steam_available && SteamMatchmaking() && steam_state(net)) {
         steam_state(net)->lobby_metadata_published = false;
         steam_state(net)->member_metadata_published = false;
+        steam_state(net)->copy_host_lobby_id = copy_lobby_id;
         const SteamAPICall_t call = SteamMatchmaking()->CreateLobby(k_ELobbyTypeFriendsOnly, max_players);
         if (call == k_uAPICallInvalid) {
             net_status(net, "Steam lobby creation failed to start");
@@ -566,40 +669,54 @@ void net_set_local_player(NetSession* net, const NetPlayerState& player) {
     net->local_player_valid = true;
 }
 
-void net_send_paint_pixel(NetSession* net, const NetPaintPixel& pixel) {
+bool net_send_structure_message(NetSession* net, u64 recipient, NetPacketType type, int level,
+                                const std::string& text) {
 #ifdef OL_USE_STEAMWORKS
-    if (!net || !net->steam_available || !net->in_lobby || !SteamNetworkingMessages()) return;
-    NetPaintPixelPacket packet{};
-    packet.lobby_id = net->lobby_id;
-    packet.pixel = pixel;
-    for (u32 i = 0; i < net->peer_count; ++i) {
-        SteamNetworkingIdentity peer_identity{};
-        peer_identity.SetSteamID64(net->peer_ids[i]);
-        steam_accept_peer_session(net->peer_ids[i]);
-        SteamNetworkingMessages()->SendMessageToUser(
-            peer_identity,
-            &packet,
-            sizeof(packet),
-            k_nSteamNetworkingSend_Reliable | k_nSteamNetworkingSend_AutoRestartBrokenSession,
-            0);
-    }
+    if (!net->in_lobby || !net->steam_available || !SteamNetworkingMessages() ||
+        !net_find_peer(net, recipient, nullptr) || text.empty())
+        return false;
+    if (type == net_packet_structure_action) {
+        if (net->lobby_owner || recipient != net->host_peer_id || text.size() > 512)
+            return false;
+    } else if (type != net_packet_structure_state || !net->lobby_owner ||
+               text.size() > structure_snapshot_limit)
+        return false;
+    const StructureHeader header{type, level, net->lobby_id};
+    std::vector<char> packet(sizeof(header) + text.size());
+    std::memcpy(packet.data(), &header, sizeof(header));
+    std::memcpy(packet.data() + sizeof(header), text.data(), text.size());
+    SteamNetworkingIdentity identity{};
+    identity.SetSteamID64(recipient);
+    return SteamNetworkingMessages()->SendMessageToUser(
+               identity, packet.data(), static_cast<uint32>(packet.size()),
+               k_nSteamNetworkingSend_Reliable | k_nSteamNetworkingSend_AutoRestartBrokenSession,
+               0) == k_EResultOK;
 #else
-    (void)net;
-    (void)pixel;
+    return false;
 #endif
 }
 
+void net_send_paint_pixel(NetSession* net, const NetPaintPixel& pixel, u64 recipient) {
+    if (!net || !net->in_lobby)
+        return;
+    for (u32 i = 0; i < net->peer_count; ++i) {
+        const u64 peer = net->peer_ids[i];
+        if ((!recipient || peer == recipient) && (net->lobby_owner || peer == net->host_peer_id))
+            net->pending_paints[i].push_back(pixel);
+    }
+}
+
 bool net_take_paint_pixel(NetSession* net, NetPaintPixel* out_pixel) {
-    if (!net || !out_pixel || net->received_paint_count == 0) return false;
-    *out_pixel = net->received_paints[0];
-    for (u32 i = 1; i < net->received_paint_count; ++i) net->received_paints[i - 1] = net->received_paints[i];
-    --net->received_paint_count;
+    if (!net || !out_pixel || net->received_paints.empty())
+        return false;
+    *out_pixel = net->received_paints.front();
+    net->received_paints.pop_front();
     return true;
 }
 
-void net_send_player_restore(NetSession* net, u64 peer_id, const NetPlayerState& player) {
+bool net_send_player_restore(NetSession* net, u64 peer_id, const NetPlayerState& player) {
 #ifdef OL_USE_STEAMWORKS
-    if (!net->steam_available || !net->in_lobby || !SteamNetworkingMessages() || !peer_id) return;
+    if (!net->steam_available || !net->in_lobby || !SteamNetworkingMessages() || !peer_id) return false;
 
     NetPlayerStatePacket packet{};
     packet.type = net_packet_restore_player;
@@ -610,17 +727,18 @@ void net_send_player_restore(NetSession* net, u64 peer_id, const NetPlayerState&
     SteamNetworkingIdentity peer_identity{};
     peer_identity.SetSteamID64(peer_id);
     steam_accept_peer_session(peer_id);
-    SteamNetworkingMessages()->SendMessageToUser(
+    return SteamNetworkingMessages()->SendMessageToUser(
         peer_identity,
         &packet,
         sizeof(packet),
         k_nSteamNetworkingSend_Reliable,
         0
-    );
+    ) == k_EResultOK;
 #else
     (void)net;
     (void)peer_id;
     (void)player;
+    return false;
 #endif
 }
 
@@ -642,6 +760,7 @@ void net_update(NetSession* net) {
             if (net->host_left) return;
             steam_receive(net);
             if (net->just_entered_lobby) return;
+            flush_paint_batches(net);
             steam_send(net);
         }
     }

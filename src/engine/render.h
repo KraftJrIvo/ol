@@ -16,6 +16,13 @@ constexpr u32 render_texture_grass = 4;
 constexpr u32 render_texture_stone = 5;
 constexpr u32 render_texture_roof = 6;
 
+// These materials share a four-metre world projection. Separate meshes on a
+// continuous facade sample the same texel field, including at distant chunks.
+constexpr bool world_tiled_material(u32 texture_id) {
+    return texture_id == render_texture_grid || texture_id == render_texture_stone ||
+           texture_id == render_texture_roof;
+}
+
 struct CameraView {
     WorldPos anchor{};
     float eye_height = 1.4f;
@@ -45,6 +52,7 @@ struct MeshPaintSurfaceCache {
     i32 height = 0;
     Texture2D texture{};
     std::vector<u32> triangles{};
+    std::vector<u32> lod_triangles{};
 };
 
 struct RadianceCascadeSettings {
@@ -60,6 +68,8 @@ struct RadianceCascadeSettings {
 };
 
 struct MeshLightingSurfaceCache {
+    bool separate_albedo = false;
+    std::array<Vector4, 2> authored_uv_rows{};
     u32 mesh_id = invalid_id;
     u32 geometry_id = invalid_id;
     Vector3 normal = {0.0f, 1.0f, 0.0f};
@@ -126,9 +136,24 @@ struct RadiancePlayerShadowState {
     WorldPos feet{};
     float radius = 0.0f;
     float height = 0.0f;
+    Color color = WHITE;
 };
 
 struct RenderState {
+    struct WaterDrawCache* water_cache = nullptr;
+    struct PortalRenderCache* portal_cache = nullptr;
+    u64 portal_transport_signature = 0;
+    Shader portal_shader{};
+    bool portal_shader_ready = false;
+    u32 debug_portal_zone_count = 0;
+    double debug_portal_prepare_ms = 0.0;
+    u32 last_view_dimension = invalid_id;
+    bool last_view_had_portals = false;
+    bool warming_destination_surfaces = false;
+    std::unordered_map<u32, Texture2D> content_textures;
+    std::vector<u32> content_texels;
+    u32 content_texture_buffer = 0;
+    bool content_textures_dirty = false;
     RenderTexture2D target{};
     Texture2D white_texture{};
     Texture2D life_texture{};
@@ -141,6 +166,13 @@ struct RenderState {
     Texture2D edge_scene_depth_texture{};
     Shader sprite_alpha_shader{};
     Shader edge_depth_shader{};
+    Shader sky_shader{};
+    Shader mesh_raster_shader{};
+    Shader mesh_instance_shader{};
+    u32 mesh_instance_vao = 0;
+    u32 mesh_shape_buffer = 0;
+    u32 mesh_instance_buffer = 0;
+    bool instance_meshes = true;
     Shader radiance_cascade_shader{};
     Shader surface_lighting_shader{};
     Shader surface_shadow_composite_shader{};
@@ -240,12 +272,14 @@ struct RenderState {
     float radiance_emitter_total_weight = 0.0f;
     u64 radiance_frame = 0;
     u64 radiance_scene_signature = 0;
+    u64 radiance_cascade_signature = 0;
     u64 radiance_emitter_signature = 0;
     u32 radiance_emitter_stable_frames = 0;
     u64 radiance_topology_signature = 0;
     u64 radiance_settings_signature = 0;
     u64 radiance_player_signature = 0;
     ChunkCoord radiance_anchor_chunk{};
+    BoundingBox radiance_scene_bounds{};
     std::vector<RadiancePlayerShadowState> radiance_previous_players{};
     void* radiance_background_state = nullptr;
     int radiance_atlas_width = 0;
@@ -367,6 +401,8 @@ struct RenderState {
     double debug_post_world_ms = 0.0;
 };
 
+bool renderer_register_texture(RenderState* renderer, u32 id, const unsigned char* png, int size);
+Texture2D renderer_texture(RenderState* renderer, u32 id);
 void renderer_init(RenderState* renderer);
 void renderer_shutdown(RenderState* renderer);
 void renderer_change_scale(RenderState* renderer, int delta);
@@ -379,7 +415,7 @@ int renderer_surface_lighting_mip_level(
     int previous_mip_level);
 void renderer_ensure_target(RenderState* renderer);
 void renderer_draw_target_to_screen(RenderState* renderer);
-void renderer_render_dimension_to_target(RenderState* renderer, Dimension* dim, const CameraView& view, u32 local_player_id);
-void renderer_draw_dimension(RenderState* renderer, Dimension* dim, const CameraView& view, u32 local_player_id);
+void renderer_render_dimension_to_target(RenderState* renderer, Dimension* dim, const CameraView& view, u32 local_player_id, const World* world = nullptr);
+void renderer_draw_dimension(RenderState* renderer, Dimension* dim, const CameraView& view, u32 local_player_id, const World* world = nullptr);
 
 } // namespace ol

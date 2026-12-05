@@ -1,13 +1,43 @@
 # OL
 
-`OL` is a small C++/raylib 3D engine prototype with a data-oriented layout:
-named dimensions, chunk-relative coordinates, fixed-step physics, simple chunked
-rendering, and a demo app that can later host or join Steam lobbies from the same
-executable.
+OL is a C++20 first-person engine built on raylib. It hosts connected 3D worlds with chunk-relative coordinates, fixed-step physics, radiance cascades and an independent path-traced reference renderer.
+
+## Play
+
+Download the Windows x64 standalone ZIP from [Releases](https://github.com/kraftjrivo/ol/releases), extract it to a writable folder and run `ol.exe`. The Steam build in the same release supports lobbies through a running Steam client. It uses the development app ID 480.
+
+Enter a session name and click **host** to explore locally. A fresh profile starts with **hub** selected. Choose **Structure-X** in the world dropdown to begin directly in the starting corridor. Returning to a named session restores its saved position. The executable includes the maps, sounds and textures.
+
+| Hub district | Destinations |
+| --- | --- |
+| Bronze arcade | Structure-X. Use the three-digit PortCube to reach all six levels. |
+| Moss terraces | Playground, Hills and Cave. Walk into the sphere for Hills. |
+| School street | Flat 207, Dream Hub, The Well, White Room and Isle. The Well has a spherical gate. |
+
+The gateway marked **Hub** leads back to the concourse. The School areas use the original room layouts and artwork, native 3D meshes, collisions and room connections. Flat 207 uses the expanded apartment. The two platforming campaigns, the duplicate apartment and the original RPG systems are outside this world port.
+
+### Structure-X controls
+
+| Action | Control |
+| --- | --- |
+| Activate a button or adjust a digit | Aim at it and press E or left-click |
+| Grab, change distance, throw | Hold right mouse, scroll, then left-click to throw |
+| Store or retrieve an object | E to store. Tab or I opens inventory. Double-click or press Enter to retrieve. |
+| Use a symbol board | Aim and click to apply the selected rule. Scroll to choose a matching rule. |
+| Inspect a board | E opens it. Arrows select a cell, Tab cycles rules, Enter applies, Z/Y undo or redo, Esc closes. |
+| Use a portal | Walk into its opening. Hold Ctrl through the low tunnel in 001. |
+
+F5 reloads the current Structure-X room. In a solo or hosted game it resets the room's switches, display digits, sky, symbol puzzles and loose original props to their authored state. The player keeps their position, inventory and held items. Visiting items and other rooms keep their progress. Guests use F5 to refresh from the host's current state. Complete an active PortCube transfer before reloading. F3 toggles the physics debugger.
+
+The cube codes are **000** starting corridor, **001** test chamber, **002** apartment, **003** liminal space, **010** recursive portals and **900** symbol puzzles. In the starting corridor, follow it to the cube, walk around to its numbered face, then use the arrows above or below each digit. Press the button on top and walk into the sphere. The source revisions and asset conversion details are in [Structure-X](docs/licenses/Structure-X.md) and [School](docs/licenses/School.md).
+
+## Rendering
 
 Mesh lighting uses exact-triangle static/dynamic BVH path tracing, a compact moving
-emitter buffer, an infinite emissive sky, and every-frame world-anchored radiance
-cascades. Diffuse shadows, painted albedo, and immediate reflections live in face
+emitter buffer, an infinite emissive sky, and world-anchored radiance cascades.
+Animated lights refresh the probes immediately. With jitter disabled, static
+lighting reuses the probe atlas while the camera and players move within a chunk.
+Diffuse shadows, painted albedo, and immediate reflections live in face
 textures whose level-zero grid uses the world's `pixels_per_meter`; close shadows are
 traced per L0 world texel, while animated distant diffuse updates use coarser
 world-texture mip levels instead of screen-space shading.
@@ -19,16 +49,21 @@ Emissive meshes remain visible to camera and mirror paths but do not act as shad
 blockers. The `cave` demo map contains flying colored emitters, shadow geometry,
 mirrors, and polished surfaces.
 
+The developer grid uses thin neutral one-meter lines and a stronger line every
+four meters. It follows world coordinates on adjoining surfaces, including
+reflections. Cube lamps integrate light over their visible faces for a continuous
+falloff across walls and ceilings.
+
 ## Build
 
 ```powershell
-cmake -S . -B build
-cmake --build build --config Debug
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release
 ```
 
 If raylib is not installed, CMake first tries the local reference copy under
 `ref/plato/out/build/x64-Debug/_deps/raylib-src`, then falls back to downloading
-raylib 5.5. You can also pass a local copy explicitly:
+raylib 6.0. You can also pass a local copy explicitly:
 
 ```powershell
 cmake -S . -B build -DOL_RAYLIB_SOURCE_DIR=C:\path\to\raylib
@@ -58,14 +93,14 @@ cmake -S . -B build -DOL_USE_STEAMWORKS=ON -DSTEAMWORKS_SDK_DIR=C:\sdk\steamwork
   `5` bounces, no temporal accumulation)
 - `+` / `-`: change render scale
 - `Esc`: pause
-- Pause menu: adjust display settings and radiance-cascade quality, toggle lighting,
-  jitter, and corner merging, continue, or leave to the first menu
+- The pause menu controls display settings, render distance up to 64 chunks,
+  radiance-cascade quality, lighting, jitter, and corner merging.
 
 ## Tests
 
 ```powershell
-cmake --build build --config Debug --target ol_tests
-ctest --test-dir build -C Debug --output-on-failure
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
 ```
 
 Individual tests:
@@ -81,6 +116,8 @@ build\ol_tests.exe --lighting-cave-pathtrace
 build\ol_tests.exe --lighting-cave-seam
 build\ol_tests.exe --lighting-continuous-motion
 build\ol_tests.exe --hills-render-benchmark
+build\ol_tests.exe --hills-distance-benchmark
+build\ol_tests.exe --hills-paint-distance
 build\ol_tests.exe --cave-render-benchmark
 build\ol_tests.exe --cave-render-benchmark-hd
 build\ol_tests.exe --cave-stationary-regression
@@ -88,7 +125,7 @@ build\ol_tests.exe --cave-motion-benchmark
 build\ol_tests.exe --cave-motion-benchmark-hd
 ```
 
-With Visual Studio generators the executable may be under `build\Debug\`.
+With Visual Studio generators the Release executable is under `build\Release\`.
 
 The visual smoke tests use a hidden raylib window and write scene, cave-lighting,
 menu, and pause captures under `build\test-output\`. The exhaustive lighting tests
@@ -100,20 +137,28 @@ full-texture hash match, while an active shadow mask must match exactly. The fin
 exhaustive run reported zero rendered changes and zero hard or visible shadow-mask
 mismatches. The continuous-motion matrix samples fixed world texels while crossing
 every nearby anchor seam in both directions, including at million-chunk coordinates.
-The cave RC-to-independent-path-tracer comparison's maximum absolute error was
-`0.0185`.
+The cave comparison traces 16,384 CPU paths per texel. It covers direct light,
+an arch shadow, the ceiling, an emitter seen in a mirror, and two neighboring
+mirror texels that reflect a floor tile and its four-meter grid line.
 The hills benchmark covers streaming seams, edge paths, and lighting work at multiple
-render radii. On the reference machine, automatic stable-emitter target-surface
-prewarm produced a 7.323 ms moving average, 9.752 ms p95, and 12.242 ms maximum.
-The steady radius-20 case took 3.082 ms total with 0.270 ms of lighting overhead;
-these timings are measurements, not hardware-neutral guarantees. The cave benchmark
-compares animated-emitter handling with conservative legacy invalidation while
-checking bounded diffuse work, batched common GPU state, and reflective fireflies.
-Its `-hd` variant runs the same workload at 1920x1080. The
-final dynamic-path results were 7.514 ms average/13.598 ms p95/14.060 ms maximum
-versus 20.288 ms legacy at 960x540, and 9.019 ms average/17.084 ms p95/17.943 ms
-maximum versus 20.208 ms legacy at 1920x1080. Common radiance state averaged 4.00
-updates, 38.92 cache hits, and 5.00 SSBO binds per frame in that run.
+render radii. At the maximum setting it checks rendered depth from terrain in
+the 64th chunk ring, about one kilometre away. The distance benchmark holds a
+skyline view and then pans from the same spot at radii 16, 32 and 64. It reports 200 synchronized frames per view and
+300 frames walking forward through terrain boundaries, at 1720×720 with
+depth-tested edges, 16 indirect samples and four shadow samples.
+
+Back-to-back Release runs on an RTX 5090 gave these 95th-percentile frame
+times. The last column counts walking frames over the 8.33 ms budget for 120 FPS.
+
+| Hills radius | Held, before → after | Panning, before → after | Walking, before → after | Walking frames over budget |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 3.36 → 1.35 ms | 3.02 → 1.18 ms | 11.74 → 7.01 ms | 161 → 3 of 300 |
+| 32 | 6.81 → 1.73 ms | 6.76 → 1.29 ms | 15.42 → 7.19 ms | 278 → 4 of 300 |
+
+The cave benchmark compares animated-emitter handling with conservative
+legacy invalidation while checking bounded diffuse work, batched common GPU state,
+and reflective fireflies.
+Its `-hd` variant runs the same workload at 1920x1080.
 The stationary cave regression holds the supplied near-seam camera pose while its
 emitters animate, verifying that neighbor scenes and cascades become ready without
 submitting surface-prewarm texels or rebuilding the static scene. The changing
@@ -138,11 +183,16 @@ up to 64K texels and eight allocations per frame. Cave emitters change every fra
 so that automatic path submits zero face texels there; the forced benchmark path uses
 the smaller 16K/one-allocation budget. Common radiance uniforms and scene SSBO
 bindings are cached across per-face submissions.
-Walking is the motion benchmark's primary acceptance bucket. On the reference machine,
-production walking measured 12.438 ms average/13.930 ms p95/18.968 ms p99/19.386 ms
-maximum at 960x540 and 14.954/16.966/19.019/22.806 ms respectively at 1920x1080;
-the HD stationary p99 was 17.031 ms. Forced animated-emitter face prewarm measured
-worse and therefore remains an explicitly experimental, default-off comparison.
+The earlier cave traversal optimization was measured back to back on an RTX 5090
+using the same 396 walking frames in each Release build.
+These are synchronized, offscreen frame times from the production mode of
+`--cave-motion-benchmark-hd` at 1920x1080, with eight indirect samples and two shadow samples.
+
+| Version | Mean | p95 | p99 | Frames over 16.67 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Before (`0fe97cd`) | 16.40 ms | 18.54 ms | 20.88 ms | 185 / 396 |
+| After the cave traversal optimization | 7.41 ms | 8.27 ms | 10.16 ms | 0 / 396 |
+
 The interactive `P` reference owns a separately cached BVH covering the complete
 visual render radius. It traces authored mesh textures, painted primary pixels,
 emissive meshes, the sky, reflections, and ordinary player geometry without

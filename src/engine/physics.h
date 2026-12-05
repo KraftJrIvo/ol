@@ -9,6 +9,22 @@ namespace ol {
 
 struct Dimension;
 
+struct StaticTriangle {
+    WorldPos origin{};
+    Vector3 a{}, b{}, c{}, normal{}, bounds_min{}, bounds_max{};
+};
+
+struct TriangleContact {
+    float time = 1.0f;
+    float penetration = 0.0f;
+    float axis_fraction = 0.0f;
+    Vector3 normal{};
+};
+
+// The endpoints are offsets from origin. Equal endpoints describe a sphere.
+bool physics_sweep_static_triangles(const Dimension* dim, WorldPos origin, Vector3 a, Vector3 b,
+    Vector3 move_a, Vector3 move_b, float radius, TriangleContact* contact, bool walkable_only = false);
+
 struct CollisionFilter {
     u32 group = 1;
     u32 mask = 0xffffffffu;

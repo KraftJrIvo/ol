@@ -6,6 +6,8 @@
 #include "raylib.h"
 
 #include <array>
+#include <deque>
+#include <string>
 
 namespace ol {
 
@@ -22,7 +24,10 @@ enum NetPacketType : u32 {
     net_packet_welcome = 4,
     net_packet_player_state = 5,
     net_packet_restore_player = 6,
-    net_packet_paint_pixel = 7
+    net_packet_paint_pixel = 7,
+    net_packet_structure_action = 8,
+    net_packet_structure_state = 9,
+    net_packet_paint_batch = 10
 };
 
 struct NetPlayerState {
@@ -37,6 +42,7 @@ struct NetPlayerState {
     float current_height = 1.80f;
     Color color = WHITE;
     char name[32]{};
+    bool restore_applied = false;
     bool aim_ray_active = false;
     ChunkCoord aim_ray_start_chunk{};
     Vector3 aim_ray_start_local = {0.0f, 0.0f, 0.0f};
@@ -69,6 +75,7 @@ struct NetPlayerStatePacket {
 };
 
 struct NetPaintPixel {
+    u32 dimension_id = 0;
     ChunkCoord chunk{};
     Vector3 local{};
     Vector3 normal = {0.0f, 1.0f, 0.0f};
@@ -83,10 +90,10 @@ struct NetPaintPixel {
     float erase_radius_pixels = 0.0f;
 };
 
-struct NetPaintPixelPacket {
-    NetPacketType type = net_packet_paint_pixel;
-    u64 lobby_id = 0;
-    NetPaintPixel pixel{};
+struct NetStructureAction {
+    u64 peer = 0;
+    int level = 0;
+    std::string text;
 };
 
 struct NetSession {
@@ -112,8 +119,10 @@ struct NetSession {
     bool local_player_valid = false;
     NetPlayerState restore_player{};
     bool restore_player_valid = false;
-    u32 received_paint_count = 0;
-    std::array<NetPaintPixel, 64> received_paints{};
+    std::deque<NetStructureAction> structure_actions;
+    std::string received_structure_state;
+    std::deque<NetPaintPixel> received_paints;
+    std::array<std::deque<NetPaintPixel>,max_players> pending_paints;
     char session_name[32] = "session";
     char world_name[32] = "playground";
     char status[128]{};
@@ -122,15 +131,16 @@ struct NetSession {
 
 void net_init(NetSession* net);
 void net_shutdown(NetSession* net);
-void net_host(NetSession* net, const char* session_name, const char* world_name);
+void net_host(NetSession* net, const char* session_name, const char* world_name, bool copy_lobby_id = true);
 void net_join_from_clipboard(NetSession* net);
 void net_leave(NetSession* net);
 void net_copy_lobby_to_clipboard(NetSession* net);
 void net_set_local_player(NetSession* net, const NetPlayerState& player);
-void net_send_player_restore(NetSession* net, u64 peer_id, const NetPlayerState& player);
+bool net_send_player_restore(NetSession* net, u64 peer_id, const NetPlayerState& player);
 bool net_take_player_restore(NetSession* net, NetPlayerState* out_player);
-void net_send_paint_pixel(NetSession* net, const NetPaintPixel& pixel);
+void net_send_paint_pixel(NetSession* net, const NetPaintPixel& pixel, u64 recipient = 0);
 bool net_take_paint_pixel(NetSession* net, NetPaintPixel* out_pixel);
+bool net_send_structure_message(NetSession* net, u64 recipient, NetPacketType type, int level, const std::string& text);
 void net_update(NetSession* net);
 
 } // namespace ol

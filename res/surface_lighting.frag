@@ -7,13 +7,18 @@ const int MAX_LEVELS = 5;
 const int MAX_INDIRECT_SAMPLES = 64;
 const int MAX_SHADOW_SAMPLES = 16;
 const int MAX_EMITTER_TRIANGLES = 256;
-const int MAX_BVH_STACK = 64;
 
 in vec2 fragTexCoord;
 in vec4 fragColor;
 out vec4 finalColor;
 
-struct SceneTriangle { vec4 a; vec4 b; vec4 c; vec4 albedoReflectivity; vec4 emission; };
+struct SceneTriangle {
+    vec4 a;
+    vec4 b;
+    vec4 c;
+    vec4 albedoReflectivity;
+    vec4 uvBC;
+};
 struct EmitterTriangle {
     vec4 aCdf;
     vec4 bWeight;
@@ -24,12 +29,20 @@ struct EmitterTriangle {
 };
 struct BvhNode { vec4 boundsMin; vec4 boundsMax; uvec4 meta; };
 layout(std430, binding = 11) readonly buffer SceneTriangles { SceneTriangle sceneTriangles[]; };
-layout(std430, binding = 12) readonly buffer EmitterTriangles { EmitterTriangle emitterTriangles[]; };
+layout(std430, binding = 12) readonly buffer EmitterTriangles {
+    int emitterGroupEnd[MAX_EMITTER_TRIANGLES];
+    EmitterTriangle emitterTriangles[];
+};
 layout(std430, binding = 13) readonly buffer BvhNodes { BvhNode bvhNodes[]; };
 layout(std430, binding = 14) readonly buffer DynamicTriangles { SceneTriangle dynamicTriangles[]; };
 layout(std430, binding = 15) readonly buffer DynamicBvhNodes { BvhNode dynamicBvhNodes[]; };
 
+#include "content_texture.glsl"
+#include "punctual_lights.glsl"
 uniform sampler2D texture0;
+// Fixed slots above raylib's per-draw samplers. Individual constant indices
+// support hits on different materials in the same fragment invocation group.
+layout(binding = 6) uniform sampler2D hitTextures[6];
 uniform sampler2D texture1;
 uniform sampler2D texture2;
 uniform sampler2D texture3;
@@ -53,6 +66,7 @@ uniform vec3 VOLUME_SIZE;
 uniform vec3 LEVEL_VOLUME_MIN[MAX_LEVELS];
 uniform vec3 SKY_TOP_RADIANCE;
 uniform vec3 SKY_BOTTOM_RADIANCE;
+uniform int SKY_TEXTURE_ID;
 uniform float MAX_TRACE_DISTANCE;
 uniform vec3 MESH_ORIGIN;
 uniform vec3 SURFACE_NORMAL;
@@ -61,6 +75,8 @@ uniform vec3 SURFACE_BITANGENT;
 uniform float SURFACE_PLANE;
 uniform vec2 SURFACE_GRID_MIN;
 uniform vec2 SURFACE_GRID_SIZE;
+uniform vec4 MATERIAL_UV[2];
+uniform float GRID_LOD;
 uniform vec2 RESOLVE_TARGET_SIZE;
 uniform float PIXELS_PER_METER;
 uniform vec4 MATERIAL_TINT;
@@ -72,6 +88,7 @@ uniform float LIGHTING_WEIGHT;
 uniform float TEMPORAL_BLEND;
 uniform int DYNAMIC_SHADOW_ONLY;
 uniform int HAS_PAINT;
+uniform int SEPARATE_ALBEDO;
 uniform vec3 PAINT_TANGENT;
 uniform vec3 PAINT_BITANGENT;
 uniform vec2 PAINT_GRID_MIN;
@@ -86,6 +103,8 @@ struct Hit {
     vec3 albedo;
     float reflectivity;
     vec3 emission;
+    vec2 uv;
+    int textureId;
 };
 
 float hash13(vec3 p) {
@@ -95,24 +114,16 @@ float hash13(vec3 p) {
 }
 
 vec3 environmentRadiance(vec3 direction) {
+    if (SKY_TEXTURE_ID >= 32) return 0.55 * pow(contentAlbedo(SKY_TEXTURE_ID, contentSkyUV(direction)), vec3(2.2));
     if (direction.y<=0.0) return vec3(0.0);
     float height=sqrt(clamp(direction.y,0.0,1.0));
     return mix(SKY_BOTTOM_RADIANCE,SKY_TOP_RADIANCE,height);
 }
 
-bool intersectBounds(vec3 origin, vec3 direction, vec3 boundsMin, vec3 boundsMax, float maximumDistance) {
-    vec3 safeDirection=vec3(
-        abs(direction.x)<0.000001 ? (direction.x<0.0 ? -0.000001 : 0.000001) : direction.x,
-        abs(direction.y)<0.000001 ? (direction.y<0.0 ? -0.000001 : 0.000001) : direction.y,
-        abs(direction.z)<0.000001 ? (direction.z<0.0 ? -0.000001 : 0.000001) : direction.z);
-    vec3 inverse=1.0/safeDirection;
-    vec3 t0=(boundsMin-origin)*inverse;
-    vec3 t1=(boundsMax-origin)*inverse;
-    vec3 nearValues=min(t0,t1);
-    vec3 farValues=max(t0,t1);
-    float nearT=max(max(nearValues.x,nearValues.y),nearValues.z);
-    float farT=min(min(farValues.x,farValues.y),farValues.z);
-    return farT>=max(nearT,EPS) && nearT<maximumDistance;
+vec3 inverseRayDirection(vec3 direction) {
+    const float epsilon = 0.000001;
+    vec3 signValue = mix(vec3(1.0), vec3(-1.0), lessThan(direction, vec3(0.0)));
+    return signValue / max(abs(direction), vec3(epsilon));
 }
 
 bool intersectBoundsInv(
@@ -128,24 +139,25 @@ bool intersectBoundsInv(
 }
 
 bool intersectTriangle(vec3 origin, vec3 direction, SceneTriangle tri, float maximumDistance,
-                       out float t, out vec3 normal, out bool frontFacing) {
-    vec3 edge1=tri.b.xyz-tri.a.xyz;
-    vec3 edge2=tri.c.xyz-tri.a.xyz;
-    vec3 p=cross(direction,edge2);
-    float determinant=dot(edge1,p);
-    if (abs(determinant)<0.000001) return false;
-    float inverseDeterminant=1.0/determinant;
-    vec3 s=origin-tri.a.xyz;
-    float u=dot(s,p)*inverseDeterminant;
-    if (u<-0.00001 || u>1.00001) return false;
-    vec3 q=cross(s,edge1);
-    float v=dot(direction,q)*inverseDeterminant;
-    if (v<-0.00001 || u+v>1.00001) return false;
-    t=dot(edge2,q)*inverseDeterminant;
-    if (t<=EPS || t>=maximumDistance) return false;
-    normal=normalize(cross(edge1,edge2));
-    frontFacing=dot(normal,direction)<0.0;
+                       out float t, out vec3 normal, out bool frontFacing, out vec2 barycentric) {
+    vec3 edge1 = tri.b.xyz - tri.a.xyz;
+    vec3 edge2 = tri.c.xyz - tri.a.xyz;
+    vec3 p = cross(direction, edge2);
+    float determinant = dot(edge1, p);
+    if (abs(determinant) < 0.000001) return false;
+    float inverseDeterminant = 1.0 / determinant;
+    vec3 s = origin - tri.a.xyz;
+    float u = dot(s, p) * inverseDeterminant;
+    if (u < -0.00001 || u > 1.00001) return false;
+    vec3 q = cross(s, edge1);
+    float v = dot(direction, q) * inverseDeterminant;
+    if (v < -0.00001 || u + v > 1.00001) return false;
+    t = dot(edge2, q) * inverseDeterminant;
+    if (t <= EPS || t >= maximumDistance) return false;
+    normal = normalize(cross(edge1, edge2));
+    frontFacing = dot(normal,direction) < 0.0;
     if (!frontFacing) normal=-normal;
+    barycentric = vec2(u, v);
     return true;
 }
 
@@ -168,55 +180,44 @@ bool intersectsTriangleAny(
 }
 
 void traceBvh(
-    vec3 origin, vec3 direction, bool dynamicScene, bool skipEmissive,
-    inout Hit hit) {
-    int nodeCount=dynamicScene ? DYNAMIC_BVH_NODE_COUNT : BVH_NODE_COUNT;
-    int triangleLimit=dynamicScene ? DYNAMIC_TRIANGLE_COUNT : TRIANGLE_COUNT;
-    if (nodeCount>0) {
-        int stack[MAX_BVH_STACK];
-        int stackSize=1;
-        stack[0]=0;
-        int visits=0;
-        while (stackSize>0 && visits<nodeCount) {
-            int nodeIndex=stack[--stackSize];
-            ++visits;
-            if (nodeIndex<0 || nodeIndex>=nodeCount) continue;
-            BvhNode node;
-            if (dynamicScene) node=dynamicBvhNodes[nodeIndex];
-            else node=bvhNodes[nodeIndex];
-            if (!intersectBounds(origin,direction,node.boundsMin.xyz,node.boundsMax.xyz,hit.t)) continue;
-            int triangleCount=int(node.meta.w);
-            if (triangleCount>0) {
-                int first=int(node.meta.z);
-                for (int localIndex=0;localIndex<triangleCount;++localIndex) {
-                    int triangleIndex=first+localIndex;
-                    if (triangleIndex<0 || triangleIndex>=triangleLimit) continue;
-                    float candidateT;
-                    vec3 candidateNormal;
-                    bool candidateFrontFacing;
-                    SceneTriangle tri;
-                    if (dynamicScene) tri=dynamicTriangles[triangleIndex];
-                    else tri=sceneTriangles[triangleIndex];
-                    // Emissive meshes are visible geometry, but they are not
-                    // blockers.  Keeping this choice at traversal time lets a
-                    // mirror ray see the source while direct/sky visibility
-                    // rays continue through every light mesh.
-                    if (skipEmissive && length(tri.emission.rgb)>0.0001) continue;
-                    if (!intersectTriangle(
-                            origin,direction,tri,hit.t,candidateT,candidateNormal,candidateFrontFacing)) continue;
-                    hit.exists=true;
-                    hit.t=candidateT;
-                    hit.position=origin+direction*candidateT;
-                    hit.normal=candidateNormal;
-                    hit.frontFacing=candidateFrontFacing;
-                    hit.albedo=tri.albedoReflectivity.rgb;
-                    hit.reflectivity=tri.albedoReflectivity.a;
-                    hit.emission=tri.emission.rgb;
-                }
-            } else if (stackSize<=MAX_BVH_STACK-2) {
-                stack[stackSize++]=int(node.meta.x);
-                stack[stackSize++]=int(node.meta.y);
-            }
+    vec3 origin, vec3 direction, bool dynamicScene, inout Hit hit) {
+    int nodeCount = dynamicScene ? DYNAMIC_BVH_NODE_COUNT : BVH_NODE_COUNT;
+    int triangleLimit = dynamicScene ? DYNAMIC_TRIANGLE_COUNT : TRIANGLE_COUNT;
+    vec3 inverseDirection = inverseRayDirection(direction);
+    for (int nodeIndex = 0; nodeIndex < nodeCount;) {
+        BvhNode node;
+        if (dynamicScene) node = dynamicBvhNodes[nodeIndex];
+        else node = bvhNodes[nodeIndex];
+        ++nodeIndex;
+        int triangleCount = int(node.meta.w);
+        if (!intersectBoundsInv(origin, inverseDirection, node.boundsMin.xyz, node.boundsMax.xyz, hit.t)) {
+            if (triangleCount == 0) nodeIndex = int(node.meta.z);
+            continue;
+        }
+        int first = int(node.meta.z);
+        for (int localIndex = 0; localIndex < triangleCount; ++localIndex) {
+            int triangleIndex = first + localIndex;
+            if (triangleIndex < 0 || triangleIndex >= triangleLimit) continue;
+            float candidateT;
+            vec3 candidateNormal;
+            bool candidateFrontFacing;
+            SceneTriangle tri;
+            if (dynamicScene) tri = dynamicTriangles[triangleIndex];
+            else tri = sceneTriangles[triangleIndex];
+            vec2 barycentric;
+            if (!intersectTriangle(
+                    origin,direction,tri,hit.t,candidateT,candidateNormal,candidateFrontFacing,barycentric)) continue;
+            hit.exists = true;
+            hit.t = candidateT;
+            hit.position = origin + direction*candidateT;
+            hit.normal = candidateNormal;
+            hit.frontFacing = candidateFrontFacing;
+            hit.albedo = tri.albedoReflectivity.rgb;
+            hit.reflectivity = tri.albedoReflectivity.a;
+            vec2 uvA = vec2(tri.a.w, tri.b.w);
+            hit.uv = uvA + barycentric.x * (tri.uvBC.xy - uvA)
+                         + barycentric.y * (tri.uvBC.zw - uvA);
+            hit.textureId = int(tri.c.w);
         }
     }
 }
@@ -225,47 +226,36 @@ bool bvhOccluded(
     vec3 origin, vec3 direction, float maximumDistance, bool dynamicScene) {
     int nodeCount=dynamicScene ? DYNAMIC_BVH_NODE_COUNT : BVH_NODE_COUNT;
     int triangleLimit=dynamicScene ? DYNAMIC_TRIANGLE_COUNT : TRIANGLE_COUNT;
-    if (nodeCount<=0) return false;
-    vec3 safeDirection=vec3(
-        abs(direction.x)<0.000001 ? (direction.x<0.0 ? -0.000001 : 0.000001) : direction.x,
-        abs(direction.y)<0.000001 ? (direction.y<0.0 ? -0.000001 : 0.000001) : direction.y,
-        abs(direction.z)<0.000001 ? (direction.z<0.0 ? -0.000001 : 0.000001) : direction.z);
-    vec3 inverseDirection=1.0/safeDirection;
-    int stack[MAX_BVH_STACK];
-    int stackSize=1;
-    stack[0]=0;
-    int visits=0;
-    while (stackSize>0 && visits<nodeCount) {
-        int nodeIndex=stack[--stackSize];
-        ++visits;
-        if (nodeIndex<0 || nodeIndex>=nodeCount) continue;
+    vec3 inverseDirection = inverseRayDirection(direction);
+    for (int nodeIndex = 0; nodeIndex < nodeCount;) {
         BvhNode node;
-        if (dynamicScene) node=dynamicBvhNodes[nodeIndex];
-        else node=bvhNodes[nodeIndex];
-        if (!intersectBoundsInv(
-                origin,inverseDirection,node.boundsMin.xyz,node.boundsMax.xyz,
-                maximumDistance)) continue;
-        int triangleCount=int(node.meta.w);
-        if (triangleCount>0) {
-            int first=int(node.meta.z);
-            for (int localIndex=0;localIndex<triangleCount;++localIndex) {
-                int triangleIndex=first+localIndex;
-                if (triangleIndex<0 || triangleIndex>=triangleLimit) continue;
-                SceneTriangle tri;
-                if (dynamicScene) tri=dynamicTriangles[triangleIndex];
-                else tri=sceneTriangles[triangleIndex];
-                if (intersectsTriangleAny(
-                        origin,direction,tri,maximumDistance)) return true;
-            }
-        } else if (stackSize<=MAX_BVH_STACK-2) {
-            stack[stackSize++]=int(node.meta.x);
-            stack[stackSize++]=int(node.meta.y);
+        if (dynamicScene) node = dynamicBvhNodes[nodeIndex];
+        else node = bvhNodes[nodeIndex];
+        ++nodeIndex;
+        int triangleCount = int(node.meta.w);
+        if (!intersectBoundsInv(origin, inverseDirection, node.boundsMin.xyz, node.boundsMax.xyz, maximumDistance)) {
+            if (triangleCount == 0) nodeIndex = int(node.meta.z);
+            continue;
+        }
+        int first=int(node.meta.z);
+        for (int localIndex=0;localIndex<triangleCount;++localIndex) {
+            int triangleIndex=first+localIndex;
+            if (triangleIndex<0 || triangleIndex>=triangleLimit) continue;
+            SceneTriangle tri;
+            if (dynamicScene) tri=dynamicTriangles[triangleIndex];
+            else tri=sceneTriangles[triangleIndex];
+            if (intersectsTriangleAny(
+                    origin,direction,tri,maximumDistance)) return true;
         }
     }
     return false;
 }
 
+#define PORTAL_LIGHTFIELD
+#include "portal_transport.glsl"
+
 bool sceneOccluded(vec3 origin, vec3 direction, float maximumDistance) {
+    if (portalBlocks(origin,direction,maximumDistance)) return true;
     return bvhOccluded(origin,direction,maximumDistance,false) ||
            bvhOccluded(origin,direction,maximumDistance,true);
 }
@@ -279,13 +269,14 @@ void traceEmitterTriangles(vec3 origin, vec3 direction, inout Hit hit) {
         tri.b=vec4(emitter.bWeight.xyz,0.0);
         tri.c=vec4(emitter.cArea.xyz,0.0);
         tri.albedoReflectivity=vec4(1.0,1.0,1.0,0.0);
-        tri.emission=vec4(emitter.emission.rgb,0.0);
+        tri.uvBC=vec4(0.0);
         float candidateT;
         vec3 candidateNormal;
         bool candidateFrontFacing;
+        vec2 barycentric;
         if (!intersectTriangle(
                 origin,direction,tri,hit.t,
-                candidateT,candidateNormal,candidateFrontFacing)) continue;
+                candidateT,candidateNormal,candidateFrontFacing,barycentric)) continue;
         hit.exists=true;
         hit.t=candidateT;
         hit.position=origin+direction*candidateT;
@@ -294,23 +285,38 @@ void traceEmitterTriangles(vec3 origin, vec3 direction, inout Hit hit) {
         hit.albedo=vec3(1.0);
         hit.reflectivity=0.0;
         hit.emission=emitter.emission.rgb;
+        hit.textureId=0;
     }
 }
 
 Hit traceSceneMode(
     vec3 origin, vec3 direction, float maximumDistance, bool skipEmissive) {
     Hit hit;
-    hit.exists=false;
-    hit.frontFacing=true;
-    hit.t=maximumDistance;
-    hit.position=vec3(0.0);
-    hit.normal=vec3(0.0,1.0,0.0);
-    hit.albedo=vec3(0.0);
-    hit.reflectivity=0.0;
-    hit.emission=vec3(0.0);
-    traceBvh(origin,direction,false,skipEmissive,hit);
-    traceBvh(origin,direction,true,skipEmissive,hit);
+    hit.exists = false;
+    hit.frontFacing = true;
+    hit.t = maximumDistance;
+    hit.position = vec3(0.0);
+    hit.normal = vec3(0.0, 1.0, 0.0);
+    hit.albedo = vec3(0.0);
+    hit.reflectivity = 0.0;
+    hit.emission = vec3(0.0);
+    hit.textureId = 0;
+    hit.uv = vec2(0.0);
+    traceBvh(origin, direction, false, hit);
+    traceBvh(origin, direction, true, hit);
     if (!skipEmissive) traceEmitterTriangles(origin,direction,hit);
+    // Sample only the closest hit. Visibility rays never fetch albedo.
+    vec3 texel = vec3(1.0);
+    switch (hit.textureId) {
+        case 1: texel = textureLod(hitTextures[0], hit.uv, 0.0).rgb; break;
+        case 2: texel = textureLod(hitTextures[1], hit.uv, 0.0).rgb; break;
+        case 3: texel = textureLod(hitTextures[2], hit.uv, 0.0).rgb; break;
+        case 4: texel = textureLod(hitTextures[3], hit.uv, 0.0).rgb; break;
+        case 5: texel = textureLod(hitTextures[4], hit.uv, 0.0).rgb; break;
+        default: if (hit.textureId >= 32) texel = contentAlbedo(hit.textureId, hit.uv); break;
+        case 6: texel = textureLod(hitTextures[5], hit.uv, 0.0).rgb; break;
+    }
+    hit.albedo *= pow(texel, vec3(2.2));
     return hit;
 }
 
@@ -322,28 +328,42 @@ Hit traceOccluders(vec3 origin, vec3 direction, float maximumDistance) {
     return traceSceneMode(origin,direction,maximumDistance,true);
 }
 
-vec2 directionToDisk(vec3 direction) {
-    if (direction.y>0.999999) return vec2(0,1);
-    return 0.5*sqrt(2.0/max(0.000001,1.0-direction.y))*direction.xz;
+// The probe stores directions over the whole square in octahedral coordinates.
+vec2 signNonZero(vec2 value) {
+    return mix(vec2(-1.0), vec2(1.0), greaterThanEqual(value, vec2(0.0)));
 }
 
-vec4 sampleProbe(int level, vec3 probe, vec3 direction) {
-    int levelSide=ANGULAR_RES_0*PROBE_COUNT_0;
-    int angularSize=ANGULAR_RES_0<<level;
-    vec2 origin=vec2(level*levelSide+int(probe.x)*angularSize,
-                     int(probe.z)*levelSide+int(probe.y)*angularSize);
-    vec2 disk=directionToDisk(direction);
-    float safeRadius=max(0.0,1.0-1.5/float(angularSize));
-    if (length(disk)>safeRadius) disk*=safeRadius/max(length(disk),0.000001);
-    vec2 pixel=origin+clamp((disk+1.0)*0.5*float(angularSize),
-                            vec2(0.5),vec2(float(angularSize)-0.5));
-    return texture(texture1,pixel/vec2(textureSize(texture1,0)));
+vec2 directionToProbeUv(vec3 direction) {
+    vec2 p = direction.xz / dot(abs(direction), vec3(1.0));
+    if (direction.y < 0.0) p = (1.0 - abs(p.yx)) * signNonZero(p);
+    return p * 0.5 + 0.5;
 }
 
-vec4 interpolateLevel(int level, vec3 position, vec3 normal, vec3 direction) {
+vec4 sampleProbe(int level, vec3 probe, vec2 uv) {
+    int count = PROBE_COUNT_0 >> level;
+    int size = ANGULAR_RES_0 << level;
+    // Level zero occupies the left column. Stack the smaller levels on the right.
+    ivec2 tile = ivec2(int(probe.x), int(probe.z) * count + int(probe.y)) * (size + 2);
+    if (level > 0) {
+        tile.x += (ANGULAR_RES_0 + 2) * PROBE_COUNT_0;
+        // Sum the preceding level heights (ANGULAR_RES_0 * PROBE_COUNT_0 + 2 * n) * n
+        // for n = PROBE_COUNT_0 / 2, / 4, ... through 2 * count.
+        tile.y += ANGULAR_RES_0 * PROBE_COUNT_0 * (PROBE_COUNT_0 - 2 * count)
+                + 2 * (PROBE_COUNT_0 * PROBE_COUNT_0 - 4 * count * count) / 3;
+    }
+    vec2 pixel = vec2(tile) + 1.0 + uv * float(size);
+    return textureLod(texture1, pixel / vec2(textureSize(texture1, 0)), 0.0);
+}
+
+vec4 interpolateLevel(int level, vec3 position, vec3 normal, vec2 uv) {
     int probeCount=max(1,PROBE_COUNT_0>>level);
     vec3 spacing=VOLUME_SIZE/float(probeCount);
     vec3 levelMin=LEVEL_VOLUME_MIN[level];
+    if (probeCount == 1) {
+        float facing = dot(levelMin + 0.5 * spacing - position, normal);
+        float weight = smoothstep(-0.15 * length(spacing), 0.35 * length(spacing), facing);
+        return weight > 0.00001 ? sampleProbe(level, vec3(0.0), uv) : vec4(0.0);
+    }
     vec3 coordinate=(position-levelMin)/spacing-0.5;
     vec3 base=floor(coordinate);
     vec3 fraction=fract(coordinate);
@@ -357,7 +377,7 @@ vec4 interpolateLevel(int level, vec3 position, vec3 normal, vec3 direction) {
         vec3 probePosition=levelMin+(probe+0.5)*spacing;
         weight*=smoothstep(-0.15*length(spacing),0.35*length(spacing),
                            dot(probePosition-position,normal));
-        value+=sampleProbe(level,probe,direction)*weight;
+        value+=sampleProbe(level,probe,uv)*weight;
         weightSum+=weight;
     }
     return weightSum>0.00001 ? value/weightSum : vec4(0.0);
@@ -371,12 +391,12 @@ float cascadeCoverage(vec3 position) {
     return smoothstep(0.0,fadeWidth,nearestEdge);
 }
 
-vec3 sampleCascade(vec3 position, vec3 normal, vec3 direction) {
+vec3 sampleCascade(vec3 position, vec3 normal, vec2 uv) {
     vec3 radiance=vec3(0.0);
     float opacity=0.0;
     for (int level=0;level<MAX_LEVELS;++level) {
         if (level>=LEVEL_COUNT) break;
-        vec4 segment=interpolateLevel(level,position,normal,direction);
+        vec4 segment=interpolateLevel(level,position,normal,uv);
         radiance+=(1.0-opacity)*segment.rgb;
         opacity+=(1.0-opacity)*segment.a;
         if (opacity>0.999) break;
@@ -389,7 +409,7 @@ vec3 sampleCascade(vec3 position, vec3 normal, vec3 direction) {
     return radiance;
 }
 
-vec3 sampleCascadeCornerMerged(vec3 position, vec3 normal, vec3 direction) {
+vec3 sampleCascadeCornerMerged(vec3 position, vec3 normal, vec2 uv) {
     vec3 spacing=VOLUME_SIZE/float(PROBE_COUNT_0);
     vec3 levelMin=LEVEL_VOLUME_MIN[0];
     vec3 coordinate=(position-levelMin)/spacing-0.5;
@@ -405,19 +425,19 @@ vec3 sampleCascadeCornerMerged(vec3 position, vec3 normal, vec3 direction) {
         vec3 probePosition=levelMin+(probe+0.5)*spacing;
         weight*=smoothstep(-0.15*length(spacing),0.35*length(spacing),
                            dot(probePosition-position,normal));
-        vec4 nearSegment=sampleProbe(0,probe,direction);
+        vec4 nearSegment=sampleProbe(0,probe,uv);
         vec3 radiance=nearSegment.rgb;
         float opacity=nearSegment.a;
         for (int level=1;level<MAX_LEVELS;++level) {
             if (level>=LEVEL_COUNT || opacity>0.999) break;
-            vec4 farSegment=interpolateLevel(level,probePosition,normal,direction);
+            vec4 farSegment=interpolateLevel(level,probePosition,normal,uv);
             radiance+=(1.0-opacity)*farSegment.rgb;
             opacity+=(1.0-opacity)*farSegment.a;
         }
         weighted+=radiance*weight;
         weightSum+=weight;
     }
-    return weightSum>0.00001 ? weighted/weightSum : sampleCascade(position,normal,direction);
+    return weightSum>0.00001 ? weighted/weightSum : sampleCascade(position,normal,uv);
 }
 
 void buildBasis(vec3 normal, out vec3 tangent, out vec3 bitangent) {
@@ -432,188 +452,7 @@ vec3 cosineHemisphere(vec2 u) {
     return vec3(radius*cos(angle),radius*sin(angle),sqrt(max(0.0,1.0-u.x)));
 }
 
-int finiteEmitterSampleCount() {
-    int representedGroups=min(EMITTER_MESH_COUNT,MAX_SHADOW_SAMPLES);
-    return clamp(max(SHADOW_SAMPLE_COUNT,representedGroups),1,MAX_SHADOW_SAMPLES);
-}
-
-float emitterSurfaceImportance(int emitterIndex, vec3 position, vec3 normal) {
-    EmitterTriangle emitter=emitterTriangles[emitterIndex];
-    if (emitter.surfaceNormalMeta.w<0.5) return 0.0;
-    vec3 delta=emitter.surfaceCenterArea.xyz-position;
-    float distanceSquared=dot(delta,delta);
-    if (distanceSquared<=EPS*EPS) return 0.0;
-    vec3 direction=delta*inversesqrt(distanceSquared);
-    float surfaceCosine=max(dot(normal,direction),0.0);
-    float lightCosine=max(dot(emitter.surfaceNormalMeta.xyz,-direction),0.0);
-    float luminance=max(dot(emitter.emission.rgb,vec3(0.2126,0.7152,0.0722)),0.0001);
-    return emitter.surfaceCenterArea.w*luminance*surfaceCosine*lightCosine/
-           max(distanceSquared,EPS*EPS);
-}
-
-int selectFiniteEmitter(
-    vec3 position, vec3 normal, int sampleIndex, int sampleCount,
-    out float sampleNormalization, out vec2 triangleXi) {
-    const float golden=0.61803398875;
-    int groupCount=clamp(EMITTER_MESH_COUNT,1,EMITTER_COUNT);
-    int groupIndex=0;
-    int localSampleIndex=sampleIndex;
-    int groupSampleCount=1;
-    float receiverRotation=0.0;
-
-    if (groupCount<=MAX_SHADOW_SAMPLES) {
-        // Enumerate every emissive mesh before spending additional shadow
-        // samples.  This is a stratified sum over emitters, not a lottery in
-        // which a small or differently coloured source can disappear.
-        groupIndex=sampleIndex%groupCount;
-        localSampleIndex=sampleIndex/groupCount;
-        groupSampleCount=(sampleCount+groupCount-1-groupIndex)/groupCount;
-        sampleNormalization=1.0/float(groupSampleCount);
-        if (JITTER_ENABLED!=0) {
-            receiverRotation=hash13(
-                position+float(FRAME_INDEX+groupIndex)*vec3(0.17,0.31,0.47));
-        }
-    } else {
-        // More source meshes than the fixed shader sample budget: retain an
-        // unbiased power-weighted group choice, then importance-sample a
-        // receiver-facing triangle inside the selected mesh.
-        float groupRotation=JITTER_ENABLED!=0
-            ? hash13(position+float(FRAME_INDEX)*vec3(0.17,0.31,0.47))
-            : 0.0;
-        float groupTarget=fract((float(sampleIndex)+0.5)/float(sampleCount)+groupRotation)*
-                          EMITTER_TOTAL_WEIGHT;
-        int globalSelected=min(EMITTER_COUNT-1,MAX_EMITTER_TRIANGLES-1);
-        for (int i=0;i<MAX_EMITTER_TRIANGLES;++i) {
-            if (i>=EMITTER_COUNT) break;
-            if (groupTarget<=emitterTriangles[i].aCdf.w) { globalSelected=i; break; }
-        }
-        groupIndex=int(floor(emitterTriangles[globalSelected].emission.w+0.5));
-        float groupWeight=0.0;
-        for (int i=0;i<MAX_EMITTER_TRIANGLES;++i) {
-            if (i>=EMITTER_COUNT) break;
-            if (int(floor(emitterTriangles[i].emission.w+0.5))==groupIndex) {
-                groupWeight+=emitterTriangles[i].bWeight.w;
-            }
-        }
-        sampleNormalization=EMITTER_TOTAL_WEIGHT/
-            max(float(sampleCount)*groupWeight,0.000001);
-        receiverRotation=JITTER_ENABLED!=0
-            ? hash13(position+float(FRAME_INDEX+sampleIndex)*vec3(0.29,0.13,0.41))
-            : 0.0;
-    }
-
-    // Emitter records are sorted into contiguous mesh groups on the CPU.
-    // Find the selected range once so the two receiver-importance passes do
-    // not rescan every triangle of every other light for each shadow sample.
-    int groupFirst=-1;
-    int groupEnd=-1;
-    for (int i=0;i<MAX_EMITTER_TRIANGLES;++i) {
-        if (i>=EMITTER_COUNT) break;
-        int candidateGroup=int(floor(emitterTriangles[i].emission.w+0.5));
-        if (candidateGroup==groupIndex) {
-            if (groupFirst<0) groupFirst=i;
-            groupEnd=i+1;
-        } else if (groupFirst>=0) {
-            break;
-        }
-    }
-    if (groupFirst<0) return -1;
-
-    float importanceTotal=0.0;
-    for (int localIndex=0;localIndex<MAX_EMITTER_TRIANGLES;++localIndex) {
-        int i=groupFirst+localIndex;
-        if (i>=groupEnd) break;
-        importanceTotal+=emitterSurfaceImportance(i,position,normal);
-    }
-    if (importanceTotal<=0.0000001) return -1;
-
-    float localStratum=groupCount<=MAX_SHADOW_SAMPLES
-        ? (float(localSampleIndex)+0.5)/float(groupSampleCount)
-        : fract((float(sampleIndex)+0.5)*golden);
-    float target=fract(localStratum+receiverRotation)*importanceTotal;
-    float accumulated=0.0;
-    float selectedImportance=0.0;
-    int selected=-1;
-    for (int localIndex=0;localIndex<MAX_EMITTER_TRIANGLES;++localIndex) {
-        int i=groupFirst+localIndex;
-        if (i>=groupEnd) break;
-        float importance=emitterSurfaceImportance(i,position,normal);
-        accumulated+=importance;
-        if (selected<0 && target<=accumulated) {
-            selected=i;
-            selectedImportance=importance;
-        }
-    }
-    if (selected<0 || selectedImportance<=0.0000001) return -1;
-
-    // The selected record is the first exact triangle of a contiguous
-    // coplanar emitter surface. Select one of that surface's real triangles by
-    // area, then apply the inverse surface and triangle probabilities.
-    EmitterTriangle selectedSurface=emitterTriangles[selected];
-    int surfaceTriangleCount=max(1,int(floor(selectedSurface.surfaceNormalMeta.w+0.5)));
-    float surfaceArea=max(selectedSurface.surfaceCenterArea.w,0.000001);
-    float sequence=float(localSampleIndex)+0.5;
-    vec2 groupOffset=vec2(float(groupIndex)*golden,float(groupIndex)*golden*golden);
-    float triangleTarget=fract(sequence*golden*golden*golden+groupOffset.y+receiverRotation*0.37)*
-                         surfaceArea;
-    float triangleAccumulated=0.0;
-    int selectedTriangle=selected;
-    for (int localIndex=0;localIndex<MAX_EMITTER_TRIANGLES;++localIndex) {
-        if (localIndex>=surfaceTriangleCount || selected+localIndex>=EMITTER_COUNT) break;
-        int triangleIndex=selected+localIndex;
-        triangleAccumulated+=max(emitterTriangles[triangleIndex].cArea.w,0.0);
-        if (triangleTarget<=triangleAccumulated) {
-            selectedTriangle=triangleIndex;
-            break;
-        }
-    }
-    float triangleArea=max(emitterTriangles[selectedTriangle].cArea.w,0.000001);
-    sampleNormalization*=importanceTotal/selectedImportance*surfaceArea/triangleArea;
-
-    triangleXi=fract(vec2(sequence*golden,sequence*golden*golden)+groupOffset);
-    if (JITTER_ENABLED!=0) triangleXi=fract(triangleXi+vec2(receiverRotation,receiverRotation*0.73));
-    return selectedTriangle;
-}
-
-vec3 sampleFiniteEmitters(vec3 position, vec3 normal) {
-    if (EMITTER_COUNT<=0 || EMITTER_TOTAL_WEIGHT<=0.0) return vec3(0.0);
-    int count=finiteEmitterSampleCount();
-    vec3 result=vec3(0.0);
-    for (int sampleIndex=0;sampleIndex<MAX_SHADOW_SAMPLES;++sampleIndex) {
-        if (sampleIndex>=count) break;
-        float sampleNormalization=0.0;
-        vec2 xi=vec2(0.0);
-        int selected=selectFiniteEmitter(
-            position,normal,sampleIndex,count,sampleNormalization,xi);
-        if (selected<0) continue;
-        EmitterTriangle emitter=emitterTriangles[selected];
-        float root=sqrt(xi.x);
-        float w0=1.0-root;
-        float w1=root*(1.0-xi.y);
-        float w2=root*xi.y;
-        vec3 lightPoint=emitter.aCdf.xyz*w0+emitter.bWeight.xyz*w1+emitter.cArea.xyz*w2;
-        vec3 lightNormal=emitter.surfaceNormalMeta.xyz;
-        vec3 delta=lightPoint-position;
-        float distanceSquared=dot(delta,delta);
-        if (distanceSquared<=EPS*EPS) continue;
-        float distance=sqrt(distanceSquared);
-        vec3 direction=delta/distance;
-        float surfaceCosine=max(dot(normal,direction),0.0);
-        float lightCosine=max(dot(lightNormal,-direction),0.0);
-        if (surfaceCosine<=0.0 || lightCosine<=0.0) continue;
-        vec3 shadowOrigin=position+normal*(4.0*EPS);
-        vec3 shadowDelta=lightPoint-shadowOrigin;
-        float shadowDistance=length(shadowDelta);
-        if (sceneOccluded(
-                shadowOrigin,shadowDelta/max(shadowDistance,EPS),
-                max(shadowDistance-4.0*EPS,EPS))) continue;
-        float area=max(emitter.cArea.w,0.000001);
-        result+=EMISSION_TRANSPORT_SCALE*emitter.emission.rgb*surfaceCosine*lightCosine*
-                area*sampleNormalization/
-                max(PI*distanceSquared,0.000001);
-    }
-    return result;
-}
+#include "finite_emitters.glsl"
 
 vec3 sampleSky(vec3 position, vec3 normal) {
     const float golden=0.61803398875;
@@ -627,7 +466,7 @@ vec3 sampleSky(vec3 position, vec3 normal) {
         if (JITTER_ENABLED!=0) xi=fract(xi+hash13(position.zyx+float(FRAME_INDEX+i)));
         vec3 local=cosineHemisphere(xi);
         vec3 direction=normalize(tangent*local.x+bitangent*local.y+normal*local.z);
-        if (direction.y<=0.0) continue;
+        if (SKY_TEXTURE_ID < 32 && direction.y<=0.0) continue;
         if (!sceneOccluded(
                 position+normal*(4.0*EPS),direction,MAX_TRACE_DISTANCE)) {
             result+=environmentRadiance(direction);
@@ -636,8 +475,11 @@ vec3 sampleSky(vec3 position, vec3 normal) {
     return result/float(count);
 }
 
+#include "punctual_visibility.glsl"
+
 vec3 directIrradiance(vec3 position, vec3 normal) {
-    return sampleFiniteEmitters(position,normal)+sampleSky(position,normal);
+    float potential;
+    return localPunctual(position,normal,false,potential)+sampleFiniteEmitters(position,normal)+sampleSky(position,normal)+portalIrradiance(position,normal);
 }
 
 vec3 indirectIrradiance(vec3 position, vec3 normal) {
@@ -653,9 +495,10 @@ vec3 indirectIrradiance(vec3 position, vec3 normal) {
         vec3 local=cosineHemisphere(xi);
         vec3 direction=normalize(tangent*local.x+bitangent*local.y+normal*local.z);
         vec3 samplePosition=position+normal*(4.0*EPS);
+        vec2 uv = directionToProbeUv(direction);
         result+=CORNER_MERGE_ENABLED!=0
-            ? sampleCascadeCornerMerged(samplePosition,normal,direction)
-            : sampleCascade(samplePosition,normal,direction);
+            ? sampleCascadeCornerMerged(samplePosition,normal,uv)
+            : sampleCascade(samplePosition,normal,uv);
     }
     return result/float(count);
 }
@@ -675,6 +518,8 @@ vec3 tracePath(vec3 origin, vec3 direction) {
     vec3 throughput=vec3(1.0);
     for (int depth=0;depth<3;++depth) {
         Hit hit=traceScene(origin,direction,MAX_TRACE_DISTANCE);
+        vec3 remote;
+        if(portalIncoming(origin,direction,hit.exists?hit.t:MAX_TRACE_DISTANCE,0.5,remote)) return throughput*remote;
         if (!hit.exists) {
             return throughput*environmentRadiance(direction);
         }
@@ -703,17 +548,7 @@ ivec2 wrappedTexel(vec2 uv, ivec2 size) {
 }
 
 bool dynamicOccluded(vec3 origin, vec3 direction, float maximumDistance) {
-    Hit hit;
-    hit.exists=false;
-    hit.frontFacing=true;
-    hit.t=maximumDistance;
-    hit.position=vec3(0.0);
-    hit.normal=vec3(0.0,1.0,0.0);
-    hit.albedo=vec3(0.0);
-    hit.reflectivity=0.0;
-    hit.emission=vec3(0.0);
-    traceBvh(origin,direction,true,true,hit);
-    return hit.exists;
+    return bvhOccluded(origin, direction, maximumDistance, true);
 }
 
 float dynamicLightVisibility(vec3 position, vec3 normal) {
@@ -728,45 +563,20 @@ float dynamicLightVisibility(vec3 position, vec3 normal) {
         vec2 xi=vec2((float(i)+0.5)/float(skyCount),fract((float(i)+0.5)*golden));
         vec3 local=cosineHemisphere(xi);
         vec3 direction=normalize(tangent*local.x+bitangent*local.y+normal*local.z);
-        if (direction.y<=0.0) continue;
+        if (SKY_TEXTURE_ID < 32 && direction.y<=0.0) continue;
         float weight=max(dot(environmentRadiance(direction),vec3(0.2126,0.7152,0.0722)),0.0001)/
                      float(skyCount);
         potential+=weight;
         if (!dynamicOccluded(position+normal*(4.0*EPS),direction,MAX_TRACE_DISTANCE)) visible+=weight;
     }
-    if (EMITTER_COUNT>0 && EMITTER_TOTAL_WEIGHT>0.0) {
-        int count=finiteEmitterSampleCount();
-        for (int sampleIndex=0;sampleIndex<MAX_SHADOW_SAMPLES;++sampleIndex) {
-            if (sampleIndex>=count) break;
-            float sampleNormalization=0.0;
-            vec2 xi=vec2(0.0);
-            int selected=selectFiniteEmitter(
-                position,normal,sampleIndex,count,sampleNormalization,xi);
-            if (selected<0) continue;
-            EmitterTriangle emitter=emitterTriangles[selected];
-            float root=sqrt(xi.x);
-            vec3 lightPoint=emitter.aCdf.xyz*(1.0-root)+
-                emitter.bWeight.xyz*(root*(1.0-xi.y))+emitter.cArea.xyz*(root*xi.y);
-            vec3 delta=lightPoint-position;
-            float distanceSquared=dot(delta,delta);
-            if (distanceSquared<=EPS*EPS) continue;
-            float distance=sqrt(distanceSquared);
-            vec3 direction=delta/distance;
-            vec3 lightNormal=emitter.surfaceNormalMeta.xyz;
-            float geometry=max(dot(normal,direction),0.0)*max(dot(lightNormal,-direction),0.0)/distanceSquared;
-            float emission=max(dot(emitter.emission.rgb,vec3(0.2126,0.7152,0.0722)),0.0001);
-            float weight=EMISSION_TRANSPORT_SCALE*geometry*emission*max(emitter.cArea.w,0.000001)*
-                         sampleNormalization/PI;
-            if (weight<=0.0) continue;
-            potential+=weight;
-            vec3 shadowOrigin=position+normal*(4.0*EPS);
-            vec3 shadowDelta=lightPoint-shadowOrigin;
-            float shadowDistance=length(shadowDelta);
-            if (!dynamicOccluded(
-                    shadowOrigin,shadowDelta/max(shadowDistance,EPS),
-                    max(shadowDistance-4.0*EPS,EPS))) visible+=weight;
-        }
-    }
+    float finitePotential;
+    vec3 finiteVisible=finiteEmitterLighting(position,normal,true,finitePotential);
+    float punctualPotential;
+    vec3 pointVisible=localPunctual(position,normal,true,punctualPotential);
+    potential+=punctualPotential;
+    visible+=dot(pointVisible,vec3(0.2126,0.7152,0.0722));
+    potential+=finitePotential;
+    visible+=dot(finiteVisible,vec3(0.2126,0.7152,0.0722));
     return potential>0.000001 ? clamp(visible/potential,0.0,1.0) : 1.0;
 }
 
@@ -783,17 +593,24 @@ void main() {
         return;
     }
     ivec2 baseSize=textureSize(texture0,0);
-    vec2 baseUv=vec2(0.5+grid.x/float(baseSize.x),0.5+grid.y/float(baseSize.y));
-    vec3 baseSample=texelFetch(texture0,wrappedTexel(baseUv,baseSize),0).rgb;
-    vec3 base=pow(max(baseSample*MATERIAL_TINT.rgb,vec3(0.0)),vec3(2.2));
+    vec4 localPoint = vec4(local, 1.0);
+    vec2 baseUv = vec2(dot(MATERIAL_UV[0], localPoint), dot(MATERIAL_UV[1], localPoint));
+    vec4 baseSample = GRID_LOD > 0.0 ? textureLod(texture0, baseUv, GRID_LOD)
+                                    : texelFetch(texture0, wrappedTexel(baseUv, baseSize), 0);
+    if (SEPARATE_ALBEDO == 0 && baseSample.a < 0.5) { finalColor = vec4(0); return; }
+    vec3 base=pow(max(baseSample.rgb*MATERIAL_TINT.rgb,vec3(0.0)),vec3(2.2));
+    if (SEPARATE_ALBEDO != 0) base=vec3(1.0);
     if (HAS_PAINT!=0) {
         vec2 paintGrid=vec2(dot(local,PAINT_TANGENT),dot(local,PAINT_BITANGENT))*PIXELS_PER_METER;
         vec2 paintUv=(paintGrid-PAINT_GRID_MIN)/PAINT_GRID_SIZE;
         ivec2 paintSize=textureSize(texture2,0);
         ivec2 paintPixel=ivec2(floor(paintUv*vec2(paintSize)));
         if (all(greaterThanEqual(paintPixel,ivec2(0))) && all(lessThan(paintPixel,paintSize))) {
-            vec4 paint=texelFetch(texture2,paintPixel,0);
-            base=mix(base,pow(max(paint.rgb,vec3(0.0)),vec3(2.2)),paint.a);
+            vec2 footprint=SURFACE_GRID_SIZE/RESOLVE_TARGET_SIZE;
+            float paintLod=log2(max(footprint.x,footprint.y));
+            vec4 paint=paintLod>0.0 ? textureLod(texture2,paintUv,paintLod)
+                                    : texelFetch(texture2,paintPixel,0);
+            if (paint.a>0.0) base=mix(base,pow(max(paint.rgb/paint.a,vec3(0.0)),vec3(2.2)),paint.a);
         }
     }
 
@@ -816,6 +633,10 @@ void main() {
     vec3 ambientBase=base*AMBIENT;
     linearColor=mix(ambientBase,linearColor,LIGHTING_WEIGHT);
     vec3 resolved=pow(acesFilm(max(linearColor,vec3(0.0))),vec3(1.0/2.2));
-    vec3 previous=texelFetch(texture3,ivec2(gl_FragCoord.xy),0).rgb;
-    finalColor=vec4(mix(resolved,previous,TEMPORAL_BLEND),1.0);
+    if (SEPARATE_ALBEDO != 0) resolved=linearColor/(vec3(1.0)+linearColor);
+    if (TEMPORAL_BLEND > 0.0) {
+        vec3 previous = texelFetch(texture3, ivec2(gl_FragCoord.xy), 0).rgb;
+        resolved = mix(resolved, previous, TEMPORAL_BLEND);
+    }
+    finalColor=vec4(resolved,1.0);
 }

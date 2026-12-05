@@ -8,7 +8,7 @@ constexpr u32 max_saved_sessions = 24;
 constexpr u32 max_visible_session_rows = 5;
 constexpr u32 max_visible_world_rows = 4;
 constexpr int pause_render_radius_min = 2;
-constexpr int pause_render_radius_max = 32;
+constexpr int pause_render_radius_max = 64;
 constexpr int pause_lighting_radius_min = 1;
 constexpr int pause_lighting_radius_max = 4;
 
@@ -73,6 +73,7 @@ struct MenuScreen {
     int session_scroll = 0;
     int deleting_session_index = -1;
     float delete_progress = 0.0f;
+    int world_scroll = 0;
 };
 
 struct PauseScreen {

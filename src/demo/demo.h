@@ -1,6 +1,8 @@
 #pragma once
 
 #include "demo/menu.h"
+#include "demo/structure_x.h"
+#include <string>
 #include "engine/net.h"
 #include "engine/player_controller.h"
 #include "engine/render.h"
@@ -31,6 +33,7 @@ struct DemoFrameInput {
     bool plus_pressed = false;
     bool minus_pressed = false;
     bool f3_pressed = false;
+    bool f5_pressed = false;
     bool p_pressed = false;
     bool f11_pressed = false;
     bool r_pressed = false;
@@ -40,6 +43,7 @@ struct DemoFrameInput {
 };
 
 struct SavedPlayerState {
+    u32 dimension_id = 0;
     bool valid = false;
     u64 peer_id = 0;
     char name[32]{};
@@ -53,6 +57,7 @@ struct SavedPlayerState {
 };
 
 struct SavedPaintPixel {
+    u32 dimension_id = 0;
     ChunkCoord chunk{};
     Vector3 local{};
     Vector3 normal = {0.0f, 1.0f, 0.0f};
@@ -76,7 +81,9 @@ struct SavedSessionState {
     // Runtime-only source revision for the in-memory paint snapshot. It is intentionally
     // not serialized: a freshly loaded/generated dimension is captured once, then only
     // captured again when its paint data actually changes.
+    std::array<u64, max_dimensions> captured_paint_revisions{};
     u64 captured_paint_revision = 0;
+    std::string structure_progress;
 };
 
 struct DemoProfile {
@@ -107,7 +114,32 @@ struct StreamedWorldChunk {
     std::array<u32, max_streamed_chunk_boxes> boxes{};
 };
 
+struct LandscapeChunkLoad {
+    ChunkCoord coord{};
+    i32 distance_sq = 0;
+    bool collidable = false;
+    u32 existing_slot = invalid_id;
+};
+
+struct LandscapeChunkUnload {
+    u32 slot = invalid_id;
+    bool colliders_only = false;
+};
+
 struct DemoApp {
+    StructureXState structure_x{};
+    u64 captured_structure_revision = 0;
+    std::array<u64,max_players> peer_structure_revision{};
+    double next_structure_publish = 0;
+    std::array<u32, 6> structure_dimensions{};
+    std::vector<u32> school_dimensions;
+    bool linked_worlds = false;
+    bool explicit_world_start = false;
+    u32 hub_dimension = invalid_id;
+    u32 hills_dimension = invalid_id;
+    u32 cave_dimension = invalid_id;
+    int world_scroll = 0;
+    std::array<u32, max_players> remote_dimension_ids{};
     World world{};
     RenderState renderer{};
     NetSession net{};
@@ -154,6 +186,7 @@ struct DemoApp {
     u32 last_drag_sprite_id = invalid_id;
     i32 last_drag_sprite_x = 0;
     i32 last_drag_sprite_y = 0;
+    u64 input_frame = 0;
     DemoFrameInput frame_input{};
     std::array<bool, 512> previous_key_down{};
     bool previous_mouse_left_down = false;
@@ -161,7 +194,12 @@ struct DemoApp {
     u32 landscape_cube_geom = invalid_id;
     bool landscape_stream_center_valid = false;
     ChunkCoord landscape_stream_center{};
+    i32 landscape_stream_radius = 0;
+    bool landscape_bulk_resize = false;
     std::vector<StreamedWorldChunk> streamed_chunks{};
+    std::vector<u32> free_streamed_slots{};
+    std::vector<LandscapeChunkLoad> pending_chunk_loads{};
+    std::vector<LandscapeChunkUnload> pending_chunk_unloads{};
     u32 debug_landscape_chunks_loaded = 0;
     u32 debug_landscape_chunks_unloaded = 0;
     std::array<u32, 3> cave_emissive_mesh_ids = {invalid_id, invalid_id, invalid_id};
@@ -169,8 +207,17 @@ struct DemoApp {
     float cave_animation_time = 0.0f;
 };
 
+bool demo_travel_to(DemoApp* app, u32 dimension_id, Vector3 feet, float yaw, float pitch);
+void demo_fixed_step(DemoApp* app, float dt);
+void demo_record_world_state(DemoApp* app);
+void demo_load_profile(DemoApp* app);
+void demo_save_profile(DemoApp* app);
+bool demo_update_network_state(DemoApp* app);
+bool demo_request_structure_action(DemoApp* app, int level, const std::string& action);
 void demo_init(DemoApp* app);
 void demo_shutdown(DemoApp* app);
+void demo_select_world(DemoApp* app, const char* world_name);
+bool demo_prepare_host_session(DemoApp* app);
 void demo_generate_world(DemoApp* app);
 void demo_update_landscape_streaming(DemoApp* app, Dimension* dim, const PlayerEntity* player);
 void demo_draw_menu(DemoApp* app);
