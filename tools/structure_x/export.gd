@@ -26,6 +26,9 @@ func material_info(m: Material) -> Dictionary:
         var c = m.albedo_color
         d.color = [c.r,c.g,c.b]
         d.uv_scale = vec(m.uv1_scale)
+        d.uv_offset = vec(m.uv1_offset)
+        d.triplanar = m.uv1_triplanar
+        d.world_triplanar = m.uv1_world_triplanar
         if m.albedo_texture: d.tex = m.albedo_texture.resource_path
     elif m is ShaderMaterial:
         if not m.shader: return d

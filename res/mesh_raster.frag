@@ -1,4 +1,5 @@
 #version 430
+#include "portal_clip.glsl"
 in vec2 fragTexCoord;
 in vec4 fragColor;
 in vec3 fragIrradiance;
@@ -12,6 +13,7 @@ uniform vec2 fogRange; // start in metres, inverse length of fade
 uniform vec3 fogColor;
 
 void main() {
+    if (beforeExit(gl_FragCoord.z)) discard;
     vec4 material = texture(texture0, fragTexCoord);
     if (material.a < (premultiplied != 0 ? 0.001 : 0.5)) discard;
     if (premultiplied != 0 && material.a > 0.0) material.rgb /= material.a;
@@ -26,6 +28,6 @@ void main() {
             color = pow(clamp(mapped, 0.0, 1.0), vec3(1.0 / 2.2));
         }
     }
-    float fog = clamp((length(fragPosition - eyePosition) - fogRange.x) * fogRange.y, 0.0, 1.0);
+    float fog = clamp((exitFogDistance(length(fragPosition - eyePosition)) - fogRange.x) * fogRange.y, 0.0, 1.0);
     finalColor = vec4(mix(color, fogColor, fog), material.a);
 }

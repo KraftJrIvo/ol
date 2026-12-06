@@ -1,4 +1,5 @@
 #version 430
+#include "portal_clip.glsl"
 
 const float PI = 3.14159265358979323846;
 const float EPS = 0.002;
@@ -146,6 +147,11 @@ bool intersectTriangle(
     return true;
 }
 
+vec4 spriteTexel(SceneTriangle tri, vec3 barycentric) {
+    vec2 uv = tri.uvAB.xy * barycentric.x + tri.uvAB.zw * barycentric.y + tri.uvCTexture.xy * barycentric.z;
+    return contentTexel(int(tri.uvCTexture.z), uv);
+}
+
 bool intersectsTriangleAny(
     vec3 origin, vec3 direction, SceneTriangle tri, float maximumDistance) {
     vec3 edge1 = tri.b.xyz - tri.a.xyz;
@@ -161,7 +167,8 @@ bool intersectsTriangleAny(
     float v = dot(direction, q) * inverseDeterminant;
     if (v < -0.00001 || u + v > 1.00001) return false;
     float t = dot(edge2, q) * inverseDeterminant;
-    return t > EPS && t < maximumDistance;
+    if (t <= EPS || t >= maximumDistance) return false;
+    return tri.uvCTexture.w >= 0.0 || spriteTexel(tri, vec3(1.0-u-v,u,v)).a >= 0.5;
 }
 
 void storeHit(
@@ -190,6 +197,9 @@ void traceBvh(
     inout Hit hit) {
     int nodeCount = dynamicScene ? DYNAMIC_BVH_NODE_COUNT : BVH_NODE_COUNT;
     int triangleLimit = dynamicScene ? DYNAMIC_TRIANGLE_COUNT : TRIANGLE_COUNT;
+    if (nodeCount<=0 || triangleLimit<=0) return;
+    nodeCount=min(nodeCount,dynamicScene?dynamicBvhNodes.length():bvhNodes.length());
+    triangleLimit=min(triangleLimit,dynamicScene?dynamicTriangles.length():sceneTriangles.length());
     if (nodeCount <= 0) return;
     vec3 safeDirection = vec3(
         abs(direction.x) < 0.000001 ? (direction.x < 0.0 ? -0.000001 : 0.000001) : direction.x,
@@ -212,6 +222,7 @@ void traceBvh(
         int triangleCount = int(node.meta.w);
         if (triangleCount > 0) {
             int first = int(node.meta.z);
+            if (first<0 || first>triangleLimit || triangleCount<0 || triangleCount>triangleLimit-first) break;
             for (int localIndex = 0; localIndex < triangleCount; ++localIndex) {
                 int triangleIndex = first + localIndex;
                 if (triangleIndex < 0 || triangleIndex >= triangleLimit) continue;
@@ -228,6 +239,11 @@ void traceBvh(
                 // Skip that tagged mesh for primary visibility at every distance;
                 // secondary/reflection paths still see it as ordinary geometry.
                 if (primaryRay && dynamicScene && tri.uvCTexture.w > 0.5) continue;
+                if (dynamicScene && tri.uvCTexture.w < 0.0) {
+                    vec4 art = spriteTexel(tri, barycentric);
+                    if (art.a < 0.5) continue;
+                    tri.emission.rgb = pow(art.rgb,vec3(2.2)) * tri.albedoReflectivity.rgb / EMISSION_TRANSPORT_SCALE;
+                }
                 storeHit(
                     tri, dynamicScene, origin, direction, candidateT,
                     candidateNormal, candidateFrontFacing, barycentric, hit);
@@ -240,7 +256,7 @@ void traceBvh(
 }
 
 void traceEmitters(vec3 origin, vec3 direction, inout Hit hit) {
-    for (int emitterIndex = 0; emitterIndex < EMITTER_COUNT; ++emitterIndex) {
+    for (int emitterIndex = 0; emitterIndex < min(EMITTER_COUNT,emitterTriangles.length()); ++emitterIndex) {
         EmitterTriangle emitter = emitterTriangles[emitterIndex];
         SceneTriangle tri;
         tri.a = vec4(emitter.aCdf.xyz, 0.0);
@@ -287,6 +303,9 @@ bool bvhOccluded(
     vec3 origin, vec3 direction, float maximumDistance, bool dynamicScene) {
     int nodeCount = dynamicScene ? DYNAMIC_BVH_NODE_COUNT : BVH_NODE_COUNT;
     int triangleLimit = dynamicScene ? DYNAMIC_TRIANGLE_COUNT : TRIANGLE_COUNT;
+    if (nodeCount<=0 || triangleLimit<=0) return false;
+    nodeCount=min(nodeCount,dynamicScene?dynamicBvhNodes.length():bvhNodes.length());
+    triangleLimit=min(triangleLimit,dynamicScene?dynamicTriangles.length():sceneTriangles.length());
     if (nodeCount <= 0) return false;
     vec3 safeDirection = vec3(
         abs(direction.x) < 0.000001 ? (direction.x < 0.0 ? -0.000001 : 0.000001) : direction.x,
@@ -309,6 +328,7 @@ bool bvhOccluded(
         int triangleCount = int(node.meta.w);
         if (triangleCount > 0) {
             int first = int(node.meta.z);
+            if (first<0 || first>triangleLimit || triangleCount<0 || triangleCount>triangleLimit-first) break;
             for (int localIndex = 0; localIndex < triangleCount; ++localIndex) {
                 int triangleIndex = first + localIndex;
                 if (triangleIndex < 0 || triangleIndex >= triangleLimit) continue;
@@ -420,10 +440,10 @@ vec3 sampleDirectEmitters(Hit surface, inout uint randomState) {
     // One stratified area sample is taken from every emissive mesh. Lights
     // therefore cannot disappear merely because a random global selector chose
     // another source, and all authored emitters contribute to this frame.
-    for (int meshIndex = 0; meshIndex < EMITTER_MESH_COUNT; ++meshIndex) {
+    for (int meshIndex = 0; meshIndex < min(EMITTER_MESH_COUNT,emitterTriangles.length()); ++meshIndex) {
         int groupFirst = -1;
         int groupEnd = -1;
-        for (int emitterIndex = 0; emitterIndex < EMITTER_COUNT; ++emitterIndex) {
+        for (int emitterIndex = 0; emitterIndex < min(EMITTER_COUNT,emitterTriangles.length()); ++emitterIndex) {
             EmitterTriangle candidate = emitterTriangles[emitterIndex];
             if (int(round(candidate.emission.w)) == meshIndex) {
                 if (groupFirst < 0) groupFirst = emitterIndex;
@@ -584,6 +604,9 @@ void main() {
     // deterministic per-pixel sequence, so a stationary view is bit-stable and
     // never depends on temporal accumulation.
     vec3 direction = cameraDirection(gl_FragCoord.xy);
+    vec2 clipNdc=2.0*gl_FragCoord.xy/RESOLUTION-1.0;
+    vec3 ray=CAMERA_FORWARD+TAN_HALF_FOV*(clipNdc.x*RESOLUTION.x/RESOLUTION.y*CAMERA_RIGHT+clipNdc.y*CAMERA_UP);
+    vec3 origin=CAMERA_POSITION+ray*(exitDepth()+(exitEye.w>0.0?0.001:0.0));
     ivec2 pixel = ivec2(gl_FragCoord.xy);
     vec3 sum = vec3(0.0);
     float primaryDepth=0.0;
@@ -591,7 +614,7 @@ void main() {
         uint state = uint(pixel.x + pixel.y * int(RESOLUTION.x));
         state ^= uint(sampleIndex + 1) * 277803737u;
         state ^= 0x9e3779b9u;
-        sum += tracePath(CAMERA_POSITION, direction, state, primaryDepth);
+        sum += tracePath(origin, direction, state, primaryDepth);
     }
     vec3 linearColor = sum / float(SAMPLES_PER_PIXEL);
     vec3 display = pow(acesFilm(max(linearColor, vec3(0.0))), vec3(1.0 / 2.2));

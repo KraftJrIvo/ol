@@ -4,14 +4,33 @@ layout(std430,binding=7) readonly buffer PortalGeometry { vec4 pg[]; };
 layout(std430,binding=8) readonly buffer PortalState { vec4 ps[]; };
 uniform int PORTALS_ACTIVE;
 uniform vec3 PORTAL_ORIGIN_OFFSET;
+uniform int PORTAL_ROOT_ZONE;
+uniform int PORTAL_ZONE_COUNT;
+bool validPortalZone(int zone) {
+    return zone>=0 && zone<PORTAL_ZONE_COUNT && zone<ps.length()/5;
+}
+int portalSpanCount(ivec2 span,int stride) {
+    int words=ps.length();
+    return span.x>=0 && span.x<=words && span.y>=0 && span.y<=(words-span.x)/stride ? span.y : 0;
+}
+bool validPortalWords(int offset,int count) {
+    return offset>=0 && offset<=ps.length()-count;
+}
 const int PORTAL_HOPS = 3;
+#if defined(PORTAL_VIEW) || defined(PORTAL_REFERENCE)
+uniform int cameraHops;
+#endif
 const float PORTAL_EPS = 0.002;
 const float PORTAL_FAR = 1e6;
 vec4 portalCameraFog=vec4(0,0,0,1);
 
 void addPortalFog(int zone,float distance) {
+    if (!validPortalZone(zone)) return;
     int header=floatBitsToInt(ps[zone*5+4].w);
-    vec4 fog=ps[floatBitsToInt(ps[header].w)];
+    if (!validPortalWords(header,1)) return;
+    int word=floatBitsToInt(ps[header].w);
+    if (!validPortalWords(word,1)) return;
+    vec4 fog=ps[word];
     if(fog.w<=0.0) return;
     float opacity=clamp(distance/fog.w,0.0,1.0);
     portalCameraFog.rgb+=portalCameraFog.a*opacity*fog.rgb;
@@ -42,7 +61,9 @@ float apertureDistance(int link,vec3 origin,vec3 direction) {
 }
 
 int nearestAperture(int zone,vec3 origin,vec3 direction,inout float limit) {
+    if (!validPortalZone(zone)) return -1;
     ivec2 links=floatBitsToInt(ps[zone*5].xy);
+    links.y=portalSpanCount(links,11);
     int best=-1;
     for (int i=0;i<links.y;++i) {
         int link=links.x+i*11;
@@ -54,7 +75,7 @@ int nearestAperture(int zone,vec3 origin,vec3 direction,inout float limit) {
 
 bool portalBlocks(vec3 origin,vec3 direction,float distance) {
     if (PORTALS_ACTIVE==0) return false;
-    return nearestAperture(0,origin+PORTAL_ORIGIN_OFFSET,direction,distance)>=0;
+    return nearestAperture(PORTAL_ROOT_ZONE,origin+PORTAL_ORIGIN_OFFSET,direction,distance)>=0;
 }
 
 void traverseAperture(int link,float t,inout int zone,inout vec3 origin,inout vec3 direction) {
@@ -112,8 +133,15 @@ bool portalTriangle(vec3 origin,vec3 direction,vec3 a,vec3 b,vec3 c,float limit,
 
 int portalMeshHit(int zone,vec3 origin,vec3 direction,inout PortalHit hit,
                   bool anyHit,out vec2 bary) {
+    if (!validPortalZone(zone)) return -1;
     ivec2 offsets=floatBitsToInt(ps[zone*5].zw);
     int nodeCount=floatBitsToInt(ps[zone*5+1].w);
+    if (nodeCount<=0) return -1;
+    // Each zone packs 7 vec4s per triangle followed by 3 per BVH node.
+    // Check spans without multiplying untrusted counts or crossing a zone.
+    if (offsets.x<0 || offsets.y<offsets.x || offsets.y>pg.length() ||
+        nodeCount>(pg.length()-offsets.y)/3) return -1;
+    int triangles=(offsets.y-offsets.x)/7;
     vec3 invDir=mix(vec3(1),vec3(-1),lessThan(direction,vec3(0)))/max(abs(direction),vec3(1e-12));
     int index=0,best=-1;
     while (index<nodeCount) {
@@ -123,9 +151,14 @@ int portalMeshHit(int zone,vec3 origin,vec3 direction,inout PortalHit hit,
         ivec2 meta=floatBitsToInt(pg[node+2].zw);
         bool inside=min(min(upper.x,upper.y),upper.z)>=max(max(max(lower.x,lower.y),lower.z),0.0)
                     && max(max(lower.x,lower.y),lower.z)<hit.t;
-        if (!inside && meta.y==0) { index=meta.x; continue; }
+        if (!inside && meta.y==0) {
+            if (meta.x<=index || meta.x>nodeCount) break;
+            index=meta.x;
+            continue;
+        }
         ++index;
-        if (!inside) continue;
+        if (!inside || meta.y==0) continue;
+        if (meta.x<0 || meta.x>triangles || meta.y<0 || meta.y>triangles-meta.x) break;
         for (int j=0;j<meta.y;++j) {
             int tri=offsets.x+(meta.x+j)*7;
             float t; vec2 uv; vec3 normal;
@@ -165,7 +198,9 @@ float portalCylinder(vec3 o,vec3 d,float radius,float height,out vec3 normal) {
 }
 
 bool portalBodyHit(int zone,vec3 o,vec3 d,inout PortalHit hit,bool anyHit) {
+    if (!validPortalZone(zone)) return false;
     ivec2 bodies=floatBitsToInt(ps[zone*5+3].zw);
+    bodies.y=portalSpanCount(bodies,2);
     bool found=false;
     for(int i=0;i<bodies.y;++i) {
         int b=bodies.x+2*i; vec3 n;
@@ -178,7 +213,9 @@ bool portalBodyHit(int zone,vec3 o,vec3 d,inout PortalHit hit,bool anyHit) {
 }
 
 void portalSpriteHit(int zone,vec3 o,vec3 d,inout PortalHit hit) {
+    if (!validPortalZone(zone)) return;
     ivec2 span=floatBitsToInt(ps[zone*5+4].xy);
+    span.y=portalSpanCount(span,4);
     for(int i=0;i<span.y;++i) {
         int s=span.x+4*i;
         vec3 center=ps[s].xyz, right=ps[s+1].xyz, up=ps[s+2].xyz;
@@ -226,13 +263,16 @@ bool remoteOccluded(int zone,vec3 o,vec3 d,float limit) {
 bool sceneOccluded(vec3 origin,vec3 direction,float maximumDistance);
 #endif
 vec3 portalImageLight(int zone,vec3 p,vec3 n,int budget,bool root) {
+    if (!validPortalZone(zone)) return vec3(0);
     int descriptor=floatBitsToInt(ps[zone*5+4].w);
+    if (!validPortalWords(descriptor,1)) return vec3(0);
     ivec2 images=floatBitsToInt(ps[descriptor].yz);
+    images.y=portalSpanCount(images,3);
     vec3 result=vec3(0);
     for (int i=0;i<images.y;++i) {
         int image=images.x+3*i;
         ivec4 route=floatBitsToInt(ps[image]);
-        if(route.w>budget) continue;
+        if(route.w<=0 || route.w>min(budget,PORTAL_HOPS)) continue;
         vec3 delta=ps[image+1].xyz-p;
         if(dot(delta,delta)>ps[image+2].x) continue;
         float limit=length(delta);
@@ -246,6 +286,7 @@ vec3 portalImageLight(int zone,vec3 p,vec3 n,int budget,bool root) {
         bool visible=true;
         for(int k=0;k<route.w;++k) {
             int cut=route[k];
+            if (!validPortalWords(cut,11)) { visible=false;break; }
             float t=apertureDistance(cut,o,d);
             if(t>=limit || t>=PORTAL_FAR) { visible=false;break; }
             bool blocked;
@@ -264,6 +305,7 @@ vec3 portalImageLight(int zone,vec3 p,vec3 n,int budget,bool root) {
         }
         if(!visible || limit<=0.0) continue;
         int lamp=floatBitsToInt(ps[image+1].w);
+        if (!validPortalWords(lamp,3)) continue;
         vec3 incidentDirection;float dist;
         vec3 value=punctualSample(ps[lamp],ps[lamp+1],ps[lamp+2].rgb,virtualReceiver,d,incidentDirection,dist);
         if(any(greaterThan(value,vec3(0))) && !remoteOccluded(current,o,d,limit-PORTAL_EPS))
@@ -274,13 +316,15 @@ vec3 portalImageLight(int zone,vec3 p,vec3 n,int budget,bool root) {
 
 vec3 rootPortalPoints(vec3 p,vec3 n) {
     if(PORTALS_ACTIVE==0) return vec3(0);
-    return portalImageLight(0,p+PORTAL_ORIGIN_OFFSET+n*(4.0*PORTAL_EPS),n,PORTAL_HOPS,true);
+    return portalImageLight(PORTAL_ROOT_ZONE,p+PORTAL_ORIGIN_OFFSET+n*(4.0*PORTAL_EPS),n,PORTAL_HOPS,true);
 }
 
 #ifndef PORTAL_LIGHTFIELD
 vec3 remotePunctual(int zone,vec3 p,vec3 n) {
+    if (!validPortalZone(zone)) return vec3(0);
     int start=floatBitsToInt(ps[zone*5+4].w);
-    int count=floatBitsToInt(ps[start].x);
+    if (!validPortalWords(start,1)) return vec3(0);
+    int count=portalSpanCount(ivec2(start+1,floatBitsToInt(ps[start].x)),3);
     vec3 result=vec3(0);
     for (int i=0;i<count;++i) {
         int k=start+1+3*i;
@@ -300,9 +344,11 @@ vec3 remoteDiffuse(int zone,vec3 p,vec3 normal,float samplePhase) {
         if(d.y>0.0 && !remoteOccluded(zone,p,d,PORTAL_FAR)) result+=0.25*portalSky(zone,d,false);
     }
     ivec2 lights=floatBitsToInt(ps[zone*5+3].xy);
+    lights.y=portalSpanCount(lights,6);
     for(int i=0;i<lights.y;) {
         int lamp=lights.x+6*i;
-        int faceCount=max(1,int(ps[lamp+5].w));
+        int faceCount=int(ps[lamp+5].w);
+        if(faceCount<=0 || faceCount>lights.y-i) break;
         i+=faceCount;
         // Integrate each coplanar face with its own solid-angle geometry.
         vec3 delta=ps[lamp+4].xyz-p;
@@ -324,6 +370,7 @@ float remoteRandom(inout uint seed) {
 
 vec3 remoteDirectEmitter(int zone,vec3 p,vec3 n,inout uint seed) {
     ivec2 range=floatBitsToInt(ps[zone*5+3].xy);
+    range.y=portalSpanCount(range,6);
     if(range.y==0) return vec3(0);
     float total=ps[range.x+6*(range.y-1)].w;
     float selected=remoteRandom(seed)*total;
@@ -345,7 +392,7 @@ vec3 remoteDirectEmitter(int zone,vec3 p,vec3 n,inout uint seed) {
 
 vec3 portalTrace(int firstLink,float entry,vec3 origin,vec3 direction,float samplePhase,bool display,int bounceLimit,
                  bool cameraRay,out bool sky) {
-    int zone=0,link=firstLink,hops=0;
+    int zone=PORTAL_ROOT_ZONE,link=firstLink,hops=0;
     vec3 throughput=vec3(1);
     vec3 accumulated=vec3(0);
 #ifdef PORTAL_REFERENCE
@@ -354,12 +401,17 @@ vec3 portalTrace(int firstLink,float entry,vec3 origin,vec3 direction,float samp
     int bounces=0;
 #endif
     sky=false;
+    int hopBudget=PORTAL_HOPS;
+#if defined(PORTAL_VIEW) || defined(PORTAL_REFERENCE)
+    if(cameraRay) hopBudget=cameraHops;
+#endif
     for(int event=0;event<8;++event) {
         if(link>=0) {
             if(cameraRay) addPortalFog(zone,entry);
-            if(hops>=PORTAL_HOPS) return accumulated;
+            if(hops>=hopBudget) return accumulated;
             traverseAperture(link,entry,zone,origin,direction);
             ++hops;
+            if (!validPortalZone(zone)) return accumulated;
 #ifdef PORTAL_REFERENCE
             emitterVisible=true;
 #endif
@@ -374,6 +426,7 @@ vec3 portalTrace(int firstLink,float entry,vec3 origin,vec3 direction,float samp
             hit.reflectivity=pg[tri+3].w;
         }
         ivec2 lights=floatBitsToInt(ps[zone*5+3].xy);
+    lights.y=portalSpanCount(lights,6);
         for(int i=0;i<lights.y;++i) {
             int l=lights.x+6*i; float t; vec3 n;
             if(portalTriangle(origin,direction,ps[l].xyz,ps[l+1].xyz,ps[l+2].xyz,hit.t,t,uv,n)) {
@@ -429,7 +482,7 @@ vec3 portalRadiance(int link,float entry,vec3 o,vec3 d,float phase,bool display,
 bool portalReferenceIncoming(vec3 o,vec3 d,float limit,float phase,int bounces,bool primary,out vec3 light) {
     if(PORTALS_ACTIVE==0) return false;
     o+=PORTAL_ORIGIN_OFFSET;
-    int link=nearestAperture(0,o,d,limit);
+    int link=nearestAperture(PORTAL_ROOT_ZONE,o,d,limit);
     if(link<0) return false;
     bool sky;
     if(primary) portalCameraFog=vec4(0,0,0,1);
@@ -458,10 +511,11 @@ vec3 portalRadiance(int link,float t,vec3 o,vec3 d,float phase,bool display,out 
     vec2 grid=clamp((aperture*0.5+0.5)*float(portalPositions)-0.5,0.0,float(portalPositions-1));
     ivec2 p=ivec2(grid);
     vec2 f=fract(grid);
-    int index=(link-floatBitsToInt(ps[0].x))/11;
+    int index=(link-floatBitsToInt(ps[5*PORTAL_ROOT_ZONE].x))/11;
     vec2 angular=vec2(0.5)+portalDirUv(d)*float(portalAngles-1);
     vec2 size=vec2(textureSize(PORTAL_LIGHT,0));
     int columns=int(size.x)/(portalPositions*portalAngles);
+    if (columns<=0 || size.y<portalPositions*portalAngles) return vec3(0);
     ivec2 tile=ivec2(index%columns,index/columns);
     vec3 color=vec3(0);
     for(int y=0;y<2;++y) for(int x=0;x<2;++x) {
@@ -475,7 +529,7 @@ vec3 portalRadiance(int link,float t,vec3 o,vec3 d,float phase,bool display,out 
 bool portalIncoming(vec3 o,vec3 d,float limit,float phase,out vec3 light) {
     if(PORTALS_ACTIVE==0) return false;
     o+=PORTAL_ORIGIN_OFFSET;
-    int link=nearestAperture(0,o,d,limit);
+    int link=nearestAperture(PORTAL_ROOT_ZONE,o,d,limit);
     if(link<0) return false;
     bool sky;
     light=portalRadiance(link,limit,o,d,phase,false,sky);
@@ -491,7 +545,9 @@ bool sceneOccluded(vec3 origin,vec3 direction,float maximumDistance);
 // samples when the receiver approaches the opening. Misses contribute zero.
 vec3 portalIrradiance(vec3 surface,vec3 normal) {
     if(PORTALS_ACTIVE==0) return vec3(0);
-    ivec2 links=floatBitsToInt(ps[0].xy);
+    if (!validPortalZone(PORTAL_ROOT_ZONE)) return vec3(0);
+    ivec2 links=floatBitsToInt(ps[5*PORTAL_ROOT_ZONE].xy);
+    links.y=portalSpanCount(links,11);
     vec3 origin=surface+normal*(4.0*PORTAL_EPS);
     vec3 o=origin+PORTAL_ORIGIN_OFFSET, result=vec3(0);
     for(int i=0;i<links.y;++i) {

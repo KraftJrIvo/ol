@@ -183,6 +183,9 @@ void traceBvh(
     vec3 origin, vec3 direction, bool dynamicScene, inout Hit hit) {
     int nodeCount = dynamicScene ? DYNAMIC_BVH_NODE_COUNT : BVH_NODE_COUNT;
     int triangleLimit = dynamicScene ? DYNAMIC_TRIANGLE_COUNT : TRIANGLE_COUNT;
+    if (nodeCount<=0 || triangleLimit<=0) return;
+    nodeCount=min(nodeCount,dynamicScene?dynamicBvhNodes.length():bvhNodes.length());
+    triangleLimit=min(triangleLimit,dynamicScene?dynamicTriangles.length():sceneTriangles.length());
     vec3 inverseDirection = inverseRayDirection(direction);
     for (int nodeIndex = 0; nodeIndex < nodeCount;) {
         BvhNode node;
@@ -191,10 +194,16 @@ void traceBvh(
         ++nodeIndex;
         int triangleCount = int(node.meta.w);
         if (!intersectBoundsInv(origin, inverseDirection, node.boundsMin.xyz, node.boundsMax.xyz, hit.t)) {
-            if (triangleCount == 0) nodeIndex = int(node.meta.z);
+            if (triangleCount == 0) {
+                int escape=int(node.meta.z);
+                if (escape<nodeIndex || escape>nodeCount) break;
+                nodeIndex=escape;
+            }
             continue;
         }
+        if (triangleCount==0) continue;
         int first = int(node.meta.z);
+        if (first<0 || first>triangleLimit || triangleCount<0 || triangleCount>triangleLimit-first) break;
         for (int localIndex = 0; localIndex < triangleCount; ++localIndex) {
             int triangleIndex = first + localIndex;
             if (triangleIndex < 0 || triangleIndex >= triangleLimit) continue;
@@ -226,6 +235,9 @@ bool bvhOccluded(
     vec3 origin, vec3 direction, float maximumDistance, bool dynamicScene) {
     int nodeCount=dynamicScene ? DYNAMIC_BVH_NODE_COUNT : BVH_NODE_COUNT;
     int triangleLimit=dynamicScene ? DYNAMIC_TRIANGLE_COUNT : TRIANGLE_COUNT;
+    if (nodeCount<=0 || triangleLimit<=0) return false;
+    nodeCount=min(nodeCount,dynamicScene?dynamicBvhNodes.length():bvhNodes.length());
+    triangleLimit=min(triangleLimit,dynamicScene?dynamicTriangles.length():sceneTriangles.length());
     vec3 inverseDirection = inverseRayDirection(direction);
     for (int nodeIndex = 0; nodeIndex < nodeCount;) {
         BvhNode node;
@@ -234,10 +246,16 @@ bool bvhOccluded(
         ++nodeIndex;
         int triangleCount = int(node.meta.w);
         if (!intersectBoundsInv(origin, inverseDirection, node.boundsMin.xyz, node.boundsMax.xyz, maximumDistance)) {
-            if (triangleCount == 0) nodeIndex = int(node.meta.z);
+            if (triangleCount == 0) {
+                int escape=int(node.meta.z);
+                if (escape<nodeIndex || escape>nodeCount) break;
+                nodeIndex=escape;
+            }
             continue;
         }
+        if (triangleCount==0) continue;
         int first=int(node.meta.z);
+        if (first<0 || first>triangleLimit || triangleCount<0 || triangleCount>triangleLimit-first) break;
         for (int localIndex=0;localIndex<triangleCount;++localIndex) {
             int triangleIndex=first+localIndex;
             if (triangleIndex<0 || triangleIndex>=triangleLimit) continue;
@@ -262,7 +280,7 @@ bool sceneOccluded(vec3 origin, vec3 direction, float maximumDistance) {
 
 void traceEmitterTriangles(vec3 origin, vec3 direction, inout Hit hit) {
     for (int emitterIndex=0;emitterIndex<MAX_EMITTER_TRIANGLES;++emitterIndex) {
-        if (emitterIndex>=EMITTER_COUNT) break;
+        if (emitterIndex>=EMITTER_COUNT || emitterIndex>=emitterTriangles.length()) break;
         EmitterTriangle emitter=emitterTriangles[emitterIndex];
         SceneTriangle tri;
         tri.a=vec4(emitter.aCdf.xyz,0.0);

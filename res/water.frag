@@ -1,4 +1,5 @@
 #version 430
+#include "portal_clip.glsl"
 in vec3 surfaceNormal;
 in vec3 surfacePosition;
 out vec4 finalColor;
@@ -13,6 +14,7 @@ float viewDepth(float depth) {
     return nearFar.x*nearFar.y / (nearFar.y-depth*(nearFar.y-nearFar.x));
 }
 void main() {
+    if (beforeExit(gl_FragCoord.z)) discard;
     float opaque = texelFetch(opaqueDepth,ivec2(gl_FragCoord.xy),0).r;
     float thickness = viewDepth(opaque) - viewDepth(gl_FragCoord.z);
     if (thickness <= 0.0) discard;
@@ -29,7 +31,7 @@ void main() {
         light += punctualSample(POINT_POSITION_RANGE[i],POINT_AXIS_CONE[i],POINT_INTENSITY[i],surfacePosition,normal,direction,distance);
     }
     vec3 color = pow(max(pow(albedo,vec3(2.2))*light+vec3(0.533333)*fresnel,0.0),vec3(1.0/2.2));
-    float fog=clamp((length(eyePosition-surfacePosition)-fogRange.x)*fogRange.y,0.0,1.0);
+    float fog=clamp((exitFogDistance(length(eyePosition-surfacePosition))-fogRange.x)*fogRange.y,0.0,1.0);
     float alpha=mix(mix(0.5,1.0,deep),1.0,foam)*smoothstep(0.0,0.01,thickness);
     finalColor=vec4(mix(color,fogColor,fog),alpha);
 }

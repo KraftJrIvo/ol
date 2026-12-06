@@ -10,7 +10,56 @@ struct PortalStaticRegion {
     bool used=false;
 };
 
+struct PortalZone {
+    const Dimension* dim = nullptr;
+    WorldPos anchor{};
+    int depth = 0;
+    bool destination = false;
+    std::vector<std::pair<const Portal*,u32>> links{};
+    u32 static_region=invalid_id;
+    u64 scene_key=0, links_key=0, lighting_key=0;
+};
+
+struct PortalImage {
+    Vector2 low{}, high{};
+    unsigned texture=0;
+    bool retained=false;
+    Matrix source_to_crop{};
+    u64 key=0, rendered=0;
+};
+struct PortalPass {
+    int depth=0, zone=0;
+    Vector3 forward{}, right{}, up{}; // ray to NDC (x,y) = forward + x*right + y*up
+    Vector4 clip_eye{};
+    Vector3 clip_forward{}, clip_right{}, clip_up{};
+    Vector3 viewer_forward{}, viewer_up{};
+    Matrix view_matrix=MatrixIdentity();
+    std::vector<PortalImage> images{};
+};
+struct PortalField { u64 signature=0; RenderTexture2D target{}; };
+
+struct PortalSnapshot {
+    Texture2D color{};
+    WorldPos eye{};
+    Matrix ray_to_crop{};
+    u64 key=0, content=0, rendered=0, used=0;
+};
+
 struct PortalRenderCache {
+    // Only small root apertures park color. Lighting/depth resources continue
+    // to follow the normal room budget independently.
+    std::array<PortalSnapshot,12> snapshots{};
+    u64 frame=0, snapshot_content=0;
+    WorldPos last_eye{};
+    Vector3 last_forward{};
+    int eye_still=0, view_still=0;
+    std::vector<PortalZone> zones{};
+    std::vector<PortalField> fields{};
+    std::vector<RenderTexture2D> targets{};
+    std::vector<u64> previous_previews, current_previews;
+    bool opened_preview = false;
+    bool defer_new_side_views=false;
+    int active_zone=0;
     WorldPos anchor{};
     u32 geometry_buffer = 0, geometry_capacity = 0;
     u32 state_buffer = 0, state_capacity = 0;
@@ -21,18 +70,32 @@ struct PortalRenderCache {
     bool reference_attempted = false;
     bool variants_active = false;
     std::array<Shader,3> alternate{};
-    u64 lighting_signature=0, state_signature=0;
-    RenderTexture2D lighting_field{};
+    u64 state_signature=0;
     std::vector<PortalStaticRegion> static_regions{};
 };
 
 static void shutdown_portal_rendering(RenderState* renderer) {
     if (!renderer) return;
+    renderer->portal_pass=nullptr;
+    renderer->exit_clip_enabled.clear();
     if (PortalRenderCache* cache = renderer->portal_cache) {
+        if (cache->geometry_buffer || cache->state_buffer) {
+            // Release the indexed reads and sampled hit/field/crop textures
+            // before their GL names can be reused by another session.
+            rlBindShaderBuffer(0,7);
+            rlBindShaderBuffer(0,8);
+            for (int unit=6;unit<=13;++unit) {
+                glActiveTexture(GL_TEXTURE0+unit);
+                glBindTexture(GL_TEXTURE_2D,0);
+            }
+            glActiveTexture(GL_TEXTURE0);
+        }
         for (Shader shader : cache->alternate) if (shader.id) UnloadShader(shader);
         if (cache->geometry_buffer) rlUnloadShaderBuffer(cache->geometry_buffer);
         if (cache->state_buffer) rlUnloadShaderBuffer(cache->state_buffer);
-        if (cache->lighting_field.id) unload_color_render_texture(&cache->lighting_field);
+        for (auto& f : cache->fields) if (f.target.id) unload_color_render_texture(&f.target);
+        for (auto& snapshot : cache->snapshots) if (snapshot.color.id) UnloadTexture(snapshot.color);
+        for (auto& t : cache->targets) if (t.id) UnloadRenderTexture(t);
         delete cache;
         renderer->portal_cache = nullptr;
     }
@@ -90,20 +153,26 @@ static void bind_portal_textures(RenderState* renderer) {
 
 static bool update_portal_light_field(RenderState* renderer,PortalRenderCache& cache,u64 signature) {
     if (!renderer->portal_shader_ready) return false;
-    if (cache.lighting_signature!=signature) {
-        const int count=static_cast<int>(cache.entrances.size());
+    const int zone=cache.active_zone;
+    if (cache.fields.size()<=static_cast<size_t>(zone)) cache.fields.resize(zone+1);
+    PortalField& field=cache.fields[zone];
+    if (field.signature!=signature) {
+        const int count=static_cast<int>(cache.zones[zone].links.size());
         const int columns=static_cast<int>(std::ceil(std::sqrt(static_cast<double>(count))));
         const int width=48*columns,height=48*((count+columns-1)/columns);
-        if (cache.lighting_field.texture.width!=width || cache.lighting_field.texture.height!=height) {
-            if (cache.lighting_field.id) unload_color_render_texture(&cache.lighting_field);
-            cache.lighting_field=load_color_render_texture(width,height,PIXELFORMAT_UNCOMPRESSED_R16G16B16A16);
-            if (!cache.lighting_field.id) return false;
-            SetTextureFilter(cache.lighting_field.texture,TEXTURE_FILTER_BILINEAR);
+        if (field.target.texture.width!=width || field.target.texture.height!=height) {
+            if (field.target.id) unload_color_render_texture(&field.target);
+            field.target=load_color_render_texture(width,height,PIXELFORMAT_UNCOMPRESSED_R16G16B16A16);
+            if (!field.target.id) return false;
+            SetTextureFilter(field.target.texture,TEXTURE_FILTER_BILINEAR);
         }
         const Shader shader=renderer->portal_shader;
-        BeginTextureMode(cache.lighting_field);
+        BeginTextureMode(field.target);
         BeginShaderMode(shader);
         bind_portal_textures(renderer);
+        const int zones=static_cast<int>(cache.zones.size());
+        SetShaderValue(shader,cached_shader_location(renderer,shader,"PORTAL_ZONE_COUNT"),&zones,SHADER_UNIFORM_INT);
+        SetShaderValue(shader,cached_shader_location(renderer,shader,"PORTAL_ROOT_ZONE"),&zone,SHADER_UNIFORM_INT);
         const int yes=1,no=0;
         const int loc=cached_shader_location(renderer,shader,"BAKE_LIGHT");
         SetShaderValue(shader,loc,&yes,SHADER_UNIFORM_INT);
@@ -112,31 +181,50 @@ static bool update_portal_light_field(RenderState* renderer,PortalRenderCache& c
         SetShaderValue(shader,loc,&no,SHADER_UNIFORM_INT);
         EndShaderMode();
         EndTextureMode();
-        cache.lighting_signature=signature;
+        field.signature=signature;
     }
     glActiveTexture(GL_TEXTURE12);
-    glBindTexture(GL_TEXTURE_2D,cache.lighting_field.texture.id);
+    glBindTexture(GL_TEXTURE_2D,field.target.texture.id);
     glActiveTexture(GL_TEXTURE0);
     return true;
 }
 
-struct PortalZone {
-    const Dimension* dim = nullptr;
-    WorldPos anchor{};
-    int depth = 0;
-    bool destination = false;
-    std::vector<std::pair<const Portal*,u32>> links{};
-    u32 static_region=invalid_id;
-};
+static u64 portal_hash_word(u64 hash, Vector4 value) {
+    for (u32 word : std::bit_cast<std::array<u32,4>>(value)) hash = radiance_hash_add(hash, word);
+    return hash;
+}
+
+static u64 portal_frame_key(u64 hash, const PortalFrame& f) {
+    hash = radiance_hash_world_pos(hash, f.center);
+    for (float value : {f.basis.m0, f.basis.m1, f.basis.m2, f.basis.m4, f.basis.m5, f.basis.m6,
+                        f.basis.m8, f.basis.m9, f.basis.m10}) hash = radiance_hash_float(hash, value);
+    return hash;
+}
+
+void renderer_prepare_portal_shaders(RenderState* renderer) {
+    if (!renderer->portal_cache) renderer->portal_cache = new PortalRenderCache{};
+    auto& cache = *renderer->portal_cache;
+    if (cache.shader_attempted) return;
+    cache.shader_attempted = true;
+    renderer->portal_shader = load_embedded_fragment_shader(res_portal_view_frag, res_portal_view_frag_len,
+        &renderer->portal_shader_ready, res_portal_view_vert, true);
+    cache.alternate[0] = load_embedded_fragment_shader(res_radiance_cascade_frag, res_radiance_cascade_frag_len,
+        nullptr, nullptr, true);
+    cache.alternate[1] = load_embedded_fragment_shader(res_surface_lighting_frag, res_surface_lighting_frag_len,
+        nullptr, nullptr, true);
+}
 
 static void update_portal_rendering(RenderState* renderer, const World* world, const Dimension* dim, const CameraView& view) {
     renderer->portal_transport_signature = 0;
     if (dim->portals.empty()) { switch_portal_shaders(renderer,false); return; }
     if (!renderer->portal_cache) renderer->portal_cache = new PortalRenderCache{};
     PortalRenderCache& cache = *renderer->portal_cache;
-    cache.anchor = radiance_anchor(dim, view);
+    cache.anchor = {view.anchor.dimension, view.anchor.chunk, {}};
     std::vector<PortalZone> zones{{dim, cache.anchor}};
     cache.entrances.clear();
+    // A native preview at the display recursion limit still shades its walls
+    // with the same three portal crossings available when standing in that room.
+    constexpr int graph_depth = portal_max_crossings * 2;
     for (size_t i=0; i<zones.size(); ++i) {
         const Dimension* current = zones[i].dim;
         const WorldPos anchor = zones[i].anchor;
@@ -151,7 +239,7 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
             // Its destination is unreachable within this path budget, but its
             // aperture must still terminate rays instead of exposing the wall
             // or sky behind the cut.
-            if (depth>=portal_max_crossings) {
+            if (depth>=graph_depth) {
                 zones[i].links.emplace_back(&portal,0);
                 continue;
             }
@@ -166,13 +254,7 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
     }
     if (cache.entrances.empty()) { switch_portal_shaders(renderer,false); return; }
     renderer->debug_portal_zone_count=static_cast<u32>(zones.size());
-    if (!cache.shader_attempted) {
-        cache.shader_attempted = true;
-        renderer->portal_shader = load_embedded_fragment_shader(res_portal_view_frag, res_portal_view_frag_len,
-            &renderer->portal_shader_ready, res_portal_view_vert, true);
-        cache.alternate[0]=load_embedded_fragment_shader(res_radiance_cascade_frag,res_radiance_cascade_frag_len,nullptr,nullptr,true);
-        cache.alternate[1]=load_embedded_fragment_shader(res_surface_lighting_frag,res_surface_lighting_frag_len,nullptr,nullptr,true);
-    }
+    renderer_prepare_portal_shaders(renderer);
     switch_portal_shaders(renderer,true);
     if (renderer->pathtrace_comparison_enabled && !cache.reference_attempted) {
         cache.reference_attempted=true;
@@ -191,39 +273,39 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
         geometry_signature = radiance_hash_world_pos(geometry_signature,zone.anchor);
         geometry_signature = radiance_hash_add(geometry_signature,zone.destination);
         if (!zone.destination) continue;
-        geometry_signature = radiance_hash_add(geometry_signature, zone.dim->mesh_topology_revision);
-        geometry_signature = radiance_hash_add(geometry_signature, zone.dim->quality_render_radius_chunks);
-        geometry_signature = radiance_hash_add(geometry_signature, zone.dim->render_radius_chunks);
-        if (zone.dim->portal_meshes_immutable) {
-            auto found=std::find_if(cache.static_regions.begin(),cache.static_regions.end(),[&](const PortalStaticRegion& entry) {
-                return entry.anchor.dimension==zone.anchor.dimension && chunk_equal(entry.anchor.chunk,zone.anchor.chunk);
-            });
-            if (found==cache.static_regions.end()) {
-                cache.static_regions.push_back({zone.anchor});
-                found=cache.static_regions.end()-1;
-            }
-            zone.static_region=static_cast<u32>(found-cache.static_regions.begin());
-            found->used=true;
-            u64 identity=radiance_hash_add(zone.dim->mesh_topology_revision,zone.dim->paint_revision);
-            identity=radiance_hash_add(identity,zone.dim->render_radius_chunks);
-            identity=radiance_hash_add(identity,zone.dim->quality_render_radius_chunks);
-            if (found->signature!=identity) {
-                std::vector<GpuPathtraceTriangle> triangles;
-                std::vector<GpuRadianceBvhNode> nodes;
-                build_pathtrace_static_scene(renderer,zone.dim,zone.anchor,&triangles,&nodes,nullptr);
-                found->geometry.clear();
-                append_portal_records(found->geometry,triangles);
-                found->nodes_offset=append_portal_records(found->geometry,nodes);
-                found->node_count=static_cast<u32>(nodes.size());
+        auto found=std::find_if(cache.static_regions.begin(),cache.static_regions.end(),[&](const auto& entry) {
+            return entry.anchor.dimension==zone.anchor.dimension && chunk_equal(entry.anchor.chunk,zone.anchor.chunk);
+        });
+        if (found==cache.static_regions.end()) {
+            cache.static_regions.push_back({zone.anchor});
+            found=cache.static_regions.end()-1;
+        }
+        zone.static_region=static_cast<u32>(found-cache.static_regions.begin());
+        found->used=true;
+        u64 identity=radiance_hash_add(zone.dim->instance_id,zone.dim->mesh_topology_revision);
+        identity=radiance_hash_add(identity,renderer->content_texels.size());
+        identity=radiance_hash_add(identity,zone.dim->paint_revision);
+        identity=radiance_hash_add(identity,zone.dim->render_radius_chunks);
+        identity=radiance_hash_add(identity,zone.dim->quality_render_radius_chunks);
+        if (!zone.dim->portal_meshes_immutable)
+            identity=radiance_hash_add(identity,calculate_pathtrace_static_scene_signature(zone.dim,zone.anchor));
+        zone.scene_key=radiance_hash_world_pos(identity,zone.anchor);
+        geometry_signature=radiance_hash_add(geometry_signature,zone.scene_key);
+        if (found->signature!=identity) {
+            std::vector<GpuPathtraceTriangle> triangles;
+            std::vector<GpuRadianceBvhNode> nodes;
+            build_pathtrace_static_scene(renderer,zone.dim,zone.anchor,&triangles,&nodes,nullptr);
+            found->geometry.clear();
+            append_portal_records(found->geometry,triangles);
+            found->nodes_offset=append_portal_records(found->geometry,nodes);
+            found->node_count=static_cast<u32>(nodes.size());
+            if (zone.dim->portal_meshes_immutable) {
                 float weight;u32 emitters;
                 build_radiance_emitters_in_radius(renderer,zone.dim,zone.anchor,
                     static_cast<float>(std::max(1,zone.dim->render_radius_chunks)),max_radiance_emitter_triangles,&found->lamps,&weight,&emitters);
-                found->signature=identity;
             }
-        } else {
-            geometry_signature=radiance_hash_add(geometry_signature,calculate_pathtrace_static_scene_signature(zone.dim,zone.anchor));
+            found->signature=identity;
         }
-        geometry_signature = radiance_hash_add(geometry_signature, zone.dim->paint_revision);
     }
     if (!cache.geometry_buffer || geometry_signature != cache.geometry_signature) {
         std::vector<Vector4> geometry{};
@@ -235,12 +317,8 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
                 cache.geometry_ranges.push_back({begin,begin+region.nodes_offset,region.node_count});
                 continue;
             }
-            std::vector<GpuPathtraceTriangle> triangles{};
-            std::vector<GpuRadianceBvhNode> nodes{};
-            if (zone.destination) build_pathtrace_static_scene(renderer,zone.dim,zone.anchor,&triangles,&nodes,nullptr);
-            const u32 tris = append_portal_records(geometry,triangles);
-            const u32 bvh = append_portal_records(geometry,nodes);
-            cache.geometry_ranges.push_back({tris,bvh,static_cast<u32>(nodes.size())});
+            const u32 end=static_cast<u32>(geometry.size());
+            cache.geometry_ranges.push_back({end,end,0});
         }
         cache.geometry_signature = 0;
         if (!update_edge_filter_buffer(&cache.geometry_buffer,&cache.geometry_capacity,geometry.data(),geometry.size()*sizeof(Vector4),RL_STATIC_DRAW)) return;
@@ -251,10 +329,13 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
     constexpr int descriptor_words = 5;
     std::vector<Vector4> state(zones.size()*descriptor_words);
     for (size_t i=0; i<zones.size(); ++i) {
-        const PortalZone& zone = zones[i];
+        PortalZone& zone = zones[i];
         const Dimension* scene = zone.dim;
         const u32 links = static_cast<u32>(state.size());
+        zone.links_key=radiance_hash_add(1469598103934665603ull,zone.links.size());
         for (auto [link,dest] : zone.links) {
+            zone.links_key=radiance_hash_add(zone.links_key,static_cast<u32>(link->shape));
+            zone.links_key=portal_frame_key(portal_frame_key(zone.links_key,link->source),link->destination);
             state.push_back(portal_word(world_delta_meters(link->source.center,zone.anchor,scene->chunk_size_m),
                             link->shape == PortalShape::sphere ? 1.0f : 0.0f));
             state.push_back(portal_word(world_delta_meters(link->destination.center,zones[dest].anchor,zones[dest].dim->chunk_size_m),
@@ -265,9 +346,10 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
         }
         std::vector<GpuRadianceEmitter> lamps{};
         float total; u32 lamp_meshes;
-        if (zone.destination && !id_valid(zone.static_region)) build_radiance_emitters_in_radius(renderer,scene,zone.anchor,
+        const bool cached_lamps=zone.destination && scene->portal_meshes_immutable;
+        if (zone.destination && !cached_lamps) build_radiance_emitters_in_radius(renderer,scene,zone.anchor,
             static_cast<float>(std::max(1,scene->render_radius_chunks)),max_radiance_emitter_triangles,&lamps,&total,&lamp_meshes);
-        const auto& emitters=id_valid(zone.static_region)?cache.static_regions[zone.static_region].lamps:lamps;
+        const auto& emitters=cached_lamps?cache.static_regions[zone.static_region].lamps:lamps;
         const u32 lights = append_portal_records(state,emitters);
         const u32 bodies = static_cast<u32>(state.size());
         if (zone.destination) for (u32 p=0; p<scene->players.count; ++p) {
@@ -300,6 +382,16 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
         const u32 fog=static_cast<u32>(state.size());
         state[points]=portal_indices((fog-points-1)/3,0,0,fog);
         state.push_back({scene->fog_color.r/255.f,scene->fog_color.g/255.f,scene->fog_color.b/255.f,scene->fog_end_m});
+        // Hash physical inputs only. Buffer offsets, packed zone indices and
+        // live player bodies do not describe static diffuse illumination.
+        auto& key=zone.scene_key;
+        for (u32 j=lights;j<bodies;++j) key=portal_hash_word(key,state[j]);
+        for (u32 j=sprites;j<points;++j) key=portal_hash_word(key,state[j]);
+        for (u32 j=points+1;j<=fog;++j) key=portal_hash_word(key,state[j]);
+        key=radiance_hash_add(key,scene->sky_texture_id);
+        key=radiance_hash_add(key,ColorToInt(scene->sky_top));
+        key=radiance_hash_add(key,ColorToInt(scene->sky_bottom));
+        key=radiance_hash_float(key,scene->ambient);
         const size_t row = i*descriptor_words;
         state[row] = portal_indices(links,static_cast<u32>(zone.links.size()),range[0],range[1]);
         state[row+1] = portal_word(linear_color(scene->sky_top)*0.55f,std::bit_cast<float>(range[2]));
@@ -317,7 +409,7 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
         std::array<const Portal*,portal_max_crossings> route{};
         std::array<Matrix,portal_max_crossings> reverse{};
         auto visit=[&](auto&& self,u32 zone,int depth) -> void {
-            if (depth>=portal_max_crossings || zones[zone].depth>=portal_max_crossings) return;
+            if (depth>=portal_max_crossings || zones[zone].depth>=graph_depth) return;
             const u32 links=std::bit_cast<u32>(state[zone*5].x);
             for (u32 i=0;i<zones[zone].links.size();++i) {
                 auto [portal,dest]=zones[zone].links[i];
@@ -368,77 +460,254 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
     }
     std::erase_if(cache.static_regions,[](const PortalStaticRegion& entry){return !entry.used;});
     u64 signature = geometry_signature;
-    for (const Vector4& word : state) {
-        const auto bits = std::bit_cast<std::array<u32,4>>(word);
-        for (u32 v : bits) signature = radiance_hash_add(signature,v);
+    for (const Vector4 word : state) signature=portal_hash_word(signature,word);
+    // Fold reachable rooms in aperture order, up to the shader's travel
+    // budget. Changing the starting camera or moving a body between SSBO
+    // spans can repack the entire graph without changing any of these paths.
+    std::vector<u64> previous(zones.size());
+    for (size_t i=0;i<zones.size();++i) previous[i]=zones[i].links_key;
+    for (int hop=0;hop<portal_max_crossings;++hop) {
+        for (auto& zone : zones) {
+            u64 key=zone.links_key;
+            for (const auto& link : zone.links) {
+                const auto dest=link.second;
+                key=radiance_hash_add(key,zones[dest].scene_key);
+                key=radiance_hash_add(key,previous[dest]);
+            }
+            zone.lighting_key=key;
+        }
+        for (size_t i=0;i<zones.size();++i) previous[i]=zones[i].lighting_key;
     }
+    const u64 diffuse_signature=zones.front().lighting_key;
     if (signature!=cache.state_signature || !cache.state_buffer) {
         if (!update_edge_filter_buffer(&cache.state_buffer,&cache.state_capacity,state.data(),state.size()*sizeof(Vector4),RL_DYNAMIC_DRAW)) return;
         cache.state_signature=signature;
     }
+    cache.zones=std::move(zones);
+    cache.active_zone=0;
     rlBindShaderBuffer(cache.geometry_buffer,7);
     rlBindShaderBuffer(cache.state_buffer,8);
-    if (renderer->lighting.enabled && !renderer->pathtrace_comparison_enabled && !update_portal_light_field(renderer,cache,signature)) return;
-    renderer->portal_transport_signature = signature;
+    if (renderer->lighting.enabled && !renderer->pathtrace_comparison_enabled && !update_portal_light_field(renderer,cache,diffuse_signature)) return;
+    renderer->portal_transport_signature = diffuse_signature;
 }
 
 static void set_portal_uniforms(RenderState* renderer, Shader shader, const Dimension* dim, WorldPos anchor) {
     const int enabled = renderer->portal_transport_signature != 0;
     SetShaderValue(shader,cached_shader_location(renderer,shader,"PORTALS_ACTIVE"),&enabled,SHADER_UNIFORM_INT);
     if (!enabled) return;
-    const Vector3 offset = world_delta_meters(anchor,renderer->portal_cache->anchor,dim->chunk_size_m);
+    const int zones=static_cast<int>(renderer->portal_cache->zones.size());
+    SetShaderValue(shader,cached_shader_location(renderer,shader,"PORTAL_ZONE_COUNT"),&zones,SHADER_UNIFORM_INT);
+    const int zone=renderer->portal_cache->active_zone;
+    const int hops=portal_max_crossings-(renderer->portal_pass?renderer->portal_pass->depth:0);
+    SetShaderValue(shader,cached_shader_location(renderer,shader,"cameraHops"),&hops,SHADER_UNIFORM_INT);
+    SetShaderValue(shader,cached_shader_location(renderer,shader,"PORTAL_ROOT_ZONE"),&zone,SHADER_UNIFORM_INT);
+    const Vector3 offset = world_delta_meters(anchor,renderer->portal_cache->zones[zone].anchor,dim->chunk_size_m);
     SetShaderValue(shader,cached_shader_location(renderer,shader,"PORTAL_ORIGIN_OFFSET"),&offset,SHADER_UNIFORM_VEC3);
 }
 
-static void draw_portal_views(RenderState* renderer, const Dimension* dim, const CameraView& view, const Camera3D& camera) {
-    if (!renderer->portal_transport_signature || !renderer->portal_shader_ready) return;
-    const PortalRenderCache& cache = *renderer->portal_cache;
-    const Vector3 eye = world_delta_meters(view.anchor,cache.anchor,dim->chunk_size_m)+camera.position;
-    const Vector3 forward = safe_norm(camera.target-camera.position);
-    const Vector3 right = safe_norm(Vector3CrossProduct(forward,camera.up),{1,0,0});
-    const Vector3 up = Vector3CrossProduct(right,forward);
-    const Vector2 screen = {static_cast<float>(renderer->native_w),static_cast<float>(renderer->native_h)};
-    const float height = std::tan(camera.fovy*DEG2RAD*0.5f), width=height*screen.x/screen.y;
-    const Vector2 clip = {static_cast<float>(rlGetCullDistanceNear()),static_cast<float>(rlGetCullDistanceFar())};
-    const Vector3 right_span=right*width, up_span=up*height;
-    const Shader shader = renderer->portal_shader;
-    auto uniform = [&](const char* name, const void* value, int type) {
+// Project the actual affine camera basis. This also supports a cropped,
+// off-axis child view and portals with a nonuniform scale or a rolled frame.
+static Matrix portal_ray_basis(Vector3 right,Vector3 up,Vector3 forward) {
+    Matrix m=MatrixIdentity();
+    m.m0=right.x; m.m1=right.y; m.m2=right.z;
+    m.m4=up.x; m.m5=up.y; m.m6=up.z;
+    m.m8=forward.x; m.m9=forward.y; m.m10=forward.z;
+    return m;
+}
+
+static PortalImage portal_screen_bounds(const Portal& portal,const Dimension& dim,WorldPos eye, const PortalPass& pass) {
+    const Vector3 center=world_delta_meters(portal.source.center,eye,dim.chunk_size_m);
+    const Matrix inverse=MatrixInvert(portal_ray_basis(pass.right,pass.up,pass.forward));
+    const bool sphere=portal.shape==PortalShape::sphere;
+    if (sphere && Vector3LengthSqr(Vector3Transform(center,MatrixInvert(portal.source.basis)))<=1) return {};
+    Vector2 low={1,1},high={-1,-1};
+    std::array<Vector3,8> corners{};
+    const int count=sphere?8:4;
+    const float near_z=0.00001f;
+    auto expand=[&](Vector3 p) {
+        low.x=std::min(low.x,p.x/p.z); low.y=std::min(low.y,p.y/p.z);
+        high.x=std::max(high.x,p.x/p.z); high.y=std::max(high.y,p.y/p.z);
+    };
+    for (int j=0;j<count;++j) {
+        const Vector3 local={j&1?1.f:-1.f,j&2?1.f:-1.f,sphere?(j&4?1.f:-1.f):0.f};
+        corners[j]=Vector3Transform(center+Vector3Transform(local,portal.source.basis),inverse);
+        if (corners[j].z>=near_z) expand(corners[j]);
+    }
+    for(int i=0;i<count;++i) for(int bit=1;bit<count;bit*=2) {
+        if (i&bit) continue;
+        const Vector3 a=corners[i],b=corners[i|bit];
+        if ((a.z>=near_z)!=(b.z>=near_z)) {
+            Vector3 hit=Vector3Lerp(a,b,(near_z-a.z)/(b.z-a.z));
+            hit.z=near_z;
+            expand(hit);
+        }
+    }
+    return {{std::max(-1.f,low.x),std::max(-1.f,low.y)},
+            {std::min(1.f,high.x),std::min(1.f,high.y)}};
+}
+
+static bool same_portal_eye(const WorldPos& a,const WorldPos& b) {
+    return a.dimension==b.dimension && chunk_equal(a.chunk,b.chunk) &&
+        Vector3LengthSqr(a.local-b.local)<1e-12f;
+}
+
+static void begin_portal_snapshots(RenderState* renderer,const Dimension& dim,WorldPos eye,Vector3 forward,bool crossed) {
+    auto& cache=*renderer->portal_cache;
+    ++cache.frame;
+    // The main doorway remains available while turning and on the first
+    // arrival frame. Defer newly exposed secondary rooms until the next
+    // stable frame rather than building an unrelated world at the crossing.
+    const bool same_room=cache.frame>1 && eye.dimension==cache.last_eye.dimension;
+    const bool relocated=same_room && Vector3LengthSqr(world_delta_meters(eye,cache.last_eye,dim.chunk_size_m))>16.f;
+    const bool fast_turn=same_room && Vector3DotProduct(forward,cache.last_forward)<.9962f; // 5 degrees/frame
+    cache.defer_new_side_views=crossed || relocated || fast_turn;
+    const bool stationary=cache.frame>1 && same_portal_eye(eye,cache.last_eye);
+    cache.eye_still=stationary?std::min(cache.eye_still+1,3):0;
+    cache.view_still=stationary && Vector3LengthSqr(forward-cache.last_forward)<1e-12f?
+        std::min(cache.view_still+1,3):0;
+    cache.last_eye=eye;
+    cache.last_forward=forward;
+    u64 key=radiance_hash_add(cache.state_signature,dim.instance_id);
+    key=radiance_hash_add(key,std::bit_cast<u32>(renderer->fov));
+    const auto& light=renderer->lighting;
+    const int settings[]={renderer->pathtrace_comparison_enabled,renderer->draw_physics_debug,
+        renderer->depth_test_edges,renderer->shader_depth_edges,renderer->gpu_depth_edges,
+        renderer->native_w,renderer->native_h,light.enabled,light.probe_extra_levels,light.cascade_iterations,
+        light.indirect_samples,light.shadow_samples,light.temporal_frames,light.lighting_radius_chunks,
+        light.jitter,light.corner_merge};
+    for (int v:settings) key=radiance_hash_add(key,static_cast<u32>(v));
+    key=radiance_hash_add(key,std::bit_cast<u32>(renderer->edge_depth_bias));
+    for (const auto& zone:cache.zones) {
+        key=radiance_hash_add(key,std::bit_cast<u32>(zone.dim->pixels_per_meter));
+        if (!zone.dim->water.vertices.empty()) key=radiance_hash_add(key,std::bit_cast<u32>(zone.dim->water.time));
+        for (u32 i=0;i<zone.dim->players.count;++i) {
+            const auto& player=zone.dim->players.data[i];
+            if (!player.connected || !player.aim_ray_active) continue;
+            key=radiance_hash_world_pos(key,player.aim_ray_start);
+            key=radiance_hash_world_pos(key,player.aim_ray_end);
+        }
+    }
+    // Physics debug displays constraints that can move independently of the
+    // materials, meshes and live actors represented in the portal graph.
+    if (renderer->draw_physics_debug) key=radiance_hash_add(key,cache.frame);
+    cache.snapshot_content=key;
+}
+
+static void reuse_portal_snapshot(PortalRenderCache& cache,PortalImage& image,const PortalPass& pass,WorldPos eye) {
+    const auto it=std::find_if(cache.snapshots.begin(),cache.snapshots.end(),
+        [&](const auto& item){ return item.color.id && item.key==image.key; });
+    if (it==cache.snapshots.end() || it->content!=cache.snapshot_content || !same_portal_eye(it->eye,eye)) return;
+    // Without translation the eye samples the same rays. A screen-space
+    // homography is exact even under a scaled/rotated portal transform.
+    const Matrix projection=MatrixMultiply(portal_ray_basis(pass.right,pass.up,pass.forward),it->ray_to_crop);
+    for (int i=0;i<4;++i) {
+        const Vector3 at=Vector3Transform({i&1?image.high.x:image.low.x,i&2?image.high.y:image.low.y,1.f},projection);
+        if (at.z<=0 || std::abs(at.x)>at.z*1.00001f || std::abs(at.y)>at.z*1.00001f) return;
+    }
+    image.texture=it->color.id;
+    image.retained=true;
+    image.source_to_crop=projection;
+    image.rendered=it->rendered;
+    it->used=cache.frame;
+}
+
+static constexpr int max_portal_snapshot_pixels=128*1024;
+static void save_portal_snapshot(PortalRenderCache& cache,const PortalImage& image,const PortalPass& pass,
+                                 WorldPos eye,const RenderTexture2D& target) {
+    const int w=target.texture.width,h=target.texture.height;
+    if (!cache.eye_still || w*h>max_portal_snapshot_pixels) return;
+    auto slot=std::find_if(cache.snapshots.begin(),cache.snapshots.end(),[&](const auto& s){return s.key==image.key;});
+    if (slot==cache.snapshots.end()) slot=std::min_element(cache.snapshots.begin(),cache.snapshots.end(),
+        [](const auto& a,const auto& b){return a.used<b.used;});
+    // The current pass may still need another mouth's texture at composition.
+    if (slot->used==cache.frame && slot->key!=image.key) return;
+    if (slot->color.width!=w || slot->color.height!=h) {
+        if (slot->color.id) UnloadTexture(slot->color);
+        slot->color={rlLoadTexture(nullptr,w,h,PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,1),w,h,1,PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+        if (!slot->color.id) { *slot={}; return; }
+        SetTextureFilter(slot->color,TEXTURE_FILTER_BILINEAR);
+        SetTextureWrap(slot->color,TEXTURE_WRAP_CLAMP);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,target.id);
+    glActiveTexture(GL_TEXTURE13);
+    glBindTexture(GL_TEXTURE_2D,slot->color.id);
+    glCopyTexSubImage2D(GL_TEXTURE_2D,0,0,0,0,0,w,h);
+    glBindTexture(GL_TEXTURE_2D,0);
+    glActiveTexture(GL_TEXTURE0);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER,0);
+    const Vector2 mid={(image.high.x+image.low.x)*.5f,(image.high.y+image.low.y)*.5f};
+    const Vector2 half={(image.high.x-image.low.x)*.5f,(image.high.y-image.low.y)*.5f};
+    slot->ray_to_crop=MatrixInvert(portal_ray_basis(pass.right*half.x,pass.up*half.y,
+                                                    pass.forward+pass.right*mid.x+pass.up*mid.y));
+    slot->eye=eye; slot->key=image.key; slot->content=cache.snapshot_content;
+    slot->rendered=slot->used=cache.frame;
+}
+
+static void set_exit_clip(RenderState* renderer,Shader shader,const PortalPass* pass) {
+    if (!shader.id) return;
+    const bool active=pass && pass->clip_eye.w!=0;
+    if (!active && !renderer->exit_clip_enabled.erase(shader.id)) return;
+    if (active) renderer->exit_clip_enabled.insert(shader.id);
+    const int loc=cached_shader_location(renderer,shader,"exitEye");
+    if (loc<0) return;
+    const Vector4 eye=pass?pass->clip_eye:Vector4{};
+    SetShaderValue(shader,loc,&eye,SHADER_UNIFORM_VEC4);
+    if (eye.w==0) return;
+    const Vector4 viewport={1.f/renderer->native_w,1.f/renderer->native_h,
+        static_cast<float>(rlGetCullDistanceNear()),static_cast<float>(rlGetCullDistanceFar())};
+    SetShaderValue(shader,cached_shader_location(renderer,shader,"exitForward"),&pass->clip_forward,SHADER_UNIFORM_VEC3);
+    SetShaderValue(shader,cached_shader_location(renderer,shader,"exitRight"),&pass->clip_right,SHADER_UNIFORM_VEC3);
+    SetShaderValue(shader,cached_shader_location(renderer,shader,"exitUp"),&pass->clip_up,SHADER_UNIFORM_VEC3);
+    SetShaderValue(shader,cached_shader_location(renderer,shader,"exitViewport"),&viewport,SHADER_UNIFORM_VEC4);
+}
+
+static void draw_portal_views(RenderState* renderer,const Dimension* dim,const CameraView& view,const Camera3D& camera) {
+    const PortalPass* pass=renderer->portal_pass;
+    if (!pass || !renderer->portal_transport_signature || !renderer->portal_shader_ready) return;
+    const PortalRenderCache& cache=*renderer->portal_cache;
+    const auto& zone=cache.zones[pass->zone];
+    const Vector3 eye=world_delta_meters(view.anchor,zone.anchor,dim->chunk_size_m)+camera.position;
+    const Vector2 screen={static_cast<float>(renderer->native_w),static_cast<float>(renderer->native_h)};
+    const Vector2 clip={static_cast<float>(rlGetCullDistanceNear()),static_cast<float>(rlGetCullDistanceFar())};
+    const Shader shader=renderer->portal_shader;
+    auto uniform=[&](const char* name,const void* value,int type) {
         SetShaderValue(shader,cached_shader_location(renderer,shader,name),value,type);
     };
     rlDrawRenderBatchActive();
     BeginShaderMode(shader);
     bind_portal_textures(renderer);
-    uniform("EYE",&eye,SHADER_UNIFORM_VEC3); uniform("FORWARD",&forward,SHADER_UNIFORM_VEC3);
-    uniform("RIGHT_SPAN",&right_span,SHADER_UNIFORM_VEC3); uniform("UP_SPAN",&up_span,SHADER_UNIFORM_VEC3);
-    const float phase = static_cast<float>(std::fmod(GetTime(), 1024.0));
-    uniform("RIM_TIME", &phase, SHADER_UNIFORM_FLOAT);
+    set_exit_clip(renderer,shader,pass);
+    const int zones=static_cast<int>(cache.zones.size());
+    uniform("PORTAL_ZONE_COUNT",&zones,SHADER_UNIFORM_INT);
+    uniform("PORTAL_ROOT_ZONE",&pass->zone,SHADER_UNIFORM_INT);
+    const int hops=portal_max_crossings-pass->depth;
+    uniform("cameraHops",&hops,SHADER_UNIFORM_INT);
+    uniform("EYE",&eye,SHADER_UNIFORM_VEC3); uniform("FORWARD",&pass->forward,SHADER_UNIFORM_VEC3);
+    uniform("RIGHT_SPAN",&pass->right,SHADER_UNIFORM_VEC3); uniform("UP_SPAN",&pass->up,SHADER_UNIFORM_VEC3);
+    const float phase=static_cast<float>(std::fmod(GetTime(),1024.0));
+    uniform("RIM_TIME",&phase,SHADER_UNIFORM_FLOAT);
     uniform("CLIP",&clip,SHADER_UNIFORM_VEC2); uniform("RESOLUTION",&screen,SHADER_UNIFORM_VEC2);
-    const int depth_only = renderer->pathtrace_comparison_enabled;
-    uniform("DEPTH_ONLY",&depth_only,SHADER_UNIFORM_INT);
-    if (depth_only) glColorMask(GL_FALSE,GL_FALSE,GL_FALSE,GL_FALSE);
-    for (size_t i=0; i<cache.entrances.size(); ++i) {
-        const Portal& portal=*cache.entrances[i];
-        const Vector3 center=world_delta_meters(portal.source.center,cache.anchor,dim->chunk_size_m)-eye;
-        Vector2 low={1,1},high={-1,-1};
-        bool clipped=false,visible=false;
-        const bool sphere=portal.shape==PortalShape::sphere;
-        for (int j=0; j<(sphere?8:4); ++j) {
-            const Vector3 local={j&1?1.f:-1.f,j&2?1.f:-1.f,sphere?(j&4?1.f:-1.f):0.f};
-            const Vector3 delta=center+Vector3Transform(local,portal.source.basis);
-            const float z=Vector3DotProduct(delta,forward);
-            if (z<=clip.x) { clipped=true; continue; }
-            visible=true;
-            const float x=Vector3DotProduct(delta,right)/(z*width),y=Vector3DotProduct(delta,up)/(z*height);
-            low.x=std::min(low.x,x); low.y=std::min(low.y,y);
-            high.x=std::max(high.x,x); high.y=std::max(high.y,y);
-        }
-        if (!visible) continue;
-        if (clipped) { low={-1,-1};high={1,1}; }
-        if (low.x>=high.x || low.y>=high.y) continue;
-        const int index=static_cast<int>(i);
+    for (size_t i=0;i<pass->images.size();++i) {
+        const PortalImage& image=pass->images[i];
+        if (image.low.x>=image.high.x || image.low.y>=image.high.y) continue;
+        const int index=static_cast<int>(i), native=image.retained?2:static_cast<int>(image.texture!=0);
+        const int depth_only=renderer->pathtrace_comparison_enabled && !native;
+        uniform("DEPTH_ONLY",&depth_only,SHADER_UNIFORM_INT);
         uniform("LINK_INDEX",&index,SHADER_UNIFORM_INT);
-        portal_screen_quad(low,high);
+        uniform("hasImage",&native,SHADER_UNIFORM_INT);
+        if (native) {
+            if (image.retained) {
+                SetShaderValueMatrix(shader,cached_shader_location(renderer,shader,"sourceToCrop"),image.source_to_crop);
+                ++renderer->debug_portal_cached_views;
+            }
+            const Vector4 rect={image.low.x,image.low.y,image.high.x,image.high.y};
+            uniform("imageRect",&rect,SHADER_UNIFORM_VEC4);
+            glActiveTexture(GL_TEXTURE13); glBindTexture(GL_TEXTURE_2D,image.texture); glActiveTexture(GL_TEXTURE0);
+        }
+        if (depth_only) glColorMask(GL_FALSE,GL_FALSE,GL_FALSE,GL_FALSE);
+        portal_screen_quad(image.low,image.high);
+        if (depth_only) glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
     }
-    if (depth_only) glColorMask(GL_TRUE,GL_TRUE,GL_TRUE,GL_TRUE);
+    glActiveTexture(GL_TEXTURE13); glBindTexture(GL_TEXTURE_2D,0); glActiveTexture(GL_TEXTURE0);
     EndShaderMode();
 }

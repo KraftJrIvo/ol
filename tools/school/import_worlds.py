@@ -5,8 +5,10 @@ The original world directory is only read. Baked outputs are embedded at build t
 """
 import argparse
 import math
+import io
 import re
 import struct
+import xml.etree.ElementTree as ET
 from collections import defaultdict
 from pathlib import Path
 from statistics import median
@@ -15,7 +17,18 @@ from PIL import Image, ImageOps
 OUTPUT = Path(__file__).resolve().parents[2] / "res" / "school"
 AREAS = ("ultimatetest1", "hub", "again", "yn", "isle")
 TILE = 1.6
-WALL_HEIGHT = 2.8
+WALL_HEIGHT = 2.65
+# These are individual original RGBA sprites. Stable IDs keep saved sprite paint
+# meaningful and let the renderer project cutouts through portals.
+BILLBOARDS = (
+    "mushroom", "mushroom_b", "mushroom_c", "green", "green_a", "green_small",
+    "flower1", "flower2", "rock_big", "rock_small", "blue", "yellow", "clothes",
+    "rod", "wooden_chair", "orange_chair", "sacs", "colabox", "slime_idle", "anim/candle",
+    "ink_arch", "ink_cactus", "ink_tuft", "ink_grass", "cola_bottles",
+    "fence_panel", "fence_gate",
+)
+FIRST_BILLBOARD = 400
+
 EMPTY = 65535
 
 
@@ -68,6 +81,11 @@ class Art:
     def __init__(self, folder, palette):
         self.folder, self.palette = folder, palette
         self.sheets, self.images = {}, {}
+        self.animation_frames = {}
+        for path in (folder/"objects").glob("*.xml"):
+            for state in ET.parse(path).iter("state"):
+                if state.get("texType")=="anim":
+                    self.animation_frames["anim/"+state.get("tex")]=int(state.get("framesCount","1"))
 
     def tile(self, room, layer, x, z):
         index = room[layer][z * room["width"] + x]
@@ -89,7 +107,7 @@ class Art:
             frame = (0,5,2,6,1,4,3,9,1,4,3,9,7,8,10,11)[mask]
             flip = mask in (4, 5, 6, 7)
         if name.startswith("anim/"):
-            cols = max(1, sheet.width // sheet.height)
+            cols = self.animation_frames.get(name,1)
         key = (name, frame, flip)
         if key not in self.images:
             w, h = sheet.width // cols, sheet.height // rows
@@ -143,16 +161,18 @@ class Art:
 
 
 class Scene:
-    def __init__(self, art, spawn):
+    def __init__(self, art, spawn, sprite_images):
         self.art = art
         self.spawn = spawn
         self.groups = defaultdict(list)
-        self.boxes, self.portals = [], []
+        self.boxes, self.portals, self.sprites, self.lights = [], [], [], []
+        self.sprite_images = sprite_images
+        self.light_fixture = False
 
     def quad(self, vertices, art, uv=((0,1),(0,0),(1,0),(1,1))):
         center = [sum(p[i] for p in vertices)/4 for i in range(3)]
         chunk = tuple(math.floor(v / 12) for v in center)
-        self.groups[(self.room, chunk)].append((vertices,art,uv))
+        self.groups[(self.room, chunk, self.light_fixture)].append((vertices,art,uv))
 
     def top(self,x,z,w,d,y,art,uv=(0,0,1,1)):
         a,b,c,e = uv
@@ -160,6 +180,17 @@ class Scene:
 
     def side(self,a,b,y,h,art):
         self.quad(((a[0],y,a[1]),(a[0],y+h,a[1]),(b[0],y+h,b[1]),(b[0],y,b[1])),art)
+
+    def ceiling(self,x,z,w,d,height,art):
+        self.quad(((x,height,z),(x+w,height,z),(x+w,height,z+d),(x,height,z+d)),art)
+
+    def billboard(self,name,key,x,z,y,tw,orientation=0):
+        image=self.art.images[key]
+        texture=FIRST_BILLBOARD+BILLBOARDS.index(name)
+        existing=self.sprite_images.setdefault(texture,image)
+        assert existing.size==image.size and existing.tobytes()==image.tobytes(), name
+        scale=TILE/tw
+        self.sprites.append((texture,image.width,image.height,x,y+image.height*scale/2,z,scale,orientation))
 
     def collider(self,x,z,w,d,y,h):
         self.boxes.append((x+w/2,y+h/2,z+d/2,w/2,h/2,d/2))
@@ -179,15 +210,15 @@ class Scene:
         self.portals.append((*a,*normal_a,*b,*normal_b,width,height))
 
     def write(self, folder):
-        groups = [v[i:i+24] for v in self.groups.values() for i in range(0,len(v),24)]
-        used = {art for group in groups for _,art,_ in group}
+        groups = [(key[-1],v[i:i+24]) for key,v in self.groups.items() for i in range(0,len(v),24)]
+        used = {art for _,group in groups for _,art,_ in group}
         regions, size = self.art.pack(used, folder.with_suffix(".png"))
         assert len(groups) <= 256 and len(self.boxes) <= 1024, (len(groups),len(self.boxes))
         with folder.with_suffix(".olmap").open("wb") as f:
-            f.write(b"OLSC1")
-            f.write(struct.pack("<HHH",len(groups),len(self.boxes),len(self.portals)))
-            for group in groups:
-                f.write(struct.pack("B",len(group)))
+            f.write(b"OLSC2")
+            f.write(struct.pack("<5H",len(groups),len(self.boxes),len(self.portals),len(self.sprites),len(self.lights)))
+            for lamp,group in groups:
+                f.write(struct.pack("BB",len(group),lamp))
                 for vertices, key, uvs in group:
                     x,y,w,h = regions[key]
                     for v,(u,t) in zip(vertices,uvs):
@@ -198,7 +229,11 @@ class Scene:
                 f.write(struct.pack("<6f",*box))
             for portal in self.portals:
                 f.write(struct.pack("<12f",*portal))
-        print(folder.name, "mesh batches",len(groups),"quads",sum(map(len,groups)),"colliders",len(self.boxes),"paired portals",len(self.portals),"atlas",size)
+            for sprite in self.sprites:
+                f.write(struct.pack("<3H4fB",*sprite))
+            for position in self.lights:
+                f.write(struct.pack("<3f",*position))
+        print(folder.name, "billboards",len(self.sprites),"mesh batches",len(groups),"quads",sum(len(v) for _,v in groups),"colliders",len(self.boxes),"paired portals",len(self.portals),"atlas",size)
 
 def opaque_art(art, key):
     """Use a solid backing on upright furniture. Its outline is built as geometry."""
@@ -213,18 +248,56 @@ def opaque_art(art, key):
     return out
 
 
-def add_prop(s, name, key, x, z, y, tw):
+def image_region(art,key,label,box):
+    region=(label,key)
+    if region not in art.images:
+        art.images[region]=art.images[key].crop(box)
+    return region
+
+
+def interior_wall(art,key,default):
+    # The editor's top-down autotiles show only the edge facing the 2D camera.
+    # Its straight front frame contains the wallpaper and skirting for every 3D face.
+    if not key or not key[0].startswith("tiles/wall_"):
+        return default
+    name=key[0]
+    result=("wall elevation",name)
+    if result not in art.images:
+        sheet=art.sheets[name]
+        w,h=sheet.width//3,sheet.height//4
+        art.images[result]=sheet.crop((0,h//4,w,h))
+    return result
+
+
+def add_prop(s, name, key, x, z, y, tw, footprint):
     # Widths are derived from the original sprite in tile units. Furniture,
     # buildings and plants receive their own volume and material-facing side.
     art = s.art
     image = art.images[key]
     width = min(12.0, max(.22, image.width / tw * TILE))
     height = min(5, max(.2, image.height / tw * TILE))
+    if name=="colabox":
+        # The lower half of the original is a blue case. Place its drawn bottle
+        # rows inside a box so they read as bottles when approached from the side.
+        bottles=image_region(art,key,"cola bottles",(0,0,image.width,43))
+        drawn_tw=tw*2
+        w=image.width*TILE/drawn_tw
+        d=1.85
+        case=image_region(art,key,"cola case",(4,45,image.width-4,image.height-1))
+        s.solid(x-w/2,z-d,w,d,y,1.05,art.color((12,14,89)),case)
+        for row in range(3):
+            s.billboard("cola_bottles",bottles,x,z-.36-.58*row,y+1.01,drawn_tw,1)
+        return
+    if name in BILLBOARDS:
+        s.billboard(name,key,x,z,y,tw)
+        return
     face = opaque_art(art, key)
     wood = art.color((117,83,60))
     dark = art.color((70,65,62))
     if name in ("well", "well2"):
-        stone, inner = art.color((193,190,184)), art.color((107,116,118))
+        stone=image_region(art,face,"well masonry",(12,32,50,47))
+        rim=image_region(art,face,"well rim",(16,4,30,10))
+        inner=art.color((51,64,65))
         for i in range(12):
             a, b = i * math.tau / 12, (i+1) * math.tau / 12
             def point(t, r):
@@ -233,42 +306,59 @@ def add_prop(s, name, key, x, z, y, tw):
             u, t = point(a,.89),point(b,.89)
             s.side(v,w,y,.9,stone)
             s.side(t,u,y,.9,inner)
-            s.quad(((u[0],y+.9,u[1]),(t[0],y+.9,t[1]),(w[0],y+.9,w[1]),(v[0],y+.9,v[1])),stone)
+            s.quad(((u[0],y+.9,u[1]),(t[0],y+.9,t[1]),(w[0],y+.9,w[1]),(v[0],y+.9,v[1])),rim)
         s.top(x-.88,z-.88,1.76,1.76,y+.07,inner)
-    elif "flower" in name or "mushroom" in name or name in ("green_small","blue","yellow"):
-        # A cluster of source-coloured petals or a mushroom cap over a stalk.
-        colors = sorted([p[:3] for p in image.getdata() if p[3] > 180], key=sum)
-        if not colors: return
-        cap = art.color(colors[len(colors)*3//5])
-        stem = art.color((125,143,101) if "flower" in name else (157,144,126))
-        s.solid(x-.06,z-.06,.12,.12,y,.32,stem,stem,collision=False)
-        s.solid(x-.22,z-.18,.44,.36,y+.3,.14,cap,cap,collision=False)
     elif "bed" in name:
-        w,d=min(width,2.35),2.1
-        s.solid(x-w/2,z-d,w,d,y,.31,wood,wood)
-        s.solid(x-w/2,z-d,w,d,y+.31,.19,face,art.color((164,137,122)))
+        w,d=width,2.6
+        if footprint:
+            left,back,w,d=footprint
+            x,z=left+w/2,back+d
+        cloth=image_region(art,face,"quilt",(2,4,image.width-3,image.height-12))
+        s.solid(x-w/2,z-d,w,d,y,.27,wood,wood)
+        s.solid(x-w/2,z-d,w,d,y+.27,.23,cloth,art.color((164,137,122)))
+        s.solid(x-w/2-.04,z-d-.07,w+.08,.10,y,.71,wood,wood)
     elif "table" in name:
-        w,d=min(width,2.45),.8
+        w,d=min(width,3.25),.90
+        if footprint:
+            left,back,w,d=footprint
+            x,z=left+w/2,back+d
         s.solid(x-w/2,z-d,w,d,y+.77,.11,wood,wood)
         for a in (-1,1):
             for b in (-1,1):
                 s.solid(x+a*(w/2-.11)-.05,z-d/2+b*(d/2-.10)-.05,.10,.10,y,.77,wood,wood)
-        s.solid(x-.36,z-d+.12,.72,.11,y+.88,.52,art.color((94,90,86)),dark,face)
+        screen=image_region(art,face,"desktop display",(0,0,image.width,max(1,image.height//2)))
+        s.solid(x-w*.27,z-d+.12,w*.54,.11,y+.88,.55,dark,dark,screen)
     elif "chair" in name:
         seat = art.color((186,112,72) if "orange" in name else (138,103,73))
         s.solid(x-.31,z-.54,.62,.56,y,.47,seat,wood)
         s.solid(x-.31,z-.54,.62,.11,y+.47,.46,seat,seat)
     elif name in ("home0","home1"):
-        w,d = width, min(width*.66,6.8)
-        earth,trim = art.color((144,103,52)),art.color((157,121,65))
-        s.solid(x-w/2,z-d,w,d,y,min(3.85,height),trim,earth,face)
+        w = image.width*TILE/tw
+        roof_cut = 105 if name=="home0" else 65
+        d = roof_cut*TILE/tw*1.5
+        h = (image.height-roof_cut)*TILE/tw*.56
+        roof=image_region(art,face,"roof",(7,2,image.width-7,roof_cut))
+        facade=image_region(art,face,"facade",(5,roof_cut,image.width-5,image.height-2))
+        side=image_region(art,face,"side",(9,roof_cut+4,max(15,image.width//4),image.height-9))
+        s.solid(x-w/2,z-d,w,d,y,h,roof,side,facade)
+        eave=art.color((105,73,33))
+        left,right=x-w/2-.10,x+w/2+.10
+        front,back=z+.10,z-d-.10
+        mid=(front+back)*.5
+        crest=y+h+(.48 if name=="home0" else .96)
+        s.solid(left,back,right-left,front-back,y+h,.11,roof,eave,collision=False)
+        s.quad(((left,y+h+.11,front),(left,crest,mid),(right,crest,mid),(right,y+h+.11,front)),roof)
+        s.quad(((right,y+h+.11,back),(right,crest,mid),(left,crest,mid),(left,y+h+.11,back)),roof)
+        for edge in (left,right):
+            s.quad(((edge,y+h+.11,back),(edge,crest,mid),(edge,y+h+.11,front),(edge,y+h+.11,mid)),eave)
     elif name.startswith("fence_"):
-        horizontal = name not in ("fence_left","fence_right")
-        w,d=(TILE,.10) if horizontal else (.10,TILE)
-        post = art.color((99,75,48))
-        for lift in (.25,.60):
-            s.solid(x-w/2,z-d/2,w,d,y+lift,.12,post,post,collision=False)
-        s.solid(x-w*.45-.07,z-d*.45-.07,.14,.14,y,.9,wood,wood,collision=False)
+        side=name in ("fence_left","fence_right")
+        gate=name=="fence_door"
+        panel="fence_gate" if gate else "fence_panel"
+        if panel not in art.images:
+            im=Image.open(art.folder/("fence_door.png" if gate else "fence_front.png")).convert("RGBA")
+            art.images[panel]=im.crop(im.getchannel("A").getbbox())
+        s.billboard(panel,panel,x,z,y,tw,2 if side else 1)
     elif name in ("door","door1","door1_back","door2","door2_back","doorframe_front","open_door","hatch"):
         # Walkable frame; the aperture itself is owned by the portal geometry.
         if name=="hatch":
@@ -289,7 +379,55 @@ def add_prop(s, name, key, x, z, y, tw):
         s.solid(x-w/2,z-d,w,d,y,h,body,body,face,collision=not name.startswith(("rock","colabox")))
 
 
-def build(folder, destination):
+def furniture_footprints(room):
+    # Fixed furniture is painted atop separate collision-only cells. Split a shared
+    # bank (e.g. bookshelf next to a desk) at the nearest authored object anchor.
+    w=room["width"]
+    cells={(i%w,i//w) for i,c in enumerate(room["logic"])
+           if c[0]==2 and room["floor"][i]!=EMPTY and room["wall"][i]==EMPTY}
+    footprints={}
+    while cells:
+        start=cells.pop(); group={start}; queue=[start]
+        while queue:
+            x,z=queue.pop()
+            for other in ((x-1,z),(x+1,z),(x,z-1),(x,z+1)):
+                if other in cells:
+                    cells.remove(other);group.add(other);queue.append(other)
+        anchors=sorted(p for p in group if room["prop"][p[1]*w+p[0]]!=EMPTY)
+        if not anchors: continue
+        owned=defaultdict(list)
+        for x,z in group:
+            key=min(anchors,key=lambda p:(p[0]-x)**2+(p[1]-z)**2)
+            owned[key].append((x,z))
+        for key,tiles in owned.items():
+            xs,zs=zip(*tiles)
+            # Only use exact rectangular occupied footprints.
+            box=min(xs),min(zs),max(xs)-min(xs)+1,max(zs)-min(zs)+1
+            if box[2]*box[3]==len(tiles): footprints[key]=box
+    return footprints
+
+
+def white_drawings(scene,room,world_pos,base,tw,th):
+    # The TLW stores these continuous drawings as individual cells across
+    # both wall and prop layers. Assemble their source pixels before standing
+    # them upright. The ground ripple and the penned enclosure stay on the floor.
+    covered=set()
+    for name,x0,z0,w,h in (("ink_arch",7,3,3,3),("ink_cactus",11,6,2,3),
+                           ("ink_tuft",6,5,1,1),("ink_tuft",10,5,1,1),("ink_grass",3,8,1,1)):
+        drawing=Image.new("RGBA",(w*tw,h*th))
+        for dy in range(h):
+            for dx in range(w):
+                x,z=x0+dx,z0+dy
+                covered.add((x,z))
+                key=scene.art.tile(room,"prop",x,z) or scene.art.tile(room,"wall",x,z)
+                drawing.alpha_composite(scene.art.images[key],(dx*tw,dy*th))
+        scene.art.images[name]=drawing
+        a,b=world_pos(x0+w*.5,z0+h)
+        scene.billboard(name,name,a,b,base,tw)
+    return covered
+
+
+def build(folder, destination, sprite_images):
     palette, rooms, tw, th = read_world(folder)
     area = folder.name
     start = next((r,i) for r in rooms for i,c in enumerate(r["logic"]) if c[0]==0)
@@ -297,7 +435,7 @@ def build(folder, destination):
     sx = first["x"] + i%first["width"] + .5
     sz = first["z"] + i//first["width"] + .5
     art = Art(folder,palette)
-    s = Scene(art,(sx,sz))
+    s = Scene(art,(sx,sz),sprite_images)
     apertures = {}
     for r in rooms:
         s.room = r["name"]
@@ -306,6 +444,7 @@ def build(folder, destination):
         ox,oz = (r["x"]-sx)*TILE, (r["z"]-sz)*TILE
         def world_pos(x,z):
             return ox+x*TILE, oz+z*TILE
+        drawings=white_drawings(s,r,world_pos,base,tw,th) if area=="yn" else set()
         def at(layer,x,z):
             if x<0 or x>=width or z<0 or z>=height: return None
             return r[layer][z*width+x]
@@ -314,6 +453,7 @@ def build(folder, destination):
         floor_tiles, open_tiles = set(),set()
         walls = {}
         props=[]
+        footprints=furniture_footprints(r)
         for z in range(height):
             for x in range(width):
                 key = art.tile(r,"floor",x,z)
@@ -332,18 +472,27 @@ def build(folder, destination):
                 key = art.tile(r,"prop",x,z)
                 if key:
                     name = key[0]
-                    if "tileset" in name: # Marks spanning adjacent atlas cells retain their painted composition.
+                    if (x,z) in drawings:
+                        pass
+                    elif "tileset" in name: # Marks spanning adjacent atlas cells retain their painted composition.
                         floor_image.alpha_composite(art.images[key],(x*tw,z*th))
-                    elif not name.startswith("anim/"):
+                    else:
                         px=(x+.5)*tw + dx
                         py=(z+.5)*th+dy
                         if tile_type==5:
                             px=(x+.5)*tw+(dx-art.images[key].width)/2
                             py=(z+.5)*th+(4 if dy>=15 else -2)
-                        if tile_type==4: px=(x+.5)*tw+(dx+cw)/2
-                        if tile_type in (1,2): py+=th*.5
+                        if tile_type==4:
+                            px=(x+.5)*tw+(dx+cw)/2
+                            py+=ch-8
+                        if tile_type in (1,11,13): py+=art.images[key].height/2
+                        if tile_type==2 or tile_type < -1: py+=th*.5
                         a,b=world_pos(px/tw,py/th)
-                        props.append((name,key,a,b))
+                        shape=footprints.get((x,z))
+                        if shape:
+                            fx,fz=world_pos(*shape[:2])
+                            shape=(fx,fz,shape[2]*TILE,shape[3]*TILE)
+                        props.append((name,key,a,b,shape))
                 obj=angle%256-100
                 if obj>=0:
                     apertures[(r["name"],obj)] = (r,x,z)
@@ -371,32 +520,83 @@ def build(folder, destination):
                     ((x,z+1),(a+TILE,b+TILE),(a,b+TILE)),((x-1,z),(a,b+TILE),(a,b))]
                 for cell, left, right in sides:
                     if cell not in floor_tiles: s.side(left,right,base-3.7,3.7,cliff)
+        indoor = (area=="ultimatetest1" and r["name"] not in ("garden","kitchenbalcony","krovinosbalcony")) or (area=="hub" and r["name"]=="room")
+        default_wall = art.color((180,168,151))
+        if indoor:
+            default_wall = next((interior_wall(art,wall,default_wall) for wall in walls.values()
+                                 if wall and wall[0].startswith("tiles/wall_")),default_wall)
+            ceiling = art.color((221,216,201) if area=="ultimatetest1" else (155,132,155))
+            for x,z,w,d in rectangles(floor_tiles):
+                a,b=world_pos(x,z)
+                s.ceiling(a,b,w*TILE,d*TILE,base+WALL_HEIGHT,ceiling)
+            # Put a luminous ceiling panel above each occupied bay of a long room.
+            # Select an open tile near its middle so light reaches both sides.
+            if open_tiles:
+                zmin,zmax=min(z for x,z in open_tiles),max(z for x,z in open_tiles)
+                lamps=[]
+                for band in range(zmin,zmax+1,5):
+                    cells=sorted((x,z) for x,z in open_tiles if band<=z<band+5)
+                    if not cells: continue
+                    cx=sum(x for x,z in cells)/len(cells);cz=sum(z for x,z in cells)/len(cells)
+                    tx,tz=min(cells,key=lambda p:(p[0]-cx)**2+(p[1]-cz)**2)
+                    a,b=world_pos(tx+.5,tz+.5)
+                    s.light_fixture=True
+                    s.ceiling(a-.8,b-.36,1.6,.72,base+WALL_HEIGHT-.035,art.color((255,244,220)))
+                    s.light_fixture=False
+                    lamps.append((a,base+WALL_HEIGHT-.4,b))
+                if lamps and (area=="hub" or r["name"] in ("ivosroom","kitchen","parentsroom","krovinosroom","corridor2","bathroom","toilet","corridor1")):
+                    s.lights.append(lamps[len(lamps)//2] if r["name"]!="ivosroom" else lamps[0])
+        # Collision-only footprint cells under the bed and desks do not hide the
+        # wallpaper behind those objects. Only another architectural cell hides it.
+        structural={cell for cell,artwork in walls.items() if not indoor or artwork or cell not in floor_tiles}
         wall_groups=defaultdict(set)
         for (x,z), wall in walls.items():
             neighbors=((x,z-1),(x+1,z),(x,z+1),(x-1,z))
-            if not any(n in open_tiles for n in neighbors): continue
+            if area=="yn" and (not wall or (x,z) in drawings):
+                # Invisible 2D collision cells belong to the cola case and the
+                # mural. The case has its own 3D hull; the mural uses its feet.
+                if (x,z) in drawings: wall_groups[.24].add((x,z))
+                continue
+            if area=="isle" and wall and wall[0]=="fence_door":
+                a,b=world_pos(x+.5,z+.5)
+                add_prop(s,wall[0],wall,a,b,base,tw,None)
+            if wall and wall[0] in BILLBOARDS:
+                a,b=world_pos(x+.5,z+1)
+                s.billboard(wall[0],wall,a,b,base,tw)
+                wall_groups[.45].add((x,z))
+                continue
+            if not any(n in floor_tiles and n not in structural for n in neighbors) and (x,z) in structural:
+                continue
             # An invisible collision tile on an authored floor frequently belongs to
             # furniture. Retain its footprint, presenting the furniture art above it.
             if area=="isle" or (not wall and (x,z) in floor_tiles and area=="ultimatetest1"):
                 wall_groups[.48].add((x,z))
                 continue
-            h = {"again":.52,"yn":1.28,"hub":2.55}.get(area,WALL_HEIGHT)
+            h = {"again":.52,"yn":.24,"hub":2.55}.get(area,WALL_HEIGHT)
+            if indoor: h=WALL_HEIGHT
             if r["name"] in ("garden","kitchenbalcony","krovinosbalcony"): h=.78
             surface = opaque_art(art,wall) if wall else art.color(tuple(int(c*.8) for c in backing))
+            if indoor:
+                surface=interior_wall(art,wall,surface if wall else default_wall)
             cap = art.color(tuple(min(255,int(c*.95)+14) for c in backing))
+            if area=="yn" and wall:
+                cap=("ink rail",wall)
+                art.images[cap]=Image.new("RGBA",art.images[wall].size,(249,248,245,255))
+                art.images[cap].alpha_composite(art.images[wall])
+                surface=art.color((222,221,216))
             a,b=world_pos(x,z)
             s.top(a,b,TILE,TILE,base+h,cap)
             boundaries=[((a,b),(a+TILE,b)),((a+TILE,b),(a+TILE,b+TILE)),
                         ((a+TILE,b+TILE),(a,b+TILE)),((a,b+TILE),(a,b))]
             for n,(left,right) in zip(neighbors,boundaries):
-                if n not in walls: s.side(left,right,base,h,surface)
+                if n not in structural: s.side(left,right,base,h,surface)
             wall_groups[h].add((x,z))
         for h,tiles in wall_groups.items():
             for x,z,w,d in rectangles(tiles):
                 a,b=world_pos(x,z)
                 s.collider(a,b,w*TILE,d*TILE,base,h)
-        for name,key,x,z in props:
-            add_prop(s,name,key,x,z,base,tw)
+        for name,key,x,z,shape in props:
+            add_prop(s,name,key,x,z,base,tw,shape)
 
     def entrance(room, obj, offset=(0,0), normal=(0,1)):
         r,x,z=apertures[(room,obj)]
@@ -446,5 +646,13 @@ if __name__=="__main__":
     parser.add_argument("worlds",type=Path)
     args=parser.parse_args()
     OUTPUT.mkdir(parents=True,exist_ok=True)
+    sprite_images = {}
     for area in AREAS:
-        build(args.worlds/area,OUTPUT)
+        build(args.worlds/area,OUTPUT,sprite_images)
+    with (OUTPUT/"sprites.olart").open("wb") as out:
+        out.write(b"OLSA1"+struct.pack("<H",len(sprite_images)))
+        for texture,image in sorted(sprite_images.items()):
+            data=io.BytesIO()
+            image.save(data,"PNG",optimize=True)
+            png=data.getvalue()
+            out.write(struct.pack("<HI",texture,len(png))+png)

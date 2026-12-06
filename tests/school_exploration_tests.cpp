@@ -13,6 +13,54 @@ bool floor_support(const ol::Dimension* dim, ol::WorldPos point, float feet_y) {
     }
     return false;
 }
+
+float surface_distance(const ol::Dimension* dim,ol::u32 id,Vector3 eye,Vector3 direction) {
+    float nearest=1000;
+    for (ol::u32 i=0;i<dim->meshes.count;++i) {
+        const auto& mesh=dim->meshes.data[i];
+        const auto* shape=ol::arena_get(&dim->geometries,mesh.geometry);
+        const Vector3 origin=ol::world_delta_meters(mesh.origin,ol::make_world_pos(id,{},dim->chunk_size_m),dim->chunk_size_m);
+        for (ol::u32 j=0;j<shape->triangle_count;++j) {
+            const auto& t=shape->triangles[j];
+            const auto hit=GetRayCollisionTriangle({eye,direction},Vector3Add(origin,shape->vertices[t.a]),
+                Vector3Add(origin,shape->vertices[t.b]),Vector3Add(origin,shape->vertices[t.c]));
+            if (hit.hit) nearest=std::min(nearest,hit.distance);
+        }
+    }
+    return nearest;
+}
+
+bool authored_features(const ol::Dimension* dim,ol::u32 id,int area) {
+    std::array<int,27> count{};
+    for (ol::u32 i=0;i<dim->sprites.count;++i) {
+        const auto& sprite=dim->sprites.data[i];
+        if (sprite.texture_id<400 || sprite.texture_id>=400+count.size()) return false;
+        const auto texture=sprite.texture_id-400;
+        ++count[texture];
+        if (sprite.billboard!=(texture>=24 ? ol::billboard_none : ol::billboard_vertical)) return false;
+        if (texture==20 || texture==21) {
+            const Vector3 center=ol::world_delta_meters(sprite.origin,ol::make_world_pos(id,{},dim->chunk_size_m),dim->chunk_size_m);
+            const float x=texture==20 ? 3.2f : 8.8f, z=texture==20 ? -8.8f : -4.f;
+            if (std::abs(center.x-x)>.01f || std::abs(center.y-2.4f)>.01f || std::abs(center.z-z)>.01f ||
+                std::abs(sprite.size.y*48/dim->pixels_per_meter-4.8f)>.01f) return false;
+        }
+    }
+    if (area==0) {
+        // The bed's collision cells abut the west wall. Wallpaper and the
+        // ceiling must remain visible over the bed from the source bedroom.
+        return count[0]==1 && count[1]==3 && count[2]==4 && !dim->punctual_lights.empty() &&
+            std::abs(surface_distance(dim,id,{0,1.55f,7.8f},{-1,0,0})-4.0f)<.01f &&
+            std::abs(surface_distance(dim,id,{0,.5f,0},{0,1,0})-2.15f)<.05f;
+    }
+    if (area==2) return count[6]==8 && count[7]==15;
+    if (area==3) {
+        // The footprint behind the blue case used to become a tall grey block.
+        return count[20]==1 && count[21]==1 && count[22]==2 && count[23]==1 && count[24]==3 &&
+            std::abs(surface_distance(dim,id,{7.2f,2,-13.f},{0,-1,0})-2)<.01f;
+    }
+    if (area==4) return count[18]==1 && count[19]==1 && count[25]==50 && count[26]==1;
+    return true;
+}
 }
 
 int main() {
@@ -26,6 +74,10 @@ int main() {
         auto* dim=world_get_dimension(world.get(),ids[area]);
         if (!dim) return 1;
         build_school_world(dim,ids[area],area);
+        if (!authored_features(dim,ids[area],area)) {
+            std::fprintf(stderr,"Incorrect imported artwork, wall or ceiling in %s\n",school_world_name(area));
+            return 1;
+        }
         if (!dim->meshes.count || !floor_support(dim,make_world_pos(ids[area],school_world_spawn(area),16),0)) return 1;
         for (u32 i=0;i<dim->meshes.count;++i) {
             const auto& mesh=dim->meshes.data[i];

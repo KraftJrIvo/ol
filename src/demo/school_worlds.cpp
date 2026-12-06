@@ -61,8 +61,9 @@ PortalFrame door(u32 id, float chunk_size, Vector3 position, Vector2 normal, flo
 }
 
 bool read_mesh(Reader& in, Dimension* dim, u32 dimension_id, u32 texture, int batch) {
-    if (in.bytes.empty()) return false;
+    if (in.bytes.size()<2) return false;
     const u32 faces = in.integer(1);
+    const bool ceiling_light = in.integer(1)!=0;
     if (faces == 0 || faces*4 > max_vertices_per_geometry || faces*2 > max_triangles_per_geometry ||
         in.bytes.size() < faces*4*16) return false;
     MeshGeometry geometry{};
@@ -100,6 +101,13 @@ bool read_mesh(Reader& in, Dimension* dim, u32 dimension_id, u32 texture, int ba
     mesh.bounds_radius = Vector3Length(max-min)*.5f;
     mesh.geometry = id;
     mesh.texture_id = texture;
+    if (ceiling_light) {
+        MaterialLayer panel{};
+        panel.has_emission=true;
+        panel.emission_color={255,241,215,255};
+        panel.emission=.55f;
+        material_stack_push(&mesh.materials,panel);
+    }
     mesh.draw_edges = false;
     return id_valid(dimension_add_mesh(dim,mesh));
 }
@@ -112,13 +120,15 @@ const char* school_world_name(int index) {
     return (index >= 0 && index < school_world_count()) ? areas[index].name : "";
 }
 
-Vector3 school_world_spawn(int) {
-    // Each map takes its original TLW player marker as its XZ origin.
+Vector3 school_world_spawn(int index) {
+    // The TLW origin is the 2D player marker. On the Isle the drawn roofs
+    // flank that point; enter from the yard to keep both house fronts in view.
+    if (index==4) return {-3.6f,.04f,5.0f};
     return {0,.04f,0};
 }
 
 float school_world_spawn_yaw(int index) {
-    constexpr float yaw[] = {2.55f,-.35f,0,1.10f,-2.0f};
+    constexpr float yaw[] = {2.55f,-.35f,0,.25f,-.16f};
     return index >= 0 && index < school_world_count() ? yaw[index] : 0;
 }
 
@@ -126,12 +136,25 @@ void register_school_textures(RenderState* renderer) {
     for (int i = 0; i < school_world_count(); ++i) {
         renderer_register_texture(renderer, first_texture + i, areas[i].atlas, areas[i].atlas_size);
     }
+    Reader art{{res_school_sprites_olart,res_school_sprites_olart_len - 1}};
+    if (art.bytes.size()<7 || std::memcmp(art.bytes.data(),"OLSA1",5)) return;
+    art.bytes=art.bytes.subspan(5);
+    const u32 count=art.integer(2);
+    for (u32 i=0;i<count;++i) {
+        if (art.bytes.size()<6) return;
+        const u32 id=art.integer(2),size=art.integer(4);
+        if (size>art.bytes.size()) return;
+        renderer_register_texture(renderer,id,art.bytes.data(),static_cast<int>(size));
+        art.bytes=art.bytes.subspan(size);
+    }
 }
 
 void build_school_world(Dimension* dim, u32 dimension_id, int index) {
     if (!dim || index < 0 || index >= school_world_count()) return;
     const Area& area = areas[index];
-    if (area.map_size < 11 || std::memcmp(area.map,"OLSC1",5)) return;
+    if (area.map_size < 15 || std::memcmp(area.map,"OLSC2",5)) return;
+    dim->portal_meshes_immutable = true;
+    dim->center_entry_lighting = true;
     dim->sky_top = area.sky;
     dim->sky_bottom = dim->fog_color = area.horizon;
     dim->ambient = .50f;
@@ -139,10 +162,11 @@ void build_school_world(Dimension* dim, u32 dimension_id, int index) {
     dim->quality_render_radius_chunks = 4;
     Reader in{{area.map + 5, area.map_size - 5}};
     const int meshes = in.integer(2), boxes = in.integer(2), pairs = in.integer(2);
+    const int sprites = in.integer(2),lights=in.integer(2);
     for (int i = 0; i < meshes; ++i) {
         if (!read_mesh(in,dim,dimension_id,first_texture + index,i)) return;
     }
-    if (in.bytes.size() != static_cast<size_t>(boxes)*24 + static_cast<size_t>(pairs)*48) return;
+    if (in.bytes.size() != static_cast<size_t>(boxes)*24 + static_cast<size_t>(pairs)*48 + static_cast<size_t>(sprites)*23 + static_cast<size_t>(lights)*12) return;
     for (int i = 0; i < boxes; ++i) {
         BoxCollider box{};
         box.pos = make_world_pos(dimension_id,in.point(),dim->chunk_size_m);
@@ -159,6 +183,38 @@ void build_school_world(Dimension* dim, u32 dimension_id, int index) {
         const auto to = door(dimension_id,dim->chunk_size_m,b,nb,w,h);
         dimension_add_portal(dim,{PortalShape::flat,from,to});
         dimension_add_portal(dim,{PortalShape::flat,to,from});
+    }
+    constexpr const char* names[]={"mushroom","mushroom_b","mushroom_c","green","green_a","green_small",
+        "flower1","flower2","rock_big","rock_small","blue","yellow","clothes","rod","wooden_chair",
+        "orange_chair","sacs","colabox","slime_idle","candle","ink arch","ink cactus","ink tuft",
+        "ink grass","cola bottles","fence panel","fence gate"};
+    for (int n=0;n<sprites;++n) {
+        SpriteInstance sprite{};
+        sprite.texture_id=in.integer(2);
+        const u32 width=in.integer(2),height=in.integer(2);
+        sprite.origin=make_world_pos(dimension_id,in.point(),dim->chunk_size_m);
+        const float scale=in.real()*dim->pixels_per_meter;
+        const u32 orientation=in.integer(1);
+        if (sprite.texture_id<400 || sprite.texture_id>=400+std::size(names) || !width || !height || !(scale>0) || orientation>2) return;
+        sprite.size={scale,scale};
+        sprite.billboard=orientation==0 ? billboard_vertical : billboard_none;
+        if (orientation==2) sprite.se3=MatrixRotateY(PI*.5f);
+        std::snprintf(sprite.name,sizeof(sprite.name),"%s",names[sprite.texture_id-400]);
+        dimension_add_sprite(dim,sprite);
+    }
+    for (int n=0;n<lights;++n) {
+        PunctualLight fixture{};
+        fixture.position=make_world_pos(dimension_id,in.point(),dim->chunk_size_m);
+        fixture.intensity={6.5f,5.9f,5.f};
+        fixture.range=11.f;
+        dim->punctual_lights.push_back(fixture);
+    }
+    if (index==4) {
+        PunctualLight daylight{};
+        daylight.position=make_world_pos(dimension_id,{-4,16,14},dim->chunk_size_m);
+        daylight.intensity={542,495,405};
+        daylight.range=72;
+        dim->punctual_lights.push_back(daylight);
     }
 }
 

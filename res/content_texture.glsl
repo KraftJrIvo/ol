@@ -6,7 +6,10 @@ vec4 contentTexel(int id, vec2 uv) {
     uvec2 size = uvec2(contentPixels[index + 1u], contentPixels[index + 2u]);
     if (size.x == 0u || size.y == 0u) return vec4(1.0);
     uvec2 pixel = min(uvec2(fract(uv) * vec2(size)), size - 1u);
-    return unpackUnorm4x8(contentPixels[contentPixels[index] + pixel.y * size.x + pixel.x]);
+    uint base=contentPixels[index], address=pixel.y*size.x+pixel.x;
+    uint words=uint(contentPixels.length());
+    if (base>=words || address>=words-base) return vec4(1.0);
+    return unpackUnorm4x8(contentPixels[base+address]);
 }
 
 vec3 contentAlbedo(int id, vec2 uv) { return contentTexel(id, uv).rgb; }

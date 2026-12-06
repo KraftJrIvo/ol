@@ -184,6 +184,7 @@ struct WaterSurface {
     float time = 0.0f;
 };
 struct Dimension {
+    u64 instance_id = 0;
     WaterSurface water;
     std::vector<PunctualLight> punctual_lights;
     char name[64]{};
@@ -192,6 +193,12 @@ struct Dimension {
     float pixels_per_meter = 16.0f;
     i32 render_radius_chunks = 6;
     i32 quality_render_radius_chunks = 3;
+    // Compact authored rooms can cover all geometry from their origin. Mesh
+    // draw distance and lighting falloff are still measured from the viewer.
+    float fixed_lighting_radius_chunks = 0;
+    // Authored entrances spanning the origin can share one probe grid across
+    // the central two chunks per axis. Outlying rooms keep moving coverage.
+    bool center_entry_lighting = false;
     float ambient = 0.32f;
     float fog_end_m = 0;
     u32 sky_texture_id = invalid_id;

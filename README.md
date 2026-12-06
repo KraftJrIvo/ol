@@ -14,7 +14,7 @@ Enter a session name and click **host** to explore locally. A fresh profile star
 | Moss terraces | Playground, Hills and Cave. Walk into the sphere for Hills. |
 | School street | Flat 207, Dream Hub, The Well, White Room and Isle. The Well has a spherical gate. |
 
-The gateway marked **Hub** leads back to the concourse. The School areas use the original room layouts and artwork, native 3D meshes, collisions and room connections. Flat 207 uses the expanded apartment. The two platforming campaigns, the duplicate apartment and the original RPG systems are outside this world port.
+The gateway marked **Hub** leads back to the concourse. The School areas use the original room layouts and artwork, native 3D meshes, collisions and room connections. Flat 207 uses the expanded apartment. Flowers and mushrooms use the original transparent sprites and turn toward the viewer. House fronts and fences retain their fixed orientation. The two platforming campaigns, the duplicate apartment and the original RPG systems are outside this world port.
 
 ### Structure-X controls
 
@@ -109,6 +109,8 @@ Individual tests:
 build\ol_tests.exe --physics
 build\ol_tests.exe --visual
 build\ol_tests.exe --menu
+build\ol_tests.exe --portal-appearance
+build\ol_tests.exe --portal-crossing-benchmark --smooth-turn
 build\ol_tests.exe --lighting-roundtrip
 build\ol_tests.exe --lighting-route-regression
 build\ol_tests.exe --lighting-user-route-regression

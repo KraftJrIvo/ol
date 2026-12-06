@@ -317,8 +317,8 @@ static void set_room_environment(Dimension *dim, int level) {
     dim->ambient = 0.69f;
     dim->sky_top = dim->sky_bottom = dim->fog_color =
         level == 3 ? Color{136, 136, 136, 255} : Color{166, 166, 166, 255};
-    dim->sky_texture_id =
-        level == 0 || level == 2 ? 181u : (level == 4 ? 139u : (level == 5 ? 181u : invalid_id));
+    constexpr u32 sky_textures[] = {181, 144, 181, invalid_id, 139, 181};
+    dim->sky_texture_id = sky_textures[level];
 }
 void structure_x_build(DemoApp *app, Dimension *dim, int level) {
     if (!app || !dim || level < 0 || level >= 6)

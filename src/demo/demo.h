@@ -192,6 +192,7 @@ struct DemoApp {
     bool previous_mouse_left_down = false;
     bool landscape_streaming = false;
     u32 landscape_cube_geom = invalid_id;
+    u32 landscape_window_geom = invalid_id;
     bool landscape_stream_center_valid = false;
     ChunkCoord landscape_stream_center{};
     i32 landscape_stream_radius = 0;

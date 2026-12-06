@@ -107,8 +107,9 @@ def is_portal_surface(path):
     return path.startswith(("portal2/", "spacecut", "sc3_"))
 
 
-def mesh_parts(tag, surfaces):
+def mesh_parts(tag, surfaces, nodes):
     grouped=collections.defaultdict(list)
+    transforms = {node["path"]: node["transform"] for node in nodes if "transform" in node}
     for surface in surfaces:
         path=surface["path"]
         if is_portal_surface(path) or "/dbg_mesh/" in path or "/rpos/" in path: continue
@@ -127,6 +128,9 @@ def mesh_parts(tag, surfaces):
         if path in ("combiner","CSGCombiner3D","long_corridor"):
             keypath="world"
         tris=np.array(surface["faces"]).reshape(-1,3,5)
+        if mat.get("triplanar"):
+            transform = np.array(transforms[path])
+            inverse = np.linalg.inv(transform[:3])
         for tri in tris:
             # Godot is clockwise, OL uses counter-clockwise triangles.
             tri=tri[[0,2,1]].copy()
@@ -135,8 +139,22 @@ def mesh_parts(tag, surfaces):
             if mat.get("shader","").endswith("/noise_base.gdshader"):
                 axes=[(2,1),(0,2),(0,1)][np.argmax(abs(n))]
                 tri[:,3:]=tri[:,axes]
+            elif mat.get("triplanar"):
+                # Godot projects triplanar materials in the mesh's coordinate system.
+                # The CSG faces have already been transformed to world metres above.
+                p = tri[:, :3]
+                if not mat.get("world_triplanar"):
+                    p = (p - transform[3]) @ inverse
+                normal = np.cross(p[1] - p[0], p[2] - p[0])
+                axis = int(np.argmax(abs(normal)))
+                coordinates = p * mat["uv_scale"] + mat["uv_offset"]
+                coordinates[:, 1] *= -1
+                tri[:, 3:] = coordinates[:, [(2, 1), (0, 2), (0, 1)][axis]]
+                if axis == 0:
+                    tri[:, 3] *= -1
             else:
                 tri[:,3:]*=mat.get("uv_scale",[1,1])[:2]
+                tri[:,3:]+=mat.get("uv_offset",[0,0])[:2]
             cell=tuple(np.floor(tri[:,:3].mean(axis=0)/16).astype(int)) if keypath=="world" else ()
             grouped[keypath,tuple(tint),tex,cell].append(tri)
     if tag=="liminal0":
@@ -176,7 +194,7 @@ for name in LEVELS:
     items=data[name]
     surfaces=items["surfaces"]
     nodes=items["nodes"]
-    meshes=list(mesh_parts(name,surfaces))
+    meshes=list(mesh_parts(name,surfaces,nodes))
     boxes=[]
     collision=[]
     for _,ss in itertools.groupby((s for s in surfaces if s["csg"]),key=lambda s:s["path"]):

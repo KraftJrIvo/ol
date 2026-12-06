@@ -1691,8 +1691,26 @@ bool test_hills_prefetches_with_bounded_chunk_commits() {
     bool preserved_meshes = false;
     for (const auto& chunk : app->streamed_chunks) {
         if (!chunk.valid || !ol::chunk_equal(chunk.coord, entering_physics)) continue;
-        preserved_meshes = !resident_meshes.empty() && chunk.colliders_loaded &&
-            chunk.box_count == chunk.mesh_count && resident_meshes.size() == chunk.mesh_count &&
+        ol::u32 expected_boxes = chunk.mesh_count;
+        bool clear_window = true;
+        for (auto id : resident_meshes) {
+            const auto* mesh = ol::arena_get(&dim->meshes, id);
+            if (!mesh || mesh->geometry != app->landscape_window_geom) continue;
+            // The side wall uses a sill, two jambs and a lintel at every streaming distance.
+            expected_boxes += 3;
+            for (ol::u32 i = 0; i < chunk.box_count; ++i) {
+                const auto* box = ol::arena_get(&dim->physics.boxes, chunk.boxes[i]);
+                if (!box) {
+                    clear_window = false;
+                    break;
+                }
+                const auto p = ol::world_delta_meters(mesh->origin, box->pos, dim->chunk_size_m);
+                if (std::fabs(p.x) < box->half.x && std::fabs(p.y) < box->half.y && std::fabs(p.z) < box->half.z)
+                    clear_window = false;
+            }
+        }
+        preserved_meshes = !resident_meshes.empty() && chunk.colliders_loaded && clear_window &&
+            chunk.box_count == expected_boxes && resident_meshes.size() == chunk.mesh_count &&
             std::equal(resident_meshes.begin(), resident_meshes.end(), chunk.meshes.begin());
     }
     // Interrupt a large expansion before it finishes, then settle at a different
@@ -7161,7 +7179,8 @@ bool check_hills_house_appearance(const ol::Dimension* dim, ol::u32 dimension_id
         if (std::strcmp(mesh->name, "landscape terrain") == 0) continue;
         if (std::strcmp(mesh->name, "hill house floor") == 0) floor = mesh;
         if (std::strcmp(mesh->name, "hill house roof") == 0) roof = mesh;
-        if (std::strstr(mesh->name, "wall") || std::strstr(mesh->name, "front ")) {
+        if (std::strncmp(mesh->name, "hill house ", 11) == 0 &&
+            (std::strstr(mesh->name, "wall") || std::strstr(mesh->name, "front "))) {
             ++plaster_panels;
             materials_match &= mesh->texture_id == ol::render_texture_stone;
         }
@@ -7183,6 +7202,32 @@ bool check_hills_house_appearance(const ol::Dimension* dim, ol::u32 dimension_id
     bool ok = expect_true(floor && roof && plaster_panels == 5 && materials_match &&
         roof->texture_id == ol::render_texture_roof, "All house wall panels share plaster and the roof uses slate");
     if (!floor || !roof) return false;
+    const auto height = [&](const ol::MeshInstance& mesh, float side) {
+        return ol::world_delta_meters(mesh.origin, origin, dim->chunk_size_m).y + side * .5f * mesh.se3.m5;
+    };
+    const float walking_surface = height(*floor, 1);
+    for (ol::u32 i = 0; i < chunk.mesh_count; ++i) {
+        const auto& mesh = *ol::arena_get(&dim->meshes, chunk.meshes[i]);
+        if (std::strcmp(mesh.name, "landscape terrain") == 0) {
+            ok = expect_true(height(mesh, 1) < walking_surface, "Terrain stays below the house floor") && ok;
+        } else if (std::strncmp(mesh.name, "interior ", 9) == 0) {
+            ok = expect_true(std::fabs(height(mesh, -1) - walking_surface) < .002f,
+                             "Interior props rest on the house floor") && ok;
+        } else if (std::strcmp(mesh.name, "hill house right wall") == 0) {
+            const auto* geometry = ol::arena_get(&dim->geometries, mesh.geometry);
+            auto wall_blocks = [&](float y, float z) {
+                Ray ray{{1, y, z}, {-1, 0, 0}};
+                for (ol::u32 t = 0; t < geometry->triangle_count; ++t) {
+                    const auto tri = geometry->triangles[t];
+                    if (GetRayCollisionTriangle(ray, geometry->vertices[tri.a], geometry->vertices[tri.b],
+                                                geometry->vertices[tri.c]).hit) return true;
+                }
+                return false;
+            };
+            ok = expect_true(geometry && !wall_blocks(.03f,.01f) && wall_blocks(-.3f,.01f) && wall_blocks(.03f,.37f),
+                             "The side window admits light above its sill and between its jambs") && ok;
+        }
+    }
     const auto corner = [&](const ol::MeshInstance& mesh, int x, int y, int z) {
         return ol::world_delta_meters(mesh.origin, origin, dim->chunk_size_m) +
             Vector3Transform({0.5f * x, 0.5f * y, 0.5f * z}, mesh.se3);
@@ -7203,7 +7248,7 @@ bool check_hills_house_appearance(const ol::Dimension* dim, ol::u32 dimension_id
     for (const auto& segments : contours) {
         bool matches = segments.size() == exterior.size();
         for (const Segment& want : exterior) {
-            // Slabs and walls overlap slightly at their physical corners.
+            // The test compares outline endpoints in the same chunk frame.
             const auto nearby = [](Vector3 a, Vector3 b) { return Vector3Distance(a, b) < 0.12f; };
             matches &= std::any_of(segments.begin(), segments.end(), [&](const Segment& got) {
                 return (nearby(want[0], got[0]) && nearby(want[1], got[1])) ||
@@ -8587,6 +8632,9 @@ bool test_hills_house_block_contact_keeps_floor_support() {
 
 } // namespace
 
+int run_portal_appearance_tests();
+int run_portal_session_lifecycle_tests();
+int run_portal_crossing_benchmark(bool smooth_turn, bool present);
 int run_structure_x_gameplay_tests();
 int run_linked_world_tests();
 
@@ -8594,6 +8642,17 @@ bool run_portcube_control_test();
 bool run_structure_puzzle_tests();
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--portal-session-lifecycle") == 0) return run_portal_session_lifecycle_tests();
+    if (argc == 2 && std::strcmp(argv[1], "--portal-appearance") == 0) return run_portal_appearance_tests();
+    if (argc >= 2 && std::strcmp(argv[1], "--portal-crossing-benchmark") == 0) {
+        bool smooth_turn = false, present = true;
+        for (int i = 2; i < argc; ++i) {
+            if (std::strcmp(argv[i], "--smooth-turn") == 0) smooth_turn = true;
+            else if (std::strcmp(argv[i], "--offscreen") == 0) present = false;
+            else return 1;
+        }
+        return run_portal_crossing_benchmark(smooth_turn, present);
+    }
     if (argc==2 && std::strcmp(argv[1],"--portcube-controls")==0) return run_portcube_control_test()?0:1;
     if (argc==2 && std::strcmp(argv[1],"--structure-puzzles")==0) return run_structure_puzzle_tests()?0:1;
     if (argc == 2 && std::strcmp(argv[1], "--structure-gameplay") == 0) return run_structure_x_gameplay_tests();

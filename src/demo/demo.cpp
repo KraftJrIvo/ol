@@ -1100,14 +1100,35 @@ static void add_streamed_collider(Dimension* dim, StreamedWorldChunk* chunk, Wor
     record_streamed_box(chunk, physics_add_box(&dim->physics, box));
 }
 
-static void load_resident_chunk_colliders(Dimension* dim, StreamedWorldChunk* chunk) {
+// Dimensions are fractions of the side wall, centred on its local origin.
+constexpr float window_bottom = -.13f, window_top = .25f, window_half_width = .17f;
+
+static void add_hills_mesh_colliders(const DemoApp* app, Dimension* dim, StreamedWorldChunk* chunk,
+                                    const MeshInstance& mesh) {
+    const Vector3 size{mesh.se3.m0, mesh.se3.m5, mesh.se3.m10};
+    if (mesh.geometry != app->landscape_window_geom) {
+        add_streamed_collider(dim, chunk, mesh.origin, size * .5f, mesh.color);
+        return;
+    }
+    auto strip = [&](float y0, float y1, float z0, float z1) {
+        const auto offset = Vector3{0, (y0 + y1) * .5f * size.y, (z0 + z1) * .5f * size.z};
+        const auto extent = Vector3{size.x, (y1 - y0) * size.y, (z1 - z0) * size.z};
+        add_streamed_collider(dim, chunk, worldpos_offset(mesh.origin, offset, dim->chunk_size_m),
+                              extent * .5f, mesh.color);
+    };
+    strip(-.5f, window_bottom, -.5f, .5f);
+    strip(window_top, .5f, -.5f, .5f);
+    strip(window_bottom, window_top, -.5f, -window_half_width);
+    strip(window_bottom, window_top, window_half_width, .5f);
+}
+
+static void load_resident_chunk_colliders(const DemoApp* app, Dimension* dim, StreamedWorldChunk* chunk) {
     // The hills generator emits axis-aligned boxes. Promoting a resident chunk
     // to the physics radius must preserve the mesh IDs used by paint and lighting.
     for (u32 i = 0; i < chunk->mesh_count; ++i) {
         const MeshInstance* mesh = arena_get(&dim->meshes, chunk->meshes[i]);
         if (!mesh) continue;
-        const Vector3 half = {mesh->se3.m0 * 0.5f, mesh->se3.m5 * 0.5f, mesh->se3.m10 * 0.5f};
-        add_streamed_collider(dim, chunk, mesh->origin, half, mesh->color);
+        add_hills_mesh_colliders(app, dim, chunk, *mesh);
     }
     chunk->colliders_loaded = true;
 }
@@ -1148,20 +1169,107 @@ enum HouseEdgeGroup : u8 {
     house_right_corners = 8,
 };
 
-static void add_streamed_box(DemoApp* app, Dimension* dim, StreamedWorldChunk* chunk, const char* name, Vector3 center, Vector3 size, Color color, bool collider, u32 texture_id = invalid_id, u8 edge_groups = 0) {
+static void add_streamed_box(DemoApp* app, Dimension* dim, StreamedWorldChunk* chunk, const char* name, Vector3 center, Vector3 size, Color color, bool collider, u32 texture_id = invalid_id, u8 edge_groups = 0, u32 geometry = invalid_id) {
     if (!app || !dim || !chunk) return;
 
-    const u32 mesh_id = add_visual_box(dim, app->dimension_id, app->landscape_cube_geom, name, center, size, color);
+    if (!id_valid(geometry)) geometry = app->landscape_cube_geom;
+    const u32 mesh_id = add_visual_box(dim, app->dimension_id, geometry, name, center, size, color);
     if (MeshInstance* mesh = arena_get(&dim->meshes, mesh_id)) {
         mesh->draw_edges = edge_groups != 0;
         mesh->edge_groups = edge_groups;
         mesh->texture_id = texture_id;
+        if (collider) add_hills_mesh_colliders(app, dim, chunk, *mesh);
     }
     record_streamed_mesh(chunk, mesh_id);
+}
 
-    if (collider) {
-        add_streamed_collider(dim, chunk, demo_pos(app->dimension_id, center, dim->chunk_size_m), size * 0.5f, color);
+struct HillFurniture {
+    const char* name;
+    Vector3 old_center, size;
+    Color color;
+};
+
+// Layout and paint binding share these dimensions. The old Y coordinate is
+// retained for artwork saved before furniture was placed flush on the floor.
+static constexpr HillFurniture hill_furniture[3][3] = {
+    {{"interior table",{-1.2f,.45f,-.8f},{2.3f,.55f,1.2f},{112,82,58,255}},
+     {"interior shelf",{3.05f,1,-1.8f},{.45f,1.8f,3},{92,72,56,255}},
+     {"interior crate",{1.5f,.35f,1.8f},{.9f,.7f,.9f},{154,111,67,255}}},
+    {{"interior plinth",{0,.65f,-.4f},{1.2f,1.1f,1.2f},{88,116,142,255}},
+     {"interior bench a",{-2.2f,.28f,1.7f},{2.6f,.35f,.7f},{112,96,78,255}},
+     {"interior bench b",{2.2f,.28f,1.7f},{2.6f,.35f,.7f},{112,96,78,255}}},
+    {{"interior pillar a",{-2.4f,1.15f,-2},{.45f,2.3f,.45f},{118,96,132,255}},
+     {"interior pillar b",{2.4f,1.15f,-2},{.45f,2.3f,.45f},{118,96,132,255}},
+     {"interior low wall",{0,.45f,.7f},{3.4f,.75f,.45f},{102,84,118,255}}}
+};
+
+static bool landscape_has_building(ChunkCoord coord,float foundation) {
+    return std::abs(coord.x)+std::abs(coord.z)>2 && hash01(coord.x,coord.z,503)>.875f && foundation>.35f;
+}
+
+// Saves and Steam strokes store a world-space point, including when its
+// streamed mesh is absent. Recognize the former procedural faces directly.
+// A point already on a current face stays where it is, so a new save, history
+// resend or repeated restore cannot apply the correction twice.
+static WorldPos bind_hills_paint(WorldPos point,Vector3 normal,float chunk_size) {
+    canonicalize(&point,chunk_size);
+    const Vector3 axis{std::abs(normal.x),std::abs(normal.y),std::abs(normal.z)};
+    if (std::max({axis.x,axis.y,axis.z})<.999f) return point;
+    constexpr float plane_epsilon=.001f, texel_margin=.032f;
+    bool on_current=false;
+    float nearest=plane_epsilon;
+    Vector3 delta{};
+    auto face_distance=[&](Vector3 local,Vector3 half) {
+        const Vector3 outside{std::abs(local.x)-half.x,std::abs(local.y)-half.y,std::abs(local.z)-half.z};
+        if (std::max({outside.x,outside.y,outside.z})>texel_margin) return 1.f;
+        return std::abs(Vector3DotProduct(axis,outside));
+    };
+    auto box=[&](Vector3 local,Vector3 old_center,Vector3 old_size,Vector3 center,Vector3 size) {
+        on_current |= face_distance(local-center,size*.5f)<=plane_epsilon;
+        const Vector3 offset=local-old_center;
+        const float distance=face_distance(offset,old_size*.5f);
+        if (distance<nearest) {
+            nearest=distance;
+            const Vector3 half=size*.5f;
+            Vector3 mapped=Vector3Clamp(offset,-half,half);
+            if (axis.x>.999f) mapped.x=std::copysign(half.x,offset.x);
+            if (axis.y>.999f) mapped.y=std::copysign(half.y,offset.y);
+            if (axis.z>.999f) mapped.z=std::copysign(half.z,offset.z);
+            delta=center+mapped-local;
+        }
+    };
+    const float tile=chunk_size*.5f;
+    // A projected pixel centre can sit half a texel beyond the old .04m
+    // overhang. Query the adjoining tile as well, including across chunks.
+    const float margin=.04f+texel_margin;
+    for (int z=int(std::floor((point.local.z-margin)/tile));z<=int(std::floor((point.local.z+margin)/tile));++z) {
+        for (int x=int(std::floor((point.local.x-margin)/tile));x<=int(std::floor((point.local.x+margin)/tile));++x) {
+            WorldPos origin{point.dimension,{point.chunk.x,0,point.chunk.z},{(x+.5f)*tile,0,(z+.5f)*tile}};
+            canonicalize(&origin,chunk_size);
+            const float cx=static_cast<float>(origin.chunk.x)*chunk_size, cz=static_cast<float>(origin.chunk.z)*chunk_size;
+            const float old_height=landscape_height(cx+origin.local.x,cz+origin.local.z);
+            const float foundation=landscape_tile_height(cx+tile,cz+tile,chunk_size);
+            const float height=landscape_has_building(origin.chunk,foundation)?foundation:old_height;
+            constexpr float bottom=-2.4f;
+            const Vector3 local=world_delta_meters(point,origin,chunk_size);
+            box(local,{0,(old_height+bottom)*.5f,0},{tile+.08f,old_height-bottom,tile+.08f},
+                      {0,(height+bottom)*.5f,0},{tile,height-bottom,tile});
+        }
     }
+    const float cx=static_cast<float>(point.chunk.x)*chunk_size+tile,cz=static_cast<float>(point.chunk.z)*chunk_size+tile;
+    const float foundation=landscape_tile_height(cx,cz,chunk_size);
+    if (landscape_has_building(point.chunk,foundation)) {
+        const WorldPos origin{point.dimension,{point.chunk.x,0,point.chunk.z},{tile,foundation+.08f,tile}};
+        const Vector3 local=world_delta_meters(point,origin,chunk_size);
+        box(local,{0,-.10f,0},{8.4f,.32f,8.4f},{0,-.10f,0},{8.45f,.32f,8.45f});
+        box(local,{0,3.10f,0},{8.9f,.45f,8.9f},{0,3.125f,0},{8.9f,.45f,8.9f});
+        const auto variant=hash_coords(point.chunk.x,point.chunk.z,221)%3u;
+        for (const auto& item:hill_furniture[variant]) {
+            const Vector3 center{item.old_center.x,.06f+item.size.y*.5f,item.old_center.z};
+            box(local,item.old_center,item.size,center,item.size);
+        }
+    }
+    return on_current ? point : worldpos_offset(point,delta,chunk_size);
 }
 
 static void add_landscape_building(DemoApp* app, Dimension* dim, StreamedWorldChunk* chunk, ChunkCoord coord, bool collider) {
@@ -1178,28 +1286,28 @@ static void add_landscape_building(DemoApp* app, Dimension* dim, StreamedWorldCh
     const Color timber = {155, 118, 83, 255};
     const Color floor = {171, 164, 149, 255};
 
-    add_streamed_box(app, dim, chunk, "hill house floor", {base_x, base_y - 0.10f, base_z}, {8.4f, 0.32f, 8.4f}, floor, collider, render_texture_stone, house_floor_bottom);
-    add_streamed_box(app, dim, chunk, "hill house back wall", {base_x, base_y + 1.45f, base_z - 4.05f}, {7.75f, 2.9f, 0.35f}, wall, collider, render_texture_stone);
-    add_streamed_box(app, dim, chunk, "hill house left wall", {base_x - 4.05f, base_y + 1.45f, base_z}, {0.35f, 2.9f, 8.45f}, wall, collider, render_texture_stone, house_left_corners);
-    add_streamed_box(app, dim, chunk, "hill house right wall", {base_x + 4.05f, base_y + 1.45f, base_z}, {0.35f, 2.9f, 8.45f}, wall, collider, render_texture_stone, house_right_corners);
-    add_streamed_box(app, dim, chunk, "hill house front left", {base_x - 2.6625f, base_y + 1.45f, base_z + 4.05f}, {2.425f, 2.9f, 0.35f}, wall, collider, render_texture_stone);
-    add_streamed_box(app, dim, chunk, "hill house front right", {base_x + 2.6625f, base_y + 1.45f, base_z + 4.05f}, {2.425f, 2.9f, 0.35f}, wall, collider, render_texture_stone);
-    add_streamed_box(app, dim, chunk, "hill house lintel", {base_x, base_y + 2.55f, base_z + 4.05f}, {2.9f, 0.70f, 0.35f}, timber, collider);
-    add_streamed_box(app, dim, chunk, "hill house roof", {base_x, base_y + 3.10f, base_z}, {8.9f, 0.45f, 8.9f}, roof, collider, render_texture_roof, house_roof_top);
-
-    if (variant == 0) {
-        add_streamed_box(app, dim, chunk, "interior table", {base_x - 1.2f, base_y + 0.45f, base_z - 0.8f}, {2.3f, 0.55f, 1.2f}, {112, 82, 58, 255}, collider);
-        add_streamed_box(app, dim, chunk, "interior shelf", {base_x + 3.05f, base_y + 1.0f, base_z - 1.8f}, {0.45f, 1.8f, 3.0f}, {92, 72, 56, 255}, collider);
-        add_streamed_box(app, dim, chunk, "interior crate", {base_x + 1.5f, base_y + 0.35f, base_z + 1.8f}, {0.9f, 0.7f, 0.9f}, {154, 111, 67, 255}, collider);
-    } else if (variant == 1) {
-        add_streamed_box(app, dim, chunk, "interior plinth", {base_x, base_y + 0.65f, base_z - 0.4f}, {1.2f, 1.1f, 1.2f}, {88, 116, 142, 255}, collider);
-        add_streamed_box(app, dim, chunk, "interior bench a", {base_x - 2.2f, base_y + 0.28f, base_z + 1.7f}, {2.6f, 0.35f, 0.7f}, {112, 96, 78, 255}, collider);
-        add_streamed_box(app, dim, chunk, "interior bench b", {base_x + 2.2f, base_y + 0.28f, base_z + 1.7f}, {2.6f, 0.35f, 0.7f}, {112, 96, 78, 255}, collider);
-    } else {
-        add_streamed_box(app, dim, chunk, "interior pillar a", {base_x - 2.4f, base_y + 1.15f, base_z - 2.0f}, {0.45f, 2.3f, 0.45f}, {118, 96, 132, 255}, collider);
-        add_streamed_box(app, dim, chunk, "interior pillar b", {base_x + 2.4f, base_y + 1.15f, base_z - 2.0f}, {0.45f, 2.3f, 0.45f}, {118, 96, 132, 255}, collider);
-        add_streamed_box(app, dim, chunk, "interior low wall", {base_x, base_y + 0.45f, base_z + 0.7f}, {3.4f, 0.75f, 0.45f}, {102, 84, 118, 255}, collider);
-    }
+    const float floor_top = base_y + 0.06f;
+    const float wall_top = base_y + 2.9f;
+    auto on_floor = [&](const char* name, float x, float z, Vector3 size, Color color,
+                        u32 texture = invalid_id, u8 edges = 0, u32 geometry = invalid_id) {
+        add_streamed_box(app, dim, chunk, name, {base_x + x, floor_top + size.y * .5f, base_z + z},
+                         size, color, collider, texture, edges, geometry);
+    };
+    add_streamed_box(app, dim, chunk, "hill house floor", {base_x, floor_top - .16f, base_z},
+                     {8.45f, .32f, 8.45f}, floor, collider, render_texture_stone, house_floor_bottom);
+    const float wall_height = wall_top - floor_top;
+    on_floor("hill house back wall", 0, -4.05f, {7.75f, wall_height, .35f}, wall, render_texture_stone);
+    on_floor("hill house left wall", -4.05f, 0, {.35f, wall_height, 8.45f}, wall, render_texture_stone, house_left_corners);
+    on_floor("hill house right wall", 4.05f, 0, {.35f, wall_height, 8.45f}, wall,
+             render_texture_stone, house_right_corners, app->landscape_window_geom);
+    on_floor("hill house front left", -2.6625f, 4.05f, {2.425f, wall_height, .35f}, wall, render_texture_stone);
+    on_floor("hill house front right", 2.6625f, 4.05f, {2.425f, wall_height, .35f}, wall, render_texture_stone);
+    add_streamed_box(app, dim, chunk, "hill house lintel", {base_x, wall_top - .35f, base_z + 4.05f},
+                     {2.9f, .70f, .35f}, timber, collider);
+    add_streamed_box(app, dim, chunk, "hill house roof", {base_x, wall_top + .225f, base_z},
+                     {8.9f, .45f, 8.9f}, roof, collider, render_texture_roof, house_roof_top);
+    for (const HillFurniture& item : hill_furniture[variant])
+        on_floor(item.name,item.old_center.x,item.old_center.z,item.size,item.color);
 }
 
 static void generate_landscape_chunk(DemoApp* app, Dimension* dim, StreamedWorldChunk* chunk, ChunkCoord coord, bool collidable) {
@@ -1212,12 +1320,14 @@ static void generate_landscape_chunk(DemoApp* app, Dimension* dim, StreamedWorld
     const float min_x = static_cast<float>(coord.x) * chunk_size;
     const float min_z = static_cast<float>(coord.z) * chunk_size;
     constexpr float terrain_bottom = -2.4f;
+    const float foundation_y = landscape_tile_height(min_x + tile, min_z + tile, chunk_size);
+    const bool has_building = landscape_has_building(coord,foundation_y);
 
     for (u32 z = 0; z < 2; ++z) {
         for (u32 x = 0; x < 2; ++x) {
             const float cx = min_x + (static_cast<float>(x) + 0.5f) * tile;
             const float cz = min_z + (static_cast<float>(z) + 0.5f) * tile;
-            const float top = landscape_height(cx, cz);
+            const float top = has_building ? foundation_y : landscape_height(cx, cz);
             const float h = fmaxf(0.35f, top - terrain_bottom);
             const float n = value_noise(cx, cz, 0.11f, 331);
             add_streamed_box(
@@ -1226,21 +1336,13 @@ static void generate_landscape_chunk(DemoApp* app, Dimension* dim, StreamedWorld
                 chunk,
                 "landscape terrain",
                 {cx, terrain_bottom + h * 0.5f, cz},
-                {tile + 0.08f, h, tile + 0.08f},
+                {tile, h, tile},
                 landscape_ground_color(top, n),
                 collidable, render_texture_grass);
         }
     }
 
-    const i32 near_spawn = std::abs(coord.x) + std::abs(coord.z);
-    const bool has_building = near_spawn > 2 && hash01(coord.x, coord.z, 503) > 0.875f;
-    if (has_building) {
-        const float center_x = min_x + chunk_size * 0.5f;
-        const float center_z = min_z + chunk_size * 0.5f;
-        if (landscape_tile_height(center_x, center_z, chunk_size) > 0.35f) {
-            add_landscape_building(app, dim, chunk, coord, collidable);
-        }
-    }
+    if (has_building) add_landscape_building(app, dim, chunk, coord, collidable);
 }
 
 static void plan_landscape_streaming(DemoApp* app, ChunkCoord center, i32 radius) {
@@ -1341,7 +1443,7 @@ static void ensure_landscape_chunks_around(DemoApp* app, Dimension* dim, WorldPo
         app->pending_chunk_loads.pop_back();
         ++app->debug_landscape_chunks_loaded;
         if (id_valid(request.existing_slot)) {
-            load_resident_chunk_colliders(dim, &app->streamed_chunks[request.existing_slot]);
+            load_resident_chunk_colliders(app, dim, &app->streamed_chunks[request.existing_slot]);
         } else {
             StreamedWorldChunk* chunk;
             if (app->free_streamed_slots.empty()) {
@@ -1506,6 +1608,8 @@ static void restore_current_session_paint(DemoApp* app, Dimension* dim) {
         pixel.sprite_id = saved.sprite_id;
         pixel.sprite_pixel_x = saved.sprite_pixel_x;
         pixel.sprite_pixel_y = saved.sprite_pixel_y;
+        if (app->dimension_id==app->hills_dimension && !id_valid(pixel.sprite_id))
+            pixel.center=bind_hills_paint(pixel.center,pixel.normal,dim->chunk_size_m);
         dimension_paint_pixel(dim, pixel);
     }
 }
@@ -1593,7 +1697,7 @@ static void generate_playground_world(DemoApp* app) {
     apply_profile_render_radius(app, dim);
 
     MeshGeometry cube = make_box_geometry("unit cube", {1.0f, 1.0f, 1.0f});
-    MeshGeometry cube_lod = make_box_geometry("unit cube lod", {0.96f, 0.96f, 0.96f});
+    MeshGeometry cube_lod = make_box_geometry("unit cube lod", {1.0f, 1.0f, 1.0f});
     const u32 cube_lod_id = dimension_add_geometry(dim, cube_lod);
     cube.lod_geometry = cube_lod_id;
     const u32 cube_id = dimension_add_geometry(dim, cube);
@@ -1602,8 +1706,8 @@ static void generate_playground_world(DemoApp* app) {
     const u32 wedge_id = dimension_add_geometry(dim, wedge);
 
     add_static_box(dim, app->dimension_id, cube_id, "floor", {0.0f, -0.5f, 0.0f}, {40.0f, 1.0f, 40.0f}, {118, 134, 123, 255}, true, false);
-    add_static_box(dim, app->dimension_id, cube_id, "north wall", {0.0f, 2.0f, -18.5f}, {40.0f, 4.0f, 1.0f}, {96, 105, 124, 255}, true, true);
-    add_static_box(dim, app->dimension_id, cube_id, "west wall", {-18.5f, 2.0f, 0.0f}, {1.0f, 4.0f, 40.0f}, {93, 113, 123, 255}, true, true);
+    add_static_box(dim, app->dimension_id, cube_id, "north wall", {0.5f, 2.0f, -18.5f}, {39.0f, 4.0f, 1.0f}, {96, 105, 124, 255}, true, true);
+    add_static_box(dim, app->dimension_id, cube_id, "west wall", {-18.5f, 2.0f, 1.0f}, {1.0f, 4.0f, 38.0f}, {93, 113, 123, 255}, true, true);
     add_static_box(dim, app->dimension_id, cube_id, "block a", {4.5f, 1.0f, -4.5f}, {3.0f, 2.0f, 3.0f}, {174, 96, 88, 255});
     add_static_box(dim, app->dimension_id, cube_id, "block b", {-4.0f, 1.0f, -2.5f}, {2.0f, 2.0f, 5.0f}, {96, 145, 112, 255});
     add_static_box(dim, app->dimension_id, cube_id, "tunnel left", {8.5f, 0.5f, -3.5f}, {1.0f, 1.0f, 5.0f}, {108, 120, 145, 255}, true, false);
@@ -1611,9 +1715,9 @@ static void generate_playground_world(DemoApp* app) {
     add_static_box(dim, app->dimension_id, cube_id, "tunnel roof", {10.0f, 1.5f, -3.5f}, {4.0f, 1.0f, 5.0f}, {93, 102, 130, 255}, true, false);
     add_contour_mesh(dim, app->dimension_id, make_tunnel_contour_geometry("tunnel contours"), "tunnel contours", {10.0f, 1.0f, -3.5f}, 3.5f);
 
-    add_static_box(dim, app->dimension_id, cube_id, "step 1", {-8.5f, 0.0f, 5.5f}, {3.0f, 1.0f, 3.0f}, {166, 151, 92, 255}, true, false);
-    add_static_box(dim, app->dimension_id, cube_id, "step 2", {-8.5f, 0.5f, 8.5f}, {3.0f, 2.0f, 3.0f}, {174, 160, 101, 255}, true, false);
-    add_static_box(dim, app->dimension_id, cube_id, "step 3", {-8.5f, 1.0f, 11.5f}, {3.0f, 3.0f, 3.0f}, {185, 171, 112, 255}, true, false);
+    add_static_box(dim, app->dimension_id, cube_id, "step 1", {-8.5f, 0.25f, 5.5f}, {3.0f, .5f, 3.0f}, {166, 151, 92, 255}, true, false);
+    add_static_box(dim, app->dimension_id, cube_id, "step 2", {-8.5f, .75f, 8.5f}, {3.0f, 1.5f, 3.0f}, {174, 160, 101, 255}, true, false);
+    add_static_box(dim, app->dimension_id, cube_id, "step 3", {-8.5f, 1.25f, 11.5f}, {3.0f, 2.5f, 3.0f}, {185, 171, 112, 255}, true, false);
     add_contour_mesh(dim, app->dimension_id, make_stair_contour_geometry("stair contours"), "stair contours", {-8.5f, 0.0f, 8.5f}, 5.5f);
 
     MeshInstance ramp{};
@@ -1808,6 +1912,39 @@ static void generate_cave_world(DemoApp* app) {
 
 }
 
+static MeshGeometry make_window_wall(MeshGeometry wall) {
+    std::snprintf(wall.name, sizeof(wall.name), "open plaster window");
+    // Keep the outer corners/contour and four narrow faces of the same unit box.
+    // Replace its two broad faces with a continuous reveal around the aperture.
+    wall.triangle_count = 8;
+    const u16 outer[2][4] = {{0,3,7,4}, {1,2,6,5}};
+    u16 inner[2][4];
+    auto quad = [&](u16 a, u16 b, u16 c, u16 d) {
+        wall.triangles[wall.triangle_count++] = {a,b,c};
+        wall.triangles[wall.triangle_count++] = {a,c,d};
+    };
+    for (int side = 0; side < 2; ++side) {
+        for (int j = 0; j < 4; ++j) {
+            const auto p = wall.vertices[outer[side][j]];
+            inner[side][j] = static_cast<u16>(wall.vertex_count);
+            wall.vertices[wall.vertex_count++] = {p.x, p.y > 0 ? window_top : window_bottom,
+                                                  p.z > 0 ? window_half_width : -window_half_width};
+        }
+        for (int j = 0; j < 4; ++j) {
+            const int k = (j + 1) % 4;
+            const auto* o = outer[side];
+            const auto* n = inner[side];
+            if (side) quad(o[j],o[k],n[k],n[j]);
+            else quad(n[j],n[k],o[k],o[j]);
+        }
+    }
+    for (int j = 0; j < 4; ++j) {
+        const int k = (j + 1) % 4;
+        quad(inner[1][j],inner[1][k],inner[0][k],inner[0][j]);
+    }
+    return wall;
+}
+
 static void generate_hills_world(DemoApp* app) {
     app->landscape_streaming = true;
     app->dimension_id = world_add_dimension(&app->world, "hills", 16.0f, 64.0f);
@@ -1840,6 +1977,8 @@ static void generate_hills_world(DemoApp* app) {
     const u32 cube_lod_id = dimension_add_geometry(dim, cube_lod);
     cube.lod_geometry = cube_lod_id;
     app->landscape_cube_geom = dimension_add_geometry(dim, cube);
+    app->landscape_window_geom = dimension_add_geometry(dim, make_window_wall(cube));
+    arena_get(&dim->geometries, app->landscape_window_geom)->lod_geometry = app->landscape_window_geom;
 
 }
 
@@ -1861,6 +2000,7 @@ void demo_generate_world(DemoApp* app) {
     reset_cave_animation(app);
     app->landscape_streaming = false;
     app->landscape_cube_geom = invalid_id;
+    app->landscape_window_geom = invalid_id;
     app->cave_dimension = app->hills_dimension = app->hub_dimension = invalid_id;
     app->structure_dimensions.fill(invalid_id);
     app->school_dimensions.clear();
@@ -1874,6 +2014,9 @@ void demo_generate_world(DemoApp* app) {
             if (!app->renderer.content_textures.contains(128)) register_structure_x_textures(&app->renderer);
             if (!app->renderer.content_textures.contains(32)) register_school_textures(&app->renderer);
             if (!app->renderer.content_textures.contains(900)) register_hub_signs(&app->renderer);
+            // Compile while the session loading screen is visible, even if
+            // the restored player starts far from the first visible gateway.
+            renderer_prepare_portal_shaders(&app->renderer);
         }
         app->hub_dimension = world_add_dimension(&app->world,"hub",16,64);
         generate_playground_world(app);
@@ -2429,6 +2572,11 @@ static bool demo_texture_pixel_is_opaque(const DemoApp* app, u32 texture_id, i32
     const Texture2D* texture = demo_texture_handle(app, texture_id);
     if (!texture || !IsTextureValid(*texture)) return true;
     if (x < 0 || y < 0 || x >= texture->width || y >= texture->height) return false;
+    if (app->renderer.content_textures.contains(texture_id)) {
+        const auto& texels=app->renderer.content_texels;
+        const auto offset=texels[texture_id*3];
+        return (texels[offset + static_cast<size_t>(y)*texture->width + x] >> 24) >= 128;
+    }
     const std::vector<u8>* alpha = nullptr;
     if (texture_id == render_texture_life) alpha = &app->renderer.life_alpha;
     else if (texture_id == render_texture_cross) alpha = &app->renderer.cross_alpha;
@@ -2752,6 +2900,8 @@ static void apply_received_paint_pixels(DemoApp* app, Dimension* dim) {
         pixel.sprite_id = received.sprite_id;
         pixel.sprite_pixel_x = received.sprite_pixel_x;
         pixel.sprite_pixel_y = received.sprite_pixel_y;
+        if (received.dimension_id==app->hills_dimension && !id_valid(pixel.sprite_id))
+            pixel.center=bind_hills_paint(pixel.center,pixel.normal,destination->chunk_size_m);
         if (received.erase_radius_pixels > 0.0f) dimension_erase_pixels(destination, pixel, received.erase_radius_pixels);
         else dimension_paint_pixel(destination, pixel);
     }

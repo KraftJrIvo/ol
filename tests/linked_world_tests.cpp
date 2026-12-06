@@ -234,6 +234,58 @@ void shared_progress(DemoApp* app) {
           "local menus survive host update");
 }
 
+void hills_paint_layout(DemoApp* app) {
+    app->net={};
+    // These are recorded surfaces of the old generator. This house is in
+    // chunk (-5,1); its north-west yard was 1.315 m below its new foundation.
+    std::ofstream("ol_state.txt") <<
+        "OL_STATE 2\nworld 68696c6c73\nsession 6f6c6468696c6c73\nbegin 6f6c6468696c6c73 68696c6c73\n"
+        "px -5 0 1 4.03125 .926918 4.03125 0 1 0 1 0 0 1 20 30\n"
+        "px 0 -1 0 8.04 15 4 1 0 0 0 0 1 2 20 30\n"
+        "px -5 0 1 3.8 2.221728 8 -1 0 0 0 0 1 3 20 30\n"
+        "px -5 0 1 8 5.646728 8 0 1 0 1 0 0 4 20 30\n"
+        "px -5 0 1 8 3.521728 7.6 0 1 0 1 0 0 5 20 30\n"
+        "px -5 0 1 3.775 3.1 7 -1 0 0 0 0 1 6 20 30\n"
+        "end\n";
+    demo_load_profile(app);
+    demo_generate_world(app);
+    const std::array<Vector3,6> expected = {{{-75.96875f,2.241728f,20.03125f}, {8,-1,4},
+        {-76.225f,2.221728f,24},{-72,5.671728f,24},{-72,3.481728f,23.6f},{-76.225f,3.1f,23}}};
+    auto verify=[&] {
+        const auto& marks=current(app)->painted_pixels;
+        check(marks.size()==expected.size(),"old Hills paint count");
+        for (const auto& mark:marks) {
+            const int index=mark.color.r-1;
+            check(index>=0 && index<int(expected.size()) && Vector3Distance(meters(mark.center),expected[index])<.001f,
+                  "legacy Hills paint at actual yard, edge, roof or fixture "+std::to_string(index));
+        }
+    };
+    verify();
+    demo_record_world_state(app);
+    demo_save_profile(app);
+    demo_load_profile(app);
+    demo_generate_world(app);
+    verify();
+
+    // A remote legacy mark can arrive while its chunk is unloaded. Both a
+    // current history resend and the remote legacy eraser must hit that mark.
+    NetPaintPixel wire{};
+    wire.dimension_id=app->hills_dimension;
+    wire.chunk={-5,0,1};
+    wire.local={4.03125f,.926918f,4.03125f};
+    wire.color={1,20,30,255};
+    app->net.received_paints.push_back(wire);
+    NetPaintPixel converted=wire;
+    converted.local.y=2.241728f;
+    app->net.received_paints.push_back(converted);
+    demo_update_network_state(app);
+    verify();
+    wire.erase_radius_pixels=1;
+    app->net.received_paints.push_back(wire);
+    demo_update_network_state(app);
+    check(current(app)->painted_pixels.size()==expected.size()-1,"legacy Hills remote eraser");
+}
+
 void legacy(DemoApp* app) {
     app->net = {};
     std::ofstream("ol_state.txt") << "OL_STATE 2\nworld 63617665\nsession 6c6567616379\nbegin 6c6567616379 "
@@ -309,6 +361,10 @@ int run_linked_world_tests() {
         const auto portals = current(app.get())->portals;
         for (const auto& gate : portals) {
             try {
+                for (Vector3 axis : {Vector3{1,0,0}, Vector3{0,1,0}, Vector3{0,0,1}}) {
+                    check(std::fabs(Vector3Length(portal_map_vector(gate, axis)) - 1.f) < .001f,
+                          "Hub gateways preserve camera and player scale");
+                }
                 walk_gate(app.get(), gate);
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "FAIL %s\n", e.what());
@@ -319,6 +375,7 @@ int run_linked_world_tests() {
         roundtrip(app.get());
         remote_restore(app.get());
         shared_progress(app.get());
+        hills_paint_layout(app.get());
         legacy(app.get());
         choose_worlds(app.get());
         if (!result)

@@ -5,6 +5,7 @@
 #include "raylib.h"
 
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace ol {
@@ -19,7 +20,7 @@ constexpr u32 render_texture_roof = 6;
 // These materials share a four-metre world projection. Separate meshes on a
 // continuous facade sample the same texel field, including at distant chunks.
 constexpr bool world_tiled_material(u32 texture_id) {
-    return texture_id == render_texture_grid || texture_id == render_texture_stone ||
+    return texture_id == render_texture_grid || texture_id == render_texture_grass || texture_id == render_texture_stone ||
            texture_id == render_texture_roof;
 }
 
@@ -28,6 +29,8 @@ struct CameraView {
     float eye_height = 1.4f;
     float yaw = 0.0f;
     float pitch = 0.0f;
+    bool has_lighting_chunk = false;
+    ChunkCoord lighting_chunk{};
 };
 
 struct SpritePaintTextureCache {
@@ -122,6 +125,7 @@ struct MeshLightingSurfaceCache {
     bool dynamic_composite_active = false;
     u32 temporal_samples = 0;
     u64 last_update_frame = 0;
+    u64 incomplete_visible_frame = 0;
     RenderTexture2D texture{};
     // A persistent one-channel player-shadow multiplier. It is deliberately
     // independent from the filtered stable colour lightmap and from temporal
@@ -139,8 +143,103 @@ struct RadiancePlayerShadowState {
     Color color = WHITE;
 };
 
-struct RenderState {
+// Retained between a view through a portal and the player crossing into that same room.
+struct DimensionRenderResources {
+    bool warming_destination_surfaces = false;
+    std::vector<SpritePaintTextureCache> sprite_paint_textures{};
+    std::vector<MeshPaintSurfaceCache> mesh_paint_surfaces{};
+    u64 mesh_paint_revision = 0;
+    u64 mesh_paint_topology_hash = 0;
+    std::vector<MeshLightingSurfaceCache> lighting_surfaces{};
+    RenderTexture2D radiance_cascade_targets[2]{};
+    u32 radiance_scene_triangles_ssbo = 0;
+    u32 radiance_emitters_ssbo = 0;
+    u32 radiance_bvh_nodes_ssbo = 0;
+    u32 radiance_dynamic_triangles_ssbo = 0;
+    u32 radiance_dynamic_bvh_nodes_ssbo = 0;
+    u32 radiance_scene_triangles_capacity = 0;
+    u32 radiance_emitters_capacity = 0;
+    u32 radiance_bvh_nodes_capacity = 0;
+    u32 radiance_dynamic_triangles_capacity = 0;
+    u32 radiance_dynamic_bvh_nodes_capacity = 0;
+    u32 pathtrace_scene_triangles_ssbo = 0;
+    u32 pathtrace_emitters_ssbo = 0;
+    u32 pathtrace_bvh_nodes_ssbo = 0;
+    u32 pathtrace_dynamic_triangles_ssbo = 0;
+    u32 pathtrace_dynamic_bvh_nodes_ssbo = 0;
+    u32 pathtrace_scene_triangles_capacity = 0;
+    u32 pathtrace_emitters_capacity = 0;
+    u32 pathtrace_bvh_nodes_capacity = 0;
+    u32 pathtrace_dynamic_triangles_capacity = 0;
+    u32 pathtrace_dynamic_bvh_nodes_capacity = 0;
+    u32 pathtrace_triangle_count = 0;
+    u32 pathtrace_emitter_triangle_count = 0;
+    u32 pathtrace_emitter_mesh_count = 0;
+    u32 pathtrace_bvh_node_count = 0;
+    u32 pathtrace_dynamic_triangle_count = 0;
+    u32 pathtrace_dynamic_bvh_node_count = 0;
+    float pathtrace_emitter_total_weight = 0.0f;
+    u32 pathtrace_dimension = invalid_id;
+    ChunkCoord pathtrace_anchor_chunk{};
+    i32 pathtrace_render_radius_chunks = -1;
+    i32 pathtrace_quality_radius_chunks = -1;
+    u64 pathtrace_topology_revision = 0;
+    u64 pathtrace_scene_signature = 0;
+    u64 pathtrace_scene_build_count = 0;
+    bool pathtrace_scene_truncated = false;
+    u32 radiance_active_target = 0;
+    u32 radiance_surface_cursor = 0;
+    u32 radiance_cascade_temporal_samples = 0;
+    u32 radiance_emitter_triangle_count = 0;
+    float radiance_emitter_total_weight = 0.0f;
+    u64 radiance_frame = 0;
+    u64 radiance_scene_signature = 0;
+    u64 radiance_cascade_signature = 0;
+    u64 radiance_emitter_signature = 0;
+    u32 radiance_emitter_stable_frames = 0;
+    u64 radiance_topology_signature = 0;
+    u64 radiance_settings_signature = 0;
+    u64 radiance_player_signature = 0;
+    ChunkCoord radiance_anchor_chunk{};
+    BoundingBox radiance_scene_bounds{};
+    std::vector<RadiancePlayerShadowState> radiance_previous_players{};
+    void* radiance_background_state = nullptr;
+    int radiance_atlas_width = 0;
+    int radiance_atlas_height = 0;
+    u32 debug_radiance_triangle_count = 0;
+    u32 debug_radiance_emitter_count = 0;
+    u32 debug_radiance_bvh_node_count = 0;
+    u32 debug_radiance_dynamic_triangle_count = 0;
+    u32 debug_radiance_dynamic_bvh_node_count = 0;
+    u64 debug_radiance_cascade_update_frame = 0;
+    u32 debug_radiance_player_primitive_count = 0;
+    bool debug_radiance_scene_truncated = false;
+};
+
+// Two visible apertures with three recursive views each, plus a recent physical room.
+constexpr size_t max_inactive_render_dimensions = 2 * portal_max_crossings + 1;
+constexpr u64 inactive_render_gpu_budget = 256ull * 1024 * 1024;
+
+struct InactiveDimensionRenderResources {
+    u64 dimension_instance = 0;
+    bool alternate_view = false;
+    ChunkCoord lighting_chunk{};
+    u64 gpu_bytes = 0;
+    DimensionRenderResources resources;
+};
+
+struct RenderState : DimensionRenderResources {
+    u64 cache_world_instance = 0;
+    std::array<u64, 2> player_dimension_instances{};
+    u64 active_dimension_instance = 0;
+    bool active_alternate_view = false;
+    ChunkCoord active_view_chunk{}, player_view_chunk{};
+    std::vector<InactiveDimensionRenderResources> inactive_dimensions;
+
     struct WaterDrawCache* water_cache = nullptr;
+    struct PortalPass* portal_pass=nullptr;
+    std::unordered_set<u32> exit_clip_enabled{};
+    u32 debug_portal_native_views=0, debug_portal_cached_views=0;
     struct PortalRenderCache* portal_cache = nullptr;
     u64 portal_transport_signature = 0;
     Shader portal_shader{};
@@ -149,7 +248,6 @@ struct RenderState {
     double debug_portal_prepare_ms = 0.0;
     u32 last_view_dimension = invalid_id;
     bool last_view_had_portals = false;
-    bool warming_destination_surfaces = false;
     std::unordered_map<u32, Texture2D> content_textures;
     std::vector<u32> content_texels;
     u32 content_texture_buffer = 0;
@@ -212,86 +310,19 @@ struct RenderState {
     // dozens of face resolves submitted in one frame. Keep their GL state so
     // each face only updates its own material/plane parameters.
     std::unordered_map<u32, u64> radiance_common_uniform_signatures{};
+    u64 radiance_bound_buffer_generation=0;
     std::array<u32, 5> radiance_bound_scene_buffers = {
         invalid_id, invalid_id, invalid_id, invalid_id, invalid_id};
-    std::vector<SpritePaintTextureCache> sprite_paint_textures{};
-    std::vector<MeshPaintSurfaceCache> mesh_paint_surfaces{};
-    u64 mesh_paint_revision = 0;
-    u64 mesh_paint_topology_hash = 0;
     std::vector<u8> life_alpha{};
     std::vector<u8> cross_alpha{};
     RadianceCascadeSettings lighting{};
-    std::vector<MeshLightingSurfaceCache> lighting_surfaces{};
-    RenderTexture2D radiance_cascade_targets[2]{};
-    u32 radiance_scene_triangles_ssbo = 0;
-    u32 radiance_emitters_ssbo = 0;
-    u32 radiance_bvh_nodes_ssbo = 0;
-    u32 radiance_dynamic_triangles_ssbo = 0;
-    u32 radiance_dynamic_bvh_nodes_ssbo = 0;
-    u32 radiance_scene_triangles_capacity = 0;
-    u32 radiance_emitters_capacity = 0;
-    u32 radiance_bvh_nodes_capacity = 0;
-    u32 radiance_dynamic_triangles_capacity = 0;
-    u32 radiance_dynamic_bvh_nodes_capacity = 0;
     // The comparison path owns a visual-radius scene. It deliberately does not
     // borrow the close radiance-cascade BVH, so increasing render radius changes
     // the reference image without changing normal lighting cost.
     RenderTexture2D pathtrace_comparison_target{};
-    u32 pathtrace_scene_triangles_ssbo = 0;
-    u32 pathtrace_emitters_ssbo = 0;
-    u32 pathtrace_bvh_nodes_ssbo = 0;
-    u32 pathtrace_dynamic_triangles_ssbo = 0;
-    u32 pathtrace_dynamic_bvh_nodes_ssbo = 0;
-    u32 pathtrace_scene_triangles_capacity = 0;
-    u32 pathtrace_emitters_capacity = 0;
-    u32 pathtrace_bvh_nodes_capacity = 0;
-    u32 pathtrace_dynamic_triangles_capacity = 0;
-    u32 pathtrace_dynamic_bvh_nodes_capacity = 0;
-    u32 pathtrace_triangle_count = 0;
-    u32 pathtrace_emitter_triangle_count = 0;
-    u32 pathtrace_emitter_mesh_count = 0;
-    u32 pathtrace_bvh_node_count = 0;
-    u32 pathtrace_dynamic_triangle_count = 0;
-    u32 pathtrace_dynamic_bvh_node_count = 0;
-    float pathtrace_emitter_total_weight = 0.0f;
-    u32 pathtrace_dimension = invalid_id;
-    ChunkCoord pathtrace_anchor_chunk{};
-    i32 pathtrace_render_radius_chunks = -1;
-    i32 pathtrace_quality_radius_chunks = -1;
-    u64 pathtrace_topology_revision = 0;
-    u64 pathtrace_scene_signature = 0;
-    u64 pathtrace_scene_build_count = 0;
-    bool pathtrace_scene_truncated = false;
     double debug_pathtrace_scene_build_ms = 0.0;
     double debug_pathtrace_scene_update_ms = 0.0;
     double debug_pathtrace_draw_ms = 0.0;
-    u32 radiance_active_target = 0;
-    u32 radiance_surface_cursor = 0;
-    u32 radiance_cascade_temporal_samples = 0;
-    u32 radiance_emitter_triangle_count = 0;
-    float radiance_emitter_total_weight = 0.0f;
-    u64 radiance_frame = 0;
-    u64 radiance_scene_signature = 0;
-    u64 radiance_cascade_signature = 0;
-    u64 radiance_emitter_signature = 0;
-    u32 radiance_emitter_stable_frames = 0;
-    u64 radiance_topology_signature = 0;
-    u64 radiance_settings_signature = 0;
-    u64 radiance_player_signature = 0;
-    ChunkCoord radiance_anchor_chunk{};
-    BoundingBox radiance_scene_bounds{};
-    std::vector<RadiancePlayerShadowState> radiance_previous_players{};
-    void* radiance_background_state = nullptr;
-    int radiance_atlas_width = 0;
-    int radiance_atlas_height = 0;
-    u32 debug_radiance_triangle_count = 0;
-    u32 debug_radiance_emitter_count = 0;
-    u32 debug_radiance_bvh_node_count = 0;
-    u32 debug_radiance_dynamic_triangle_count = 0;
-    u32 debug_radiance_dynamic_bvh_node_count = 0;
-    u64 debug_radiance_cascade_update_frame = 0;
-    u32 debug_radiance_player_primitive_count = 0;
-    bool debug_radiance_scene_truncated = false;
     u32 debug_radiance_surface_count = 0;
     u32 debug_radiance_surface_updates = 0;
     u32 debug_radiance_surface_allocations = 0;
@@ -350,6 +381,7 @@ struct RenderState {
     // exposed the face; old-signature texels are never drawn.
     bool radiance_anchor_partial_fallback = true;
     float edge_depth_bias = 0.00001f;
+    int edge_ignore_scene_loc=-1;
     int edge_depth_texture_loc = -1;
     int edge_depth_bias_loc = -1;
     u32 edge_filter_compute_program = 0;
@@ -404,6 +436,7 @@ struct RenderState {
 bool renderer_register_texture(RenderState* renderer, u32 id, const unsigned char* png, int size);
 Texture2D renderer_texture(RenderState* renderer, u32 id);
 void renderer_init(RenderState* renderer);
+void renderer_prepare_portal_shaders(RenderState* renderer);
 void renderer_shutdown(RenderState* renderer);
 void renderer_change_scale(RenderState* renderer, int delta);
 bool renderer_toggle_pathtrace_comparison(RenderState* renderer);
@@ -415,7 +448,7 @@ int renderer_surface_lighting_mip_level(
     int previous_mip_level);
 void renderer_ensure_target(RenderState* renderer);
 void renderer_draw_target_to_screen(RenderState* renderer);
-void renderer_render_dimension_to_target(RenderState* renderer, Dimension* dim, const CameraView& view, u32 local_player_id, const World* world = nullptr);
-void renderer_draw_dimension(RenderState* renderer, Dimension* dim, const CameraView& view, u32 local_player_id, const World* world = nullptr);
+void renderer_render_dimension_to_target(RenderState* renderer, Dimension* dim, const CameraView& view, u32 local_player_id, World* world = nullptr);
+void renderer_draw_dimension(RenderState* renderer, Dimension* dim, const CameraView& view, u32 local_player_id, World* world = nullptr);
 
 } // namespace ol

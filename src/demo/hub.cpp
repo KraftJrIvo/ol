@@ -1,8 +1,10 @@
 #include "demo/hub.h"
 #include "demo/demo.h"
 #include "demo/school_worlds.h"
+#include "resource_tree.h"
 
 #include <cmath>
+#include <cstring>
 
 namespace ol {
 namespace {
@@ -20,6 +22,8 @@ constexpr Gate gates[]{
     {"The Well", 98, teal, PortalShape::sphere},  {"White Room", 124, teal, PortalShape::flat},
     {"Isle", 150, teal, PortalShape::flat}};
 constexpr u32 first_sign = 900;
+constexpr u32 floor_material = 914, window_material = 915, valley_panorama = 916;
+constexpr float station_jamb = .18f;
 constexpr const char* signs[]{"Structure-X", "Playground",  "Hills",      "Cave", "Flat 207",
                               "Dream Hub",   "The Well",    "White Room", "Isle", "Hub",
                               "OL",          "Structure-X", "School"};
@@ -52,13 +56,20 @@ struct Station {
     Dimension* dim;
     u32 id, cube, lettering;
     void part(const char* name, Vector3 pos, Vector3 size, float yaw, Color color, bool solid = false,
-              u32 texture = invalid_id, bool sign = false) const {
+              u32 texture = invalid_id, bool sign = false, u32 geometry = invalid_id) const {
         MeshInstance mesh{};
         std::snprintf(mesh.name, sizeof(mesh.name), "%s", name);
-        mesh.geometry = sign ? lettering : cube;
+        mesh.geometry = id_valid(geometry) ? geometry : (sign ? lettering : cube);
         mesh.origin = make_world_pos(id, pos, dim->chunk_size_m);
         mesh.se3 = MatrixMultiply(MatrixScale(size.x, size.y, size.z), MatrixRotateY(yaw));
         mesh.bounds_radius = Vector3Length(size) * 0.5f;
+        if (id_valid(geometry)) {
+            const auto* g = arena_get(&dim->geometries, geometry);
+            mesh.bounds_radius = 0;
+            for (u32 i = 0; i < g->vertex_count; ++i)
+                mesh.bounds_radius =
+                    std::max(mesh.bounds_radius, Vector3Length(Vector3Transform(g->vertices[i], mesh.se3)));
+        }
         mesh.draw_edges = false;
         mesh.lit = !sign;
         mesh.texture_id = texture;
@@ -75,6 +86,49 @@ struct Station {
     }
 };
 
+u32 foundation_geometry(Dimension* dim) {
+    auto g = make_box_geometry("concourse paving", {1, 1, 1});
+    g.has_uvs = true;
+    for (u32 i = 0; i < g.triangle_count; ++i) {
+        const auto t = g.triangles[i];
+        const u16 vertices[] = {t.a, t.b, t.c};
+        for (int v = 0; v < 3; ++v) {
+            const Vector3 p = g.vertices[vertices[v]];
+            g.triangle_uvs[i].uv[v] = {p.x + .5f, p.z + .5f};
+        }
+    }
+    return add_shape(dim, g);
+}
+
+// Elliptical masonry arch with separate inner and outer mouldings. Both the
+// flat ends and the columns terminate at the spring line.
+u32 arch_band(Dimension* dim, float rx, float ry, float thickness, float depth) {
+    MeshGeometry g{};
+    std::snprintf(g.name, sizeof(g.name), "arcade vault");
+    constexpr int spans = 16;
+    auto quad = [&](int a, int b, int c, int d) {
+        g.triangles[g.triangle_count++] = {u16(a), u16(b), u16(c)};
+        g.triangles[g.triangle_count++] = {u16(a), u16(c), u16(d)};
+    };
+    for (int i = 0; i <= spans; ++i) {
+        const float a = PI * i / spans;
+        for (float z : {depth * .5f, -depth * .5f}) {
+            g.vertices[g.vertex_count++] = {rx * std::cos(a), ry * std::sin(a), z};
+            g.vertices[g.vertex_count++] = {(rx + thickness) * std::cos(a), (ry + thickness) * std::sin(a), z};
+        }
+        if (!i)
+            continue;
+        const int k = 4 * (i - 1);
+        quad(k, k + 1, k + 5, k + 4);     // front
+        quad(k + 2, k + 6, k + 7, k + 3); // back
+        quad(k, k + 4, k + 6, k + 2);     // intrados
+        quad(k + 1, k + 3, k + 7, k + 5); // extrados
+    }
+    quad(0, 2, 3, 1);
+    quad(4 * spans, 4 * spans + 1, 4 * spans + 3, 4 * spans + 2);
+    return add_shape(dim, g);
+}
+
 PortalFrame frame(const Station& station, Vector3 pos, float yaw, Vector3 half) {
     return {make_world_pos(station.id, pos, station.dim->chunk_size_m),
             MatrixMultiply(MatrixScale(half.x, half.y, half.z), MatrixRotateY(yaw))};
@@ -84,97 +138,129 @@ Vector3 offset(Vector3 origin, float yaw, Vector3 local) {
 }
 void gateway(const Station& s, Vector3 pos, float yaw, Vector3 half, int label, Color accent, PortalShape shape,
              bool large) {
-    constexpr Color dark{58, 64, 72, 255};
-    const float t = large ? 0.18f : 0.07f;
+    constexpr Color stone{85, 99, 100, 255};
+    const float t = large ? station_jamb : .07f;
+    const auto local = [&](Vector3 p) { return offset(pos, yaw, p); };
     if (shape == PortalShape::flat) {
         for (int side : {-1, 1}) {
-            s.part("portal jamb", offset(pos, yaw, {side * (half.x + t * 0.5f), 0, 0}),
-                   {t, half.y * 2, t * 1.6f}, yaw, dark, true);
-            s.part("inlaid portal trim", offset(pos, yaw, {side * (half.x + t * 0.55f), 0, t * 0.84f}),
-                   {t * 0.35f, half.y * 2, 0.025f}, yaw, accent);
+            s.part("portal jamb", local({side * (half.x + t * .5f), 0, 0}), {t, 2 * half.y, t * 1.6f}, yaw,
+                   stone, true);
+            s.part("bronze door stop", local({side * (half.x + t * .5f), 0, t * .8f + .015f}),
+                   {t * .48f, 2 * half.y, .03f}, yaw, accent);
         }
-        s.part("portal lintel", offset(pos, yaw, {0, half.y + t * 0.5f, 0}), {2 * half.x + 2 * t, t, t * 1.6f},
-               yaw, dark);
+        const float beam = large ? .40f : .16f;
+        // At small destination doors, hang the sign under the existing header
+        // to stay inside the authored ceiling rather than drawing through it.
+        const float y = large ? half.y + beam * .5f : half.y - beam * .5f;
+        const float z = large ? 0 : t * 1.6f;
+        s.part("door head", local({0, y, z}), {2 * half.x + (large ? 2 * t : 0), beam, t * 1.6f}, yaw, stone);
+        const float width = large ? std::min(2.12f, half.x * 1.90f) : .86f;
+        s.part(signs[label], local({0, y, z + t * .8f + .003f}),
+               {width, width * 88 / 512, 1}, yaw, WHITE, false, first_sign + label, true);
     } else {
-        s.part("orb plinth", offset(pos, yaw, {0, -half.y - 0.08f, 0}), {half.x * 1.4f, 0.16f, half.x * 1.4f},
-               yaw, dark, true);
+        // Mount sphere signs beside the aperture. Its silhouette and the route
+        // through the center stay clear from either direction.
+        const float x = half.x + (large ? .59f : .47f);
+        const float floor = -half.y;
+        const float stand = large ? 1.43f : 1.12f;
+        s.part("orb marker post", local({x, floor + stand * .5f, .1f}), {.09f, stand, .09f}, yaw, stone);
+        const float width = large ? 1.04f : .81f, height = width * 88 / 512;
+        s.part("orb marker enamel", local({x, floor + stand + height * .5f, .1f}), {width, height, .08f}, yaw,
+               stone);
+        s.part(signs[label], local({x, floor + stand + height * .5f, .143f}), {width, height, 1}, yaw, WHITE,
+               false, first_sign + label, true);
     }
-    s.part(signs[label], offset(pos, yaw, {0, half.y + (large ? 0.45f : 0.22f), 0.04f}),
-           {large ? 3.1f : 1.85f, large ? 0.55f : 0.33f, 1}, yaw, WHITE, false, first_sign + label, true);
 }
+
 void build_districts(const Station& hub) {
-    const Color bronze{171, 118, 62, 255}, basalt{60, 69, 80, 255}, brick{154, 92, 76, 255};
-    // Paired ribs decrease in size toward the Structure-X aperture. Their
-    // clear span stays wider than the door, so the actual destination is visible.
+    constexpr Color limestone{199, 182, 151, 255}, basalt{80, 95, 98, 255};
+    constexpr Color bronze{187, 139, 84, 255}, copper{82, 130, 120, 255};
     for (int i = 0; i < 3; ++i) {
-        const float z = -9.f - 2.f * i, span = 3.9f - .55f * i, height = 5.2f - .5f * i;
+        const float z = -8.6f - i * 2.05f, radius = 3.32f - .41f * i;
+        const float spring = 2.85f, rise = 2.52f - .28f * i, depth = .58f;
         for (int side : {-1, 1}) {
-            hub.part("folded bronze arcade", {side * span, height * .5f, z}, {.36f, height, .42f}, 0, basalt,
-                     true);
-            hub.part("arcade inner lining", {side * (span - .19f), height * .5f, z}, {.055f, height, .36f}, 0,
-                     bronze);
+            const float x = side * (radius + .19f);
+            hub.part("arcade plinth", {x, .16f, z}, {.58f, .32f, .78f}, 0, limestone, true);
+            hub.part("arcade pier", {x, (spring + .32f) * .5f, z}, {.38f, spring - .32f, depth}, 0, basalt,
+                     true, render_texture_stone);
+            hub.part("pier brass fillet", {x, (spring + .32f) * .5f, z + depth * .5f + .013f},
+                     {.055f, spring - .32f, .026f}, 0, bronze);
         }
-        hub.part("arcade soffit", {0, height, z}, {2 * span + .35f, .38f, .46f}, 0, basalt);
-        hub.part("bronze soffit lining", {0, height - .21f, z}, {2 * span, .045f, .36f}, 0, bronze);
+        hub.part("vault voussoirs", {0, spring, z}, {1, 1, 1}, 0, basalt, false, render_texture_stone, false,
+                 arch_band(hub.dim, radius + .075f, rise + .075f, .305f, depth));
+        hub.part("vault brass reveal", {0, spring, z}, {1, 1, 1}, 0, bronze, false, invalid_id, false,
+                 arch_band(hub.dim, radius, rise, .075f, depth));
     }
+
+    // The textured window replaces the missing front of this shell. Both
+    // surfaces meet the jamb; there are no overlapping planes behind the glass.
+    auto shell = make_box_geometry("station side and back walls", {1, 1, 1});
+    for (u32 i = 2; i + 2 < shell.triangle_count; ++i)
+        shell.triangles[i] = shell.triangles[i + 2];
+    shell.triangle_count -= 2;
+    const auto wall_shell = add_shape(hub.dim, shell);
     for (int gate = 1; gate <= 8; ++gate) {
         const float angle = gates[gate].angle * DEG2RAD, yaw = -angle;
         const Vector3 anchor{14 * std::sin(angle), 0, -14 * std::cos(angle)};
+        auto at = [&](float x, float y, float z) { return offset(anchor, yaw, {x, y, z}); };
         if (gate <= 3) {
-            // Stepped basalt and planted stone terraces echo Hills and Cave.
             for (int side : {-1, 1}) {
-                for (int tier = 0; tier < 3; ++tier) {
-                    const float h = .40f + .36f * tier;
-                    auto at = offset(anchor, yaw, {side * (2.35f + tier * .42f), h * .5f, -1.8f - tier * .65f});
-                    hub.part("basalt terrace", at, {1.2f, h, 2.5f}, yaw, basalt, true, render_texture_stone);
-                    at.y = h + .06f;
-                    hub.part("moss cap", at, {1.22f, .12f, 2.52f}, yaw, {105, 152, 103, 255}, false,
-                             render_texture_grass);
-                }
+                const float x = side * 2.48f;
+                hub.part("terrace footing", at(x, .10f, -1.7f), {1.36f, .20f, 2.42f}, yaw, basalt, true);
+                hub.part("basalt garden wall", at(x, .47f, -1.7f), {1.26f, .54f, 2.32f}, yaw, limestone, true,
+                         render_texture_stone);
+                hub.part("planter rim", at(x, .79f, -1.7f), {1.34f, .10f, 2.4f}, yaw, basalt);
+                hub.part("raised moss bed", at(x, .875f, -1.7f), {1.14f, .07f, 2.2f}, yaw, {162, 184, 130, 255},
+                         false, render_texture_grass);
             }
         } else {
-            // Recessed windows and continuous eaves give each School doorway
-            // a street frontage. The five houses follow the curve of the rotunda.
+            // Each wing is 1.50 m wide. The bays taper around the curve and
+            // leave a pedestrian alley between adjacent buildings.
             for (int side : {-1, 1}) {
-                hub.part("school station facade", offset(anchor, yaw, {side * 2.45f, 1.8f, -.78f}),
-                         {1.88f, 3.6f, .48f}, yaw, brick, true);
-                hub.part("school station window", offset(anchor, yaw, {side * 2.45f, 1.92f, -.525f}),
-                         {1.30f, 1.35f, .05f}, yaw, {69, 113, 126, 255});
-                for (int row : {-1, 0, 1})
-                    hub.part("painted sash", offset(anchor, yaw, {side * 2.45f, 1.92f + row * .65f, -.48f}),
-                             {1.36f, .07f, .09f}, yaw, {227, 211, 176, 255});
-                hub.part("window mullion", offset(anchor, yaw, {side * 2.45f, 1.92f, -.48f}),
-                         {.07f, 1.35f, .09f}, yaw, {227, 211, 176, 255});
+                const float x = side * 2.28f;
+                hub.part("school arcade masonry", at(x, 1.65f, -.51f), {1.5f, 3.3f, 1.02f}, yaw,
+                         {180, 120, 89, 255}, true, render_texture_stone, false, wall_shell);
+                hub.part("glazed station bay", at(x, 1.65f, 0), {1.5f, 3.3f, 1}, yaw, WHITE, false,
+                         window_material, false, hub.lettering);
+                hub.part("station window sill", at(x, .96f, .065f), {1.36f, .055f, .13f}, yaw, limestone);
             }
-            hub.part("school station eaves", offset(anchor, yaw, {0, 4.06f, -.78f}), {7, .24f, 1.05f}, yaw,
-                     {65, 93, 94, 255});
+            if (gates[gate].shape == PortalShape::flat) {
+                const float reveal = .72f + station_jamb;
+                for (int side : {-1, 1})
+                    hub.part("stone door reveal", at(side * (1.53f + reveal) * .5f, 1.65f, -.51f),
+                             {1.53f - reveal, 3.30f, 1.02f}, yaw, limestone, true);
+                hub.part("transom", at(0, 3.10f, -.51f), {2 * reveal, .40f, 1.02f}, yaw, limestone);
+                hub.part("station cornice", at(0, 3.40f, -.51f), {6.06f, .20f, 1.02f}, yaw, limestone);
+            } else {
+                for (int side : {-1, 1})
+                    hub.part("station cornice", at(side * 2.28f, 3.40f, -.51f), {1.5f, .20f, 1.02f}, yaw,
+                             limestone);
+            }
+            hub.part("canopy fascia", at(0, 3.62f, -.46f), {6.10f, .24f, 1.62f}, yaw, copper);
+            hub.part("canopy coping", at(0, 3.785f, -.46f), {6.18f, .09f, 1.68f}, yaw, limestone);
         }
-    }
-    // The central stone ring and the radial inlay locate the hub spawn.
-    for (int i = 0; i < 16; ++i) {
-        const float a = 2 * PI * i / 16;
-        hub.part("compass ring", {2.65f * std::sin(a), .018f, -2.65f * std::cos(a)}, {1.07f, .012f, .12f}, -a,
-                 {179, 156, 112, 255});
     }
 }
 } // namespace
 
 void register_hub_signs(RenderState* renderer) {
-    const Font font = GetFontDefault();
-    for (u32 i = 0; i < std::size(signs); ++i) {
-        Image image = GenImageColor(384, 68, {27, 39, 47, 255});
-        const float height = 36;
-        const auto size = MeasureTextEx(font, signs[i], height, 2);
-        ImageDrawTextEx(&image, font, signs[i], {(384 - size.x) * 0.5f, (68 - height) * 0.5f}, height, 2,
-                        {240, 231, 201, 255});
-        int bytes = 0;
-        unsigned char* png = ExportImageToMemory(image, ".png", &bytes);
-        if (png) {
-            renderer_register_texture(renderer, first_sign + i, png, bytes);
-            MemFree(png);
+    auto add = [&](u32 id, const char* path) {
+        for (u32 i = 0; i < g_resource_nodes_count; ++i) {
+            const auto& entry = g_resource_nodes[i];
+            if (!entry.is_dir && std::strcmp(path, entry.path) == 0) {
+                renderer_register_texture(renderer, id, entry.data, static_cast<int>(*entry.len) - 1);
+                return;
+            }
         }
-        UnloadImage(image);
+    };
+    for (u32 i = 0; i < std::size(signs); ++i) {
+        char name[48];
+        std::snprintf(name, sizeof(name), "hub/sign_%u.png", i);
+        add(first_sign + i, name);
     }
+    add(floor_material, "hub/concourse.png");
+    add(window_material, "hub/station_window.png");
+    add(valley_panorama, "hub/valley.png");
 }
 
 void build_portal_hub(DemoApp* app, u32 playground_id, float hills_floor) {
@@ -185,23 +271,21 @@ void build_portal_hub(DemoApp* app, u32 playground_id, float hills_floor) {
                        sign_geometry(dim)};
     };
     const Station hub = station(id);
-    hub.dim->sky_top = {87, 123, 154, 255};
-    hub.dim->sky_bottom = {215, 206, 176, 255};
+    hub.dim->portal_meshes_immutable = true;
+    hub.dim->sky_top = {149, 183, 192, 255};
+    hub.dim->sky_bottom = {221, 216, 191, 255};
+    hub.dim->sky_texture_id = valley_panorama;
     hub.dim->ambient = 0.66f;
-    hub.part("concourse foundation", {0, -0.4f, 0}, {42, 0.8f, 42}, 0, {172, 175, 165, 255}, true,
-             render_texture_stone);
-    // Brass inlays lead from the rotunda to each district; the open nave keeps
-    // every destination visible while walking between platforms.
+    hub.part("concourse foundation", {0, -.40f, 0}, {42, .80f, 42}, 0, WHITE, true, floor_material, false,
+             foundation_geometry(hub.dim));
     for (int i = 0; i < 9; ++i) {
         const Gate& gate = gates[i];
         const float theta = gate.angle * DEG2RAD, yaw = -theta;
-        const Vector3 position{14 * std::sin(theta), 1.55f, -14 * std::cos(theta)};
-        const Vector3 half =
-            gate.shape == PortalShape::sphere ? Vector3{1.52f, 1.52f, 1.52f} : Vector3{1.35f, 1.55f, 1};
-        hub.part("concourse inlay", {position.x * .55f, .009f, position.z * .55f}, {.13f, .015f, 9.0f}, yaw,
-                 gate.accent);
-        hub.part("station threshold", offset(position, yaw, {0, -1.52f, 1.2f}), {4.65f, .05f, 2.6f}, yaw,
-                 {112, 128, 130, 255}, false, render_texture_stone);
+        Vector3 half{1.35f, 1.55f, 1};
+        if (gate.shape == PortalShape::sphere) half = {1.52f, 1.52f, 1.52f};
+        else if (i == 0) half = {.78f, 1.32f, 1};
+        else if (i >= 4) half = {.72f, 1.25f, 1};
+        const Vector3 position{14 * std::sin(theta), half.y, -14 * std::cos(theta)};
         gateway(hub, position, yaw, half, i, gate.accent, gate.shape, true);
         const u32 other_id = i == 0   ? app->structure_dimensions[0]
                              : i == 1 ? playground_id
@@ -225,41 +309,48 @@ void build_portal_hub(DemoApp* app, u32 playground_id, float hills_floor) {
             out_yaw = PI;
         } else {
             // Keep return gates away from the original TLW player markers and room entrances.
-            constexpr Vector3 entries[] = {{-2.1f, 1.25f, 1.55f},
-                                           {3.2f, 1.25f, 3.3f},
+            constexpr Vector3 entries[] = {{2.85f, 1.25f, -.85f},
+                                           {-.9f, 1.25f, 3.9f},
                                            {2.0f, 1.55f, 1.1f},
-                                           {3.2f, 1.25f, -3.2f},
-                                           {2.4f, 1.25f, 0}};
-            constexpr float outward[] = {PI * .5f, PI, 0, PI, 0};
+                                           {-4.8f, 1.25f, -.5f},
+                                           {1.8f, 1.25f, 4.4f}};
+            constexpr float outward[] = {-.15f, PI+.175f, 0, PI-.58f, PI};
             arrival = entries[i - 4];
             out_yaw = outward[i - 4];
         }
-        const Vector3 other_half = i >= 4 && gate.shape == PortalShape::flat
-                                       ? Vector3{.72f, 1.25f, 1}
-                                       : (i == 0 ? Vector3{.78f, 1.32f, 1} : half);
-        gateway(dest, arrival, out_yaw, other_half, 9, gate.accent, gate.shape, false);
-        const auto a = frame(hub, position, yaw, half), b = frame(dest, arrival, out_yaw, other_half);
+        gateway(dest, arrival, out_yaw, half, 9, gate.accent, gate.shape, false);
+        const auto a = frame(hub, position, yaw, half), b = frame(dest, arrival, out_yaw, half);
         dimension_add_portal(hub.dim, {gate.shape, a, b, true});
         dimension_add_portal(dest.dim, {gate.shape, b, a, true});
     }
-    for (int i = 0; i < 3; ++i) {
-        const int gate_index = i == 0 ? 2 : i == 1 ? 0 : 6;
-        const float theta = gates[gate_index].angle * DEG2RAD, yaw = -theta;
-        const Vector3 pos{18 * std::sin(theta), 0, -18 * std::cos(theta)};
-        const Color accent = gates[gate_index].accent;
-        for (int side : {-1, 1}) {
-            hub.part("gallery pier", offset(pos, yaw, {side * 3.7f, 2.55f, 0}), {0.7f, 5.1f, 1.2f}, yaw, accent,
-                     true, render_texture_stone);
-        }
-        hub.part("gallery entablature", offset(pos, yaw, {0, 5.1f, 0}), {8.6f, .6f, 1.6f}, yaw,
-                 {70, 77, 76, 255});
-        hub.part(signs[10 + i], offset(pos, yaw, {0, 5.12f, .815f}), {3.1f, .55f, 1}, yaw, WHITE, false,
-                 first_sign + 10 + i, true);
-    }
     build_districts(hub);
-    for (int side : {-1, 1}) {
-        hub.part("concourse parapet", {21.f * side, .4f, 0}, {.45f, .8f, 42}, 0, {97, 112, 118, 255}, true);
-        hub.part("concourse parapet", {0, .4f, 21.f * side}, {42, .8f, .45f}, 0, {97, 112, 118, 255}, true);
+    // Signs sit between approaches, leaving all nine straight walking routes clear.
+    constexpr float district_angles[] = {-68, 29, 111};
+    for (int i = 0; i < 3; ++i) {
+        const float a = district_angles[i] * DEG2RAD;
+        const Vector3 point{9.72f * std::sin(a), 0, -9.72f * std::cos(a)};
+        auto at = [&](float x, float y, float z) { return offset(point, -a, {x, y, z}); };
+        for (int side : {-1, 1})
+            hub.part("wayfinding post", at(side * .67f, .58f, 0), {.06f, 1.16f, .08f}, -a, brass);
+        hub.part("wayfinding panel", at(0, 1.33f, 0), {1.98f, .34f, .10f}, -a, {57, 76, 74, 255});
+        hub.part(signs[10 + i], at(0, 1.33f, .053f), {1.98f, .34f, 1}, -a, WHITE, false, first_sign + 10 + i,
+                 true);
     }
+    for (int side : {-1, 1}) {
+        hub.part("concourse parapet", {20.8f * side, .4f, 0}, {.4f, .8f, 42}, 0, {131, 143, 136, 255}, true);
+        hub.part("concourse parapet", {0, .4f, 20.8f * side}, {41.2f, .8f, .4f}, 0, {131, 143, 136, 255}, true);
+        hub.part("parapet coping", {20.8f * side, .855f, 0}, {.48f, .11f, 42.08f}, 0, {202, 190, 155, 255});
+        hub.part("parapet coping", {0, .855f, 20.8f * side}, {41.12f, .11f, .48f}, 0, {202, 190, 155, 255});
+    }
+    // The complete 42 m plaza fits inside a single cascade volume. Collect
+    // every mesh's chunk, including the foundation below the spawn plane.
+    float radius_squared = 0;
+    for (u32 i = 0; i < hub.dim->chunks.count; ++i) {
+        const auto& chunk = hub.dim->chunks.data[i];
+        if (!chunk.mesh_count) continue;
+        const auto c = chunk.coord;
+        radius_squared = std::max(radius_squared, static_cast<float>(c.x * c.x + c.y * c.y + c.z * c.z));
+    }
+    hub.dim->fixed_lighting_radius_chunks = std::ceil(std::sqrt(radius_squared));
 }
 } // namespace ol

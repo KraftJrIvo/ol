@@ -38,6 +38,9 @@ u32 world_add_dimension(World* world, const char* name, float chunk_size_m, floa
     dim->triangle_chunks.clear();
     dim->large_triangles.clear();
     dim->paint_revision = ++next_paint_revision;
+    dim->instance_id = dim->paint_revision;
+    dim->fixed_lighting_radius_chunks = 0;
+    dim->center_entry_lighting = false;
     dim->mesh_topology_revision = 1;
 
     copy_name(dim->name, sizeof(dim->name), name);

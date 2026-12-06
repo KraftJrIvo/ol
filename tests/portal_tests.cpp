@@ -77,6 +77,10 @@ int main() {
     ok&=check(red(sample()),"visible live remote emitter");
     ok&=check(renderer->portal_shader_ready && renderer->radiance_cascade_shader_ready &&
               renderer->surface_lighting_shader_ready && renderer->pathtrace_comparison_shader_ready,"driver linked portal, cascade, surface, and reference shaders");
+    ok&=check(renderer->debug_portal_native_views>0,"near aperture rendered by destination room path");
+    const u32 before_exit=add_box(dst,exit({40,0,2}),{4,4,0.2f},WHITE,false);
+    ok&=check(red(sample()),"geometry between the virtual camera and flat exit is clipped");
+    dimension_remove_mesh(dst,before_exit);
     ok&=check(!red(sample(59)),"outside aperture retains the source scene");
     Image clear=GenImageColor(2,2,BLANK);
     int png_size=0;
@@ -95,6 +99,9 @@ int main() {
     src->portals[id].shape=PortalShape::sphere;
     src->portals[id].destination.basis=src->portals[id].source.basis;
     ok&=check(red(sample()),"sphere aperture shows the translated destination");
+    const u32 sphere_foreground=add_box(dst,exit({40,0,2}),{3,3,0.1f},WHITE,false);
+    ok&=check(red(sample()),"spherical exit clips geometry in front of the mapped shell");
+    dimension_remove_mesh(dst,sphere_foreground);
     src->portals[id]=portal;
     renderer->pathtrace_comparison_enabled=true;
     ok&=check(red(sample()),"reference primary rays enter destination dimension");
@@ -150,6 +157,56 @@ int main() {
     add_box(dst,exit({40,0,-1.5f}),{8,8,.25f},BLACK,false);
     ok&=check(sample().g+25<rc_spot.g,"destination geometry shadows the transported punctual light");
     std::printf("portal receiver closed %d %d %d, open %d %d %d\n",closed.r,closed.g,closed.b,open.r,open.g,open.b);
+    // Three small doors are simultaneously visible; only two can get a
+    // fresh native render. A stationary eye can display the third exactly.
+    const u32 lobby_id=world_add_dimension(world.get(),"three-door lobby",16,64);
+    const u32 gallery_id=world_add_dimension(world.get(),"gallery",16,64);
+    Dimension* lobby=world_get_dimension(world.get(),lobby_id);
+    Dimension* gallery=world_get_dimension(world.get(),gallery_id);
+    lobby->sky_bottom=lobby->sky_top=gallery->sky_bottom=gallery->sky_top=BLACK;
+    for(int i=0;i<3;++i) {
+        Portal gate{};
+        gate.source={make_world_pos(lobby_id,{(i-1)*2.f,1,0},16),MatrixScale(.65f,.85f,1)};
+        gate.destination={make_world_pos(gallery_id,{i*12.f,1,0},16),MatrixScale(-.65f,.85f,-1)};
+        dimension_add_portal(lobby,gate);
+        add_box(gallery,make_world_pos(gallery_id,{i*12.f,1,-3},16),{6,6,.2f},i==0?RED:i==1?GREEN:BLUE,true);
+        add_box(gallery,make_world_pos(gallery_id,{i*12.f+.4f*(i-1)*2.f+.63f,1,-2},16),{.36f,4,.12f},WHITE,true);
+    }
+    CameraView gallery_view{make_world_pos(lobby_id,{0,1,5},16),0,0,0};
+    auto gallery_frame=[&]{
+        renderer_render_dimension_to_target(renderer.get(),lobby,gallery_view,invalid_id,world.get());
+    };
+    for (int i=0;i<9;++i) gallery_frame();
+    ok&=check(renderer->debug_portal_native_views<=2 && renderer->debug_portal_cached_views>=1 &&
+              renderer->debug_portal_cached_views+renderer->debug_portal_native_views==3,
+              "three visible static doors retain native color within the two-render budget");
+    gallery_view.yaw=.01f;
+    gallery_frame();
+    ok&=check(renderer->debug_portal_cached_views>=1,"an eye rotation reprojects a fully covered native crop");
+    Image angled=LoadImageFromTexture(renderer->target.texture);
+    const float tangent=std::tan(renderer->fov*DEG2RAD*.5f);
+    const float cs=std::cos(gallery_view.yaw),sn=std::sin(gallery_view.yaw);
+    for(int i=0;i<3;++i) {
+        auto probe=[&](float x) {
+            const float projected=(x*cs-5*sn)/(x*sn+5*cs);
+            const int column=static_cast<int>(angled.width*.5f+angled.height*.5f*projected/tangent);
+            return GetImageColor(angled,column,angled.height/2+5);
+        };
+        const Color stripe=probe((i-1)*2.f+.45f);
+        const Color field=probe((i-1)*2.f-.32f);
+        const int rgb[]={field.r,field.g,field.b};
+        ok&=check(std::min({stripe.r,stripe.g,stripe.b})>130 && rgb[i]>rgb[(i+1)%3]+40,
+                  "retained and live doors preserve reprojected stripe and room color");
+    }
+    UnloadImage(angled);
+    gallery_view.anchor=worldpos_offset(gallery_view.anchor,{.4f,0,0},16);
+    gallery_frame();
+    ok&=check(renderer->debug_portal_cached_views==0,"translation rejects cached doorway parallax");
+    for(int i=0;i<8;++i) gallery_frame();
+    ok&=check(renderer->debug_portal_cached_views>=1,"new eye position acquires fresh native crops");
+    gallery->fog_color={0,0,255,255}; gallery->fog_end_m=1;
+    gallery_frame();
+    ok&=check(renderer->debug_portal_cached_views==0,"changing destination fog invalidates displayed snapshots");
     renderer_shutdown(renderer.get());
     CloseWindow();
     return ok?0:1;

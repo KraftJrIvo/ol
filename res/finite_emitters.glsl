@@ -68,7 +68,9 @@ float projectedTriangle(EmitterTriangle triangle, vec3 position, vec3 normal) {
 vec3 finiteEmitterLighting(vec3 position, vec3 normal, bool dynamicOnly, out float potential) {
     potential=0.0;
     if (EMITTER_COUNT<=0 || EMITTER_TOTAL_WEIGHT<=0.0) return vec3(0.0);
-    int groups=min(EMITTER_MESH_COUNT,EMITTER_COUNT);
+    int count=min(EMITTER_COUNT,emitterTriangles.length());
+    int groups=min(min(EMITTER_MESH_COUNT,count),emitterGroupEnd.length());
+    if (groups<=0) return vec3(0.0);
     int budget=clamp(max(SHADOW_SAMPLE_COUNT,groups),1,MAX_SHADOW_SAMPLES);
     int strata=min(groups,budget);
     float rotation=JITTER_ENABLED!=0 ? hash13(position+float(FRAME_INDEX)*vec3(0.17,0.31,0.47)) : 0.0;
@@ -81,22 +83,30 @@ vec3 finiteEmitterLighting(vec3 position, vec3 normal, bool dynamicOnly, out flo
             int first=0, last=groups-1;
             while (first<last) {
                 int mid=(first+last)/2;
-                if (target<=emitterTriangles[emitterGroupEnd[mid]-1].aCdf.w) last=mid;
+                int bound=emitterGroupEnd[mid];
+                if (bound<=0 || bound>count) return result;
+                if (target<=emitterTriangles[bound-1].aCdf.w) last=mid;
                 else first=mid+1;
             }
             group=first;
-            float previous=group==0 ? 0.0 : emitterTriangles[emitterGroupEnd[group-1]-1].aCdf.w;
+            int end=emitterGroupEnd[group];
+            int begin=group==0?0:emitterGroupEnd[group-1];
+            if (begin<0 || end<=begin || end>count || (group>0 && begin==0)) return result;
+            float previous=group==0 ? 0.0 : emitterTriangles[begin-1].aCdf.w;
             float groupWeight=emitterTriangles[emitterGroupEnd[group]-1].aCdf.w-previous;
             groupScale=EMITTER_TOTAL_WEIGHT/max(float(budget)*groupWeight,1e-12);
         }
         int first=group==0 ? 0 : emitterGroupEnd[group-1];
         int end=emitterGroupEnd[group];
+        if (first<0 || end<=first || end>count) continue;
         int rays=(budget+strata-1-stratum)/strata;
         int samples[MAX_SHADOW_SAMPLES];
         float integral=0.0;
         for (int face=first;face<end;) {
             EmitterTriangle head=emitterTriangles[face];
-            int next=face+int(head.surfaceNormalMeta.w);
+            int faceCount=int(head.surfaceNormalMeta.w);
+            if (faceCount<1 || faceCount>end-face) break;
+            int next=face+faceCount;
             if (dot(head.surfaceNormalMeta.xyz,position-head.surfaceCenterArea.xyz)>0.0) {
                 for (int i=face;i<next;++i) {
                     float weight=projectedTriangle(emitterTriangles[i],position,normal);

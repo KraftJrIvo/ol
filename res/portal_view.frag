@@ -1,4 +1,5 @@
 #version 430
+#include "portal_clip.glsl"
 #define PORTAL_VIEW
 layout(binding=6) uniform sampler2D hitTextures[6];
 #include "content_texture.glsl"
@@ -12,6 +13,10 @@ uniform vec3 UP_SPAN;
 uniform vec2 RESOLUTION;
 uniform vec2 CLIP;
 uniform int LINK_INDEX;
+layout(binding=13) uniform sampler2D destinationView;
+uniform vec4 imageRect;
+uniform mat4 sourceToCrop;
+uniform int hasImage;
 uniform int DEPTH_ONLY;
 uniform float RIM_TIME;
 uniform int BAKE_LIGHT;
@@ -25,6 +30,9 @@ vec3 octDirection(vec2 uv) {
 }
 
 void main() {
+    if (!validPortalZone(PORTAL_ROOT_ZONE)) discard;
+    ivec2 range=floatBitsToInt(ps[5*PORTAL_ROOT_ZONE].xy);
+    int links=portalSpanCount(range,11);
     int link;
     vec3 o,d;
     float t=0;
@@ -33,8 +41,8 @@ void main() {
         ivec2 pixel=ivec2(gl_FragCoord.xy);
         ivec2 tile=pixel/(angles*positions);
         int index=tile.x+BAKE_COLUMNS*tile.y;
-        if(index>=floatBitsToInt(ps[0].y)) discard;
-        link=floatBitsToInt(ps[0].x)+11*index;
+        if(index<0 || index>=links) discard;
+        link=floatBitsToInt(ps[5*PORTAL_ROOT_ZONE].x)+11*index;
         d=octDirection(vec2(pixel%angles)/float(angles-1));
         vec2 xy=(vec2((pixel/angles)%positions)+0.5)*(2.0/float(positions))-1.0;
         vec3 p=vec3(xy,0);
@@ -47,21 +55,36 @@ void main() {
         gl_FragDepth=0.5;
     } else {
         vec2 ndc=2.0*gl_FragCoord.xy/RESOLUTION-1.0;
-        d=normalize(FORWARD+ndc.x*RIGHT_SPAN+ndc.y*UP_SPAN);
-        link=floatBitsToInt(ps[0].x)+11*LINK_INDEX;
+        vec3 ray=FORWARD+ndc.x*RIGHT_SPAN+ndc.y*UP_SPAN;
+        d=normalize(ray);
+        if (LINK_INDEX<0 || LINK_INDEX>=links) discard;
+        link=range.x+11*LINK_INDEX;
         o=EYE;
         t=apertureDistance(link,o,d);
-        float depth=t*dot(FORWARD,d);
-        if(t>=PORTAL_FAR || depth<CLIP.x || depth>=CLIP.y) discard;
-        gl_FragDepth=(CLIP.y-CLIP.x*CLIP.y/depth)/(CLIP.y-CLIP.x);
+        float depth=t/length(ray);
+        if(t>=PORTAL_FAR || depth<=0.0 || depth>=CLIP.y) discard;
+        gl_FragDepth=(CLIP.y-CLIP.x*CLIP.y/max(depth,CLIP.x))/(CLIP.y-CLIP.x);
+        if(beforeExit(gl_FragDepth)) discard;
         if(DEPTH_ONLY!=0) { finalColor=vec4(0); return; }
     }
-    bool sky;
-    vec3 c=portalRadiance(link,t,o,d,0.5,BAKE_LIGHT==0,sky);
-    if(BAKE_LIGHT!=0) { finalColor=vec4(c,1); return; }
-    if(sky) c=clamp(c/0.55,0.0,1.0);
-    else c=clamp(c*(2.51*c+0.03)/(c*(2.43*c+0.59)+0.14),0.0,1.0);
-    vec3 display = pow(max(c,vec3(0)),vec3(1.0/2.2));
+    vec3 display;
+    if (BAKE_LIGHT==0 && hasImage!=0) {
+        vec2 ndc=2.0*gl_FragCoord.xy/RESOLUTION-1.0;
+        vec2 uv=(ndc-imageRect.xy)/(imageRect.zw-imageRect.xy);
+        if (hasImage==2) {
+            vec3 previous=(sourceToCrop*vec4(ndc,1,0)).xyz;
+            uv=0.5+0.5*previous.xy/previous.z;
+        }
+        display=texture(destinationView,uv).rgb;
+        addPortalFog(PORTAL_ROOT_ZONE, max(0.0,t-exitDepth()*length(FORWARD+ndc.x*RIGHT_SPAN+ndc.y*UP_SPAN)));
+    } else {
+        bool sky;
+        vec3 c=portalRadiance(link,t,o,d,0.5,BAKE_LIGHT==0,sky);
+        if(BAKE_LIGHT!=0) { finalColor=vec4(c,1); return; }
+        if(sky) c=clamp(c/0.55,0.0,1.0);
+        else c=clamp(c*(2.51*c+0.03)/(c*(2.43*c+0.59)+0.14),0.0,1.0);
+        display=pow(max(c,vec3(0)),vec3(1.0/2.2));
+    }
     if (ps[link].w != 0.0) {
         mat3 inverseBasis = portalBasis(link+2);
         vec3 local = normalize(inverseBasis*(o+t*d-ps[link].xyz));

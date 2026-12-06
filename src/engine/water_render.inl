@@ -52,6 +52,7 @@ static void draw_water(RenderState *renderer, const Dimension *dim, const Camera
         cache.count = surface.vertices.size();
     }
     const auto shader = cache.shader;
+    set_exit_clip(renderer,shader,renderer->portal_pass);
     auto loc = [&](const char *name) { return cached_shader_location(renderer, shader, name); };
     const auto source = world_delta_meters(surface.origin, {}, dim->chunk_size_m);
     const auto relative = world_delta_meters(surface.origin, view.anchor, dim->chunk_size_m);

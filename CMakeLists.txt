@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(OL VERSION 0.2.0 DESCRIPTION "small chunked 3d multiplayer engine prototype" LANGUAGES CXX C)
+project(OL VERSION 0.2.1 DESCRIPTION "small chunked 3d multiplayer engine prototype" LANGUAGES CXX C)
 
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 include(cmake/EmbedResources.cmake)
@@ -82,7 +82,7 @@ target_compile_definitions(ol PRIVATE
   "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>,$<CONFIG:RelWithDebInfo>>:OL_DISABLE_RAYLIB_LOGGING>"
 )
 
-add_executable(ol_tests tests/engine_tests.cpp tests/linked_world_tests.cpp tests/structure_x_gameplay_tests.cpp)
+add_executable(ol_tests tests/engine_tests.cpp tests/linked_world_tests.cpp tests/structure_x_gameplay_tests.cpp tests/portal_crossing_benchmark.cpp tests/portal_appearance_tests.cpp)
 target_sources(ol_tests PRIVATE tests/structure_x_puzzle_tests.cpp src/demo/menu.cpp src/demo/demo.cpp)
 target_link_libraries(ol_tests PRIVATE ol_engine)
 add_executable(ol_school_tests tests/school_exploration_tests.cpp)
@@ -96,6 +96,8 @@ add_test(NAME ol_tests_static_triangles COMMAND ol_triangle_tests)
 add_executable(ol_portal_tests tests/portal_tests.cpp)
 target_link_libraries(ol_portal_tests PRIVATE ol_engine)
 add_test(NAME ol_tests_portals COMMAND ol_portal_tests)
+add_test(NAME ol_tests_portal_appearance COMMAND ol_tests --portal-appearance)
+add_test(NAME ol_tests_portal_session_lifecycle COMMAND ol_tests --portal-session-lifecycle)
 set_tests_properties(ol_tests_portals PROPERTIES WORKING_DIRECTORY "${CMAKE_BINARY_DIR}" TIMEOUT 180)
 add_test(NAME ol_tests_structure_gameplay COMMAND ol_tests --structure-gameplay)
 add_test(NAME ol_tests_linked_worlds COMMAND ol_tests --linked-worlds)
