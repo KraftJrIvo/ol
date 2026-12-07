@@ -20,9 +20,13 @@ option(OL_USE_STEAMWORKS "Build optional Steamworks networking path" OFF)
 set(STEAMWORKS_SDK_DIR "" CACHE PATH "Path to Steamworks SDK root")
 set(GRAPHICS "GRAPHICS_API_OPENGL_43" CACHE STRING "raylib graphics backend" FORCE)
 
-find_package(raylib ${RAYLIB_VERSION} QUIET)
+# OL uses raylib's configured OpenGL 4.3 backend and its matching glad header.
+# Linux raylib installations ship only public headers and commonly target GL 3.3.
+if (NOT OL_RAYLIB_SOURCE_DIR AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  find_package(raylib ${RAYLIB_VERSION} QUIET)
+endif()
 if (NOT raylib_FOUND)
-  if (OL_RAYLIB_SOURCE_DIR AND EXISTS "${OL_RAYLIB_SOURCE_DIR}/CMakeLists.txt")
+  if (OL_RAYLIB_SOURCE_DIR)
     set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
     add_subdirectory("${OL_RAYLIB_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/raylib")
   elseif (EXISTS "${CMAKE_SOURCE_DIR}/ref/plato/out/build/x64-Debug/_deps/raylib-src/CMakeLists.txt")
@@ -74,7 +78,8 @@ set(OL_DEMO_SOURCES
 
 add_library(ol_engine STATIC ${OL_ENGINE_SOURCES} ${OL_EMBEDDED_SOURCES})
 target_include_directories(ol_engine PUBLIC src PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-target_link_libraries(ol_engine PUBLIC raylib)
+find_package(Threads REQUIRED)
+target_link_libraries(ol_engine PUBLIC raylib Threads::Threads)
 target_compile_definitions(ol_engine PUBLIC RAYMATH_DISABLE_CPP_OPERATORS)
 
 add_library(ol_worlds STATIC
@@ -160,6 +165,10 @@ if (OL_USE_STEAMWORKS)
   endif()
 
   target_link_libraries(ol_engine PRIVATE "${STEAMWORKS_LIB}")
+  if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    # The copied Steam runtime also has to be discoverable after relocation.
+    set_target_properties(ol PROPERTIES BUILD_WITH_INSTALL_RPATH TRUE INSTALL_RPATH "$ORIGIN")
+  endif()
   add_custom_command(TARGET ol POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${STEAMWORKS_BIN}" "$<TARGET_FILE_DIR:ol>"
     COMMAND ${CMAKE_COMMAND} -E echo "480" > "$<TARGET_FILE_DIR:ol>/steam_appid.txt"

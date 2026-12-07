@@ -6,6 +6,8 @@ OL is a C++20 first-person engine built on raylib. It hosts connected 3D worlds 
 
 Download the Windows x64 standalone ZIP from [Releases](https://github.com/kraftjrivo/ol/releases), extract it to a writable folder and run `ol.exe`. The Steam build in the same release supports lobbies through a running Steam client. It uses the development app ID 480.
 
+On a Linux x86_64 desktop with glibc 2.35 or newer and an OpenGL 4.3 driver, download the standalone `linux-x86_64.tar.gz` archive from the same release. Extract it to a writable folder, open a terminal in the extracted directory and run `./ol`. For Steam lobbies, use the `linux-x86_64-steam.tar.gz` archive and start the Steam client before launching OL. To verify either download, compare its `sha256sum` with the entry in `SHA256SUMS-linux-x86_64.txt`.
+
 Enter a session name and click **host** to explore locally. A fresh profile starts with **hub** selected. Choose **Structure-X** in the world dropdown to begin directly in the starting corridor. A direct Structure-X or School session loads its own rooms and connections. Hub return gates appear only when the session begins in the Hub. Returning to a named session restores its saved position. The executable includes the maps, sounds and textures.
 
 | Hub district | Destinations |
@@ -63,9 +65,14 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ```
 
-If raylib is not installed, CMake first tries the local reference copy under
-`ref/plato/out/build/x64-Debug/_deps/raylib-src`, then falls back to downloading
-raylib 6.0. You can also pass a local copy explicitly:
+Linux builds require CMake 3.25 or newer, a C++20 compiler, and the OpenGL and
+X11 development headers (on Debian or Ubuntu, `libgl1-mesa-dev` and `xorg-dev`).
+For native Wayland support, install `libwayland-dev`, `wayland-protocols` and
+`libxkbcommon-dev`, and configure with `-DGLFW_BUILD_WAYLAND=ON`.
+On Linux, CMake builds raylib 6.0 from source to use its OpenGL 4.3 backend
+and matching loader. The source fallback on all platforms checks
+`ref/plato/out/build/x64-Debug/_deps/raylib-src` before downloading raylib.
+To use an existing raylib source checkout, pass its directory explicitly.
 
 ```powershell
 cmake -S . -B build -DOL_RAYLIB_SOURCE_DIR=C:\path\to\raylib

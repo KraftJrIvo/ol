@@ -579,7 +579,7 @@ void net_join_from_clipboard(NetSession* net) {
         return;
     }
 
-    CSteamID lobby(lobby_id);
+    const CSteamID lobby(static_cast<uint64>(lobby_id));
     if (!lobby.IsValid()) {
         net_status(net, "Clipboard does not contain a valid lobby id");
         return;
