@@ -1,0 +1,19 @@
+# scene  node  channel  place  radix  increment  requires  clear-on-zero  sound-on  sound-off
+lvl0 combiner/CSGBox3D/CSGBox5/button sky 1 7 1 - - click1 click1
+test0 button_for_space_cut cuts 1 2 1 - - click1 click1
+test0 button_7seg_test displays 1 2 1 - - click2 click2
+test0 combiner/button_panel/button_create created 1 2 1 - opened portal_create portal_destroy
+test0 combiner/button_panel/button_open opened 1 2 1 created - portal_open portal_close
+* port_cube/cube/button launch 0 0 0 - - - -
+* port_cube/cube/seg0/btn_arrow code 100 10 -1 - - click_beep click_beep
+* port_cube/cube/seg0/btn_arrow2 code 100 10 1 - - click_beep click_beep
+* port_cube/cube/seg1/btn_arrow code 10 10 -1 - - click_beep click_beep
+* port_cube/cube/seg1/btn_arrow2 code 10 10 1 - - click_beep click_beep
+* port_cube/cube/seg2/btn_arrow code 1 10 -1 - - click_beep click_beep
+* port_cube/cube/seg2/btn_arrow2 code 1 10 1 - - click_beep click_beep
+test0 combiner/7seg0/btn_arrow display 100 10 -1 - - click_beep click_beep
+test0 combiner/7seg0/btn_arrow2 display 100 10 1 - - click_beep click_beep
+test0 combiner/7seg1/btn_arrow display 10 10 -1 - - click_beep click_beep
+test0 combiner/7seg1/btn_arrow2 display 10 10 1 - - click_beep click_beep
+test0 combiner/7seg2/btn_arrow display 1 10 -1 - - click_beep click_beep
+test0 combiner/7seg2/btn_arrow2 display 1 10 1 - - click_beep click_beep

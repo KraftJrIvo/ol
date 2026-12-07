@@ -8,6 +8,8 @@
 namespace ol {
 
 struct Dimension;
+struct World;
+struct Portal;
 
 struct StaticTriangle {
     WorldPos origin{};
@@ -121,5 +123,9 @@ Vector3 physics_mass_velocity(const PointMass* mass, float chunk_size, float dt)
 void physics_set_mass_velocity(PointMass* mass, Vector3 velocity, float chunk_size, float dt);
 void physics_apply_acceleration(PointMass* mass, Vector3 acceleration);
 void physics_step(Dimension* dim, float dt);
+using MassPortalCallback = void (*)(const Portal&, u32 previous_id, u32 next_id, void* context);
+// Step active free bodies in every dimension; constrained player bodies are
+// moved together by their character controller's own portal sweep.
+void physics_step_world(World* world, u32 active, float dt, MassPortalCallback on_cross, void* context);
 
 } // namespace ol

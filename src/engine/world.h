@@ -94,6 +94,9 @@ struct SpriteInstance {
     WorldPos origin{};
     Matrix se3 = MatrixIdentity();
     Vector2 size = {1.0f, 1.0f};
+    // Reference texture coordinates used by saved paint. Imported artwork
+    // can be resampled without moving the user's original brush strokes.
+    u16 paint_width = 0, paint_height = 0;
     Color color = WHITE;
     u32 texture_id = invalid_id;
     u32 normal_map_id = invalid_id;
@@ -155,6 +158,9 @@ struct PlayerEntity {
     float current_height = 1.80f;
     float eye_height = 1.70f;
     float camera_y_offset = 0.0f;
+    float bob_phase = 0.0f;
+    float bob_weight = 0.0f;
+    float head_bob = 0.0f;
     Vector3 velocity = {0.0f, 0.0f, 0.0f};
     WorldPos jump_start_feet{};
     float jump_hold_time = 0.0f;
@@ -184,6 +190,12 @@ struct WaterSurface {
     float time = 0.0f;
 };
 struct Dimension {
+    struct GeometryOverride {
+        u32 original, replacement;
+        WorldPos origin;
+        Matrix transform;
+    };
+    std::vector<GeometryOverride> geometry_overrides;
     u64 instance_id = 0;
     WaterSurface water;
     std::vector<PunctualLight> punctual_lights;
@@ -200,6 +212,7 @@ struct Dimension {
     // the central two chunks per axis. Outlying rooms keep moving coverage.
     bool center_entry_lighting = false;
     float ambient = 0.32f;
+    float diffuse_fill = 0; // Additional authored diffuse irradiance in linear units.
     float fog_end_m = 0;
     u32 sky_texture_id = invalid_id;
     Color sky_top = {92, 137, 202, 255};
@@ -230,9 +243,12 @@ struct World {
     Arena<max_dimensions, Dimension, true> dimensions{};
 };
 
-void world_init(World* world);
+void world_init(World* world, u32 first_dimension_id = 0);
 u32 world_add_dimension(World* world, const char* name, float chunk_size_m, float meter_size_px);
 Dimension* world_get_dimension(World* world, u32 dimension_id);
+// Cut a rectangular opening through static architecture, preserving painted
+// mesh handles and UVs. Half extents are in the dimension's world axes.
+void dimension_cut_wall(Dimension* dim, WorldPos center, Vector3 half);
 const Dimension* world_get_dimension(const World* world, u32 dimension_id);
 
 u32 dimension_find_chunk(const Dimension* dim, ChunkCoord coord);
@@ -241,6 +257,8 @@ u32 dimension_add_geometry(Dimension* dim, const MeshGeometry& geometry);
 void dimension_add_static_triangle(Dimension* dim, WorldPos origin, Vector3 a, Vector3 b, Vector3 c);
 u32 dimension_add_mesh(Dimension* dim, MeshInstance mesh);
 u32 dimension_add_sprite(Dimension* dim, SpriteInstance sprite);
+bool dimension_remove_sprite(Dimension* dim, u32 sprite_id);
+MeshGeometry make_sphere_geometry();
 bool dimension_paint_pixel(Dimension* dim, PaintedPixel pixel);
 u32 dimension_erase_pixels(Dimension* dim, const PaintedPixel& target, float radius_pixels);
 bool dimension_remove_mesh(Dimension* dim, u32 mesh_id);

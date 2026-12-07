@@ -1,5 +1,7 @@
 # School world artwork and layouts
 
+The importer sizes each texture chart from the metres covered by its UVs before packing the atlas. Room surfaces and alpha-cutout sprites target 16 texels per metre. The original sprite coordinates remain available for saved paint.
+
 The five OL areas use the maps and artwork from the [School C++ project at revision 9a927a7](https://github.com/KraftJrIvo/school-cpp/tree/9a927a7f171d8989519a6e0b28caec1f46213bdb).
 
 | Source directory | OL area |

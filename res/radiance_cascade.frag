@@ -71,6 +71,7 @@ uniform vec3 LEVEL_VOLUME_MIN[MAX_LEVELS];
 uniform vec3 SKY_TOP_RADIANCE;
 uniform vec3 SKY_BOTTOM_RADIANCE;
 uniform int SKY_TEXTURE_ID;
+uniform float diffuseFill;
 uniform float INTERVAL_SCALE;
 uniform float MAX_TRACE_DISTANCE;
 
@@ -94,7 +95,7 @@ float hash13(vec3 p) {
 }
 
 vec3 environmentRadiance(vec3 direction) {
-    if (SKY_TEXTURE_ID >= 32) return 0.55 * pow(contentAlbedo(SKY_TEXTURE_ID, contentSkyUV(direction)), vec3(2.2));
+    if (SKY_TEXTURE_ID >= 32) return contentSkyLight(SKY_TEXTURE_ID, direction, SKY_BOTTOM_RADIANCE, SKY_TOP_RADIANCE);
     if (direction.y <= 0.0) return vec3(0.0);
     float height = sqrt(clamp(direction.y, 0.0, 1.0));
     return mix(SKY_BOTTOM_RADIANCE, SKY_TOP_RADIANCE, height);
@@ -462,7 +463,7 @@ vec3 sampleSky(vec3 position, vec3 normal) {
 
 vec3 directIrradiance(Hit surface) {
     float potential;
-    return localPunctual(surface.position,surface.normal,false,potential) + sampleFiniteEmitters(surface.position,surface.normal) +
+    return vec3(diffuseFill) + localPunctual(surface.position,surface.normal,false,potential) + sampleFiniteEmitters(surface.position,surface.normal) +
            sampleSky(surface.position,surface.normal) + portalIrradiance(surface.position,surface.normal);
 }
 

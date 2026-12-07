@@ -47,12 +47,12 @@ void arena_clear(Arena<CAP, T, paged>* arena) {
 
 template <u32 CAP, typename T, bool paged>
 u32 arena_reserve(Arena<CAP, T, paged>* arena) {
-    if (arena->count >= CAP) return invalid_id;
+    if (arena->count >= CAP || (!arena->free_count && arena->next_id >= CAP)) return invalid_id;
     if constexpr (paged) {
         if (arena->count == arena->data.pages.size() * ArenaPages<T>::page_size) {
             arena->data.pages.emplace_back();
         }
-        if (arena->count == arena->slot_of_id.size()) {
+        if (!arena->free_count && arena->next_id == arena->slot_of_id.size()) {
             arena->slot_of_id.push_back(invalid_id);
             arena->id_of_slot.push_back(invalid_id);
             arena->free_ids.push_back(invalid_id);

@@ -1,5 +1,6 @@
 uniform int lightingMode; // 0 = path-tracer primary albedo, 1 = ambient only, 2 = radiance cascades
 uniform float ambient;
+uniform float diffuseFill;
 uniform vec3 skyTop;
 uniform vec3 skyBottom;
 uniform int panoramaId;
@@ -33,8 +34,8 @@ void rasterLighting(vec3 position, vec3 normal) {
         vec3 light = vec3(0);
         mat3 basis = mat3(tangent, cross(normal, tangent), normal);
         for (int i = 0; i < skySampleCount; ++i)
-            light += pow(contentAlbedo(panoramaId, contentSkyUV(basis * skySamples[i])), vec3(2.2));
-        fragIrradiance = 0.55 * light / float(skySampleCount) + vec3(ambient * 0.08) + direct;
+            light += contentSkyLight(panoramaId, basis * skySamples[i], skyBottom, skyTop);
+        fragIrradiance = light / float(skySampleCount) + vec3(ambient * 0.08 + diffuseFill) + direct;
         return;
     }
     vec3 basisY = vec3(tangent.y, cross(normal, tangent).y, normal.y);
@@ -48,5 +49,5 @@ void rasterLighting(vec3 position, vec3 normal) {
         }
     }
     fragIrradiance = ((visible - topWeight) * skyBottom + topWeight * skyTop) /
-        float(skySampleCount) + vec3(ambient * 0.08) + direct;
+        float(skySampleCount) + vec3(ambient * 0.08 + diffuseFill) + direct;
 }

@@ -242,10 +242,18 @@ void portalSpriteHit(int zone,vec3 o,vec3 d,inout PortalHit hit) {
     }
 }
 
+float portalDiffuseFill(int zone) {
+    int points=floatBitsToInt(ps[zone*5+4].w);
+    if (points<0 || points>=ps.length()) return 0.0;
+    int fog=floatBitsToInt(ps[points].w);
+    return fog>=0 && fog<ps.length()-1 ? ps[fog+1].x : 0.0;
+}
+
 vec3 portalSky(int zone,vec3 d,bool background) {
     int id=floatBitsToInt(ps[zone*5+4].z);
     if(id>=32 && id<1024) {
-        return 0.55*pow(contentTexel(id,contentSkyUV(d)).rgb,vec3(2.2));
+        if (background) return 0.55*pow(contentTexel(id,contentSkyUV(d)).rgb,vec3(2.2));
+        return contentSkyLight(id,d,ps[zone*5+2].rgb,ps[zone*5+1].rgb);
     }
     if(d.y<=0 && !background) return vec3(0);
     vec3 top=ps[zone*5+1].rgb,bottom=ps[zone*5+2].rgb;
@@ -341,7 +349,8 @@ vec3 remoteDiffuse(int zone,vec3 p,vec3 normal,float samplePhase) {
     for(int i=0;i<4;++i) {
         float r=sqrt((float(i)+0.5)/4.0),angle=6.2831853*fract(float(i)*0.61803399+samplePhase);
         vec3 d=u*(r*cos(angle))+v*(r*sin(angle))+normal*sqrt(1.0-r*r);
-        if(d.y>0.0 && !remoteOccluded(zone,p,d,PORTAL_FAR)) result+=0.25*portalSky(zone,d,false);
+        if((d.y>0.0 || floatBitsToInt(ps[zone*5+4].z)>=32) && !remoteOccluded(zone,p,d,PORTAL_FAR))
+            result+=0.25*portalSky(zone,d,false);
     }
     ivec2 lights=floatBitsToInt(ps[zone*5+3].xy);
     lights.y=portalSpanCount(lights,6);
@@ -438,7 +447,14 @@ vec3 portalTrace(int firstLink,float entry,vec3 origin,vec3 direction,float samp
         entry=hit.t;
         link=nearestAperture(zone,origin,direction,entry);
         if(link>=0) continue;
-        if(cameraRay) { addPortalFog(zone,hit.t); cameraRay=false; }
+        if(cameraRay) {
+            addPortalFog(zone,hit.t);
+#ifdef PORTAL_VIEW
+            if (unlitCamera!=0 && hit.t<PORTAL_FAR)
+                return any(greaterThan(hit.emission,vec3(0))) ? hit.emission : hit.albedo*ps[zone*5+2].w;
+#endif
+            cameraRay=false;
+        }
         if(hit.t>=PORTAL_FAR) {
             sky=display && all(equal(throughput,vec3(1)));
             return accumulated+throughput*portalSky(zone,direction,sky);
@@ -450,7 +466,7 @@ vec3 portalTrace(int firstLink,float entry,vec3 origin,vec3 direction,float samp
             direction=reflect(direction,hit.normal);
             emitterVisible=true;
         } else {
-            accumulated+=throughput*hit.albedo*(remoteDirectEmitter(zone,origin,hit.normal,seed)+
+            accumulated+=throughput*hit.albedo*(vec3(portalDiffuseFill(zone))+remoteDirectEmitter(zone,origin,hit.normal,seed)+
                                                remotePunctual(zone,origin,hit.normal)+
                                                portalImageLight(zone,origin,hit.normal,PORTAL_HOPS-hops,false));
             throughput*=hit.albedo;
@@ -468,7 +484,7 @@ vec3 portalTrace(int firstLink,float entry,vec3 origin,vec3 direction,float samp
             direction=reflect(direction,hit.normal);
             continue;
         }
-        return throughput*hit.albedo*(remoteDiffuse(zone,origin,hit.normal,samplePhase)+
+        return throughput*hit.albedo*(vec3(portalDiffuseFill(zone))+remoteDiffuse(zone,origin,hit.normal,samplePhase)+
                portalImageLight(zone,origin,hit.normal,PORTAL_HOPS-hops,false)+0.08*ps[zone*5+2].w);
 #endif
     }

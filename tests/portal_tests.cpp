@@ -50,6 +50,29 @@ int main() {
     const Vector3 scaled_vector=portal_map_vector(scaled,{1,0,0});
     ok&=check(mapped.dimension==b && Vector3Distance(scaled_vector,{0,0,2})<1e-5f &&
               Vector3Distance(world_delta_meters(mapped,scaled.destination.center,10),scaled_vector)<1e-5f,"rotation, scale and cross-dimension chunk size");
+    for (float side : {-.35f,.35f}) for (float height : {.82f,1.62f}) {
+        const auto feet=source({side,-.01f,.02f});
+        const auto eye=worldpos_offset(feet,{0,height,0},16);
+        const auto mapped_eye=portal_map_position(scaled,eye,16,10);
+        const auto landing=portal_map_avatar_feet(scaled,feet,mapped_eye,height,16,10);
+        const auto expected=portal_map_position(scaled,feet,16,10);
+        ok&=check(Vector3Length(world_delta_meters(landing,expected,10))<1e-5f &&
+                  landing.chunk.y==-1,"upright scaled doorway keeps off-center crouched and standing feet on the mapped floor");
+        Portal tilted=scaled;
+        tilted.destination.basis=MatrixMultiply(scaled.destination.basis,MatrixRotateX(PI/2));
+        const auto tilted_eye=portal_map_position(tilted,eye,16,10);
+        const auto tilted_feet=portal_map_avatar_feet(tilted,feet,tilted_eye,height,16,10);
+        ok&=check(Vector3Distance(world_delta_meters(tilted_eye,tilted_feet,10),{0,height,0})<1e-5f,
+                  "tilted opening preserves the mapped eye and physical avatar height");
+    }
+    PortalRaySegment segments[portal_max_crossings+1];
+    src->portals[id]=scaled;
+    int count=portal_ray_segments(world.get(),source({0,0,1}),{0,0,-1},2.5f,segments);
+    ok&=check(count==2 && segments[1].origin.dimension==b && std::abs(segments[1].scale-2.f)<1e-5f &&
+              std::abs(segments[1].length-3.f)<.001f &&
+              std::abs(segments[1].travelled+segments[1].length/segments[1].scale-2.5f)<1e-5f,
+              "interaction reach is measured from the player through a scaled doorway");
+    src->portals[id]=portal;
     src->portals[id].shape=PortalShape::sphere;
     ok&=check(portal_first_crossing(src,source({0,0,3}),source({0,0,-3}),&t) && std::abs(t-1.f/3)<1e-5f,"sphere entry with both segment ends outside");
     ok&=check(!portal_first_crossing(src,source({0,0,0}),source({0,0,3})),"sphere exit cannot immediately return");
@@ -99,6 +122,12 @@ int main() {
     src->portals[id].shape=PortalShape::sphere;
     src->portals[id].destination.basis=src->portals[id].source.basis;
     ok&=check(red(sample()),"sphere aperture shows the translated destination");
+    src->portals[id].distance_animated=true;
+    ok&=check(!red(sample()),"a dormant iris shrinks to its visible seed at five metres");
+    view.anchor=source({0,0,1.3f});
+    ok&=check(red(sample()),"the animated sphere is fully open before crossing");
+    view.anchor=source({0,0,5});
+    src->portals[id].distance_animated=false;
     const u32 sphere_foreground=add_box(dst,exit({40,0,2}),{3,3,0.1f},WHITE,false);
     ok&=check(red(sample()),"spherical exit clips geometry in front of the mapped shell");
     dimension_remove_mesh(dst,sphere_foreground);
@@ -117,6 +146,9 @@ int main() {
     loop.source={exit({40,0,-1}),portal.source.basis};
     loop.destination={exit({40,0,1}),portal.destination.basis};
     dimension_add_portal(dst,loop);
+    count=portal_ray_segments(world.get(),source({0,0,1}),{0,0,-1},20.f,segments);
+    ok&=check(count==portal_max_crossings+1 && segments[count-1].length<2.001f,
+              "interaction rays stop at the last reachable surface of a recursive portal");
     ok&=check(!red(sample()),"recursive aperture consumes a finite crossing budget");
     dst->portals[0].enabled=false;
     ok&=check(red(sample()),"toggling nested geometry invalidates the view");

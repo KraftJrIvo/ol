@@ -115,6 +115,20 @@ u32 physics_add_link(PhysicsWorld* physics, Link link) {
 }
 
 u32 physics_add_box(PhysicsWorld* physics, BoxCollider box) {
+    if (!box.axis_aligned) {
+        // Quarter-turns and axis permutations still describe world-aligned boxes.
+        // Store their world extents so all broadphase and character tests agree.
+        const Matrix axes = QuaternionToMatrix(QuaternionNormalize(box.rotation));
+        const Vector3 x{std::abs(axes.m0), std::abs(axes.m1), std::abs(axes.m2)};
+        const Vector3 y{std::abs(axes.m4), std::abs(axes.m5), std::abs(axes.m6)};
+        const Vector3 z{std::abs(axes.m8), std::abs(axes.m9), std::abs(axes.m10)};
+        const auto axial = [](Vector3 v) { return v.x + v.y + v.z < 1.00001f; };
+        if (axial(x) && axial(y) && axial(z)) {
+            box.half = x * box.half.x + y * box.half.y + z * box.half.z;
+            box.rotation = QuaternionIdentity();
+            box.axis_aligned = true;
+        }
+    }
     return arena_acquire(&physics->boxes, box);
 }
 
@@ -393,6 +407,78 @@ void physics_step(Dimension* dim, float dt) {
             solve_links(dim, sdt);
             rebuild_spatial_hash(dim);
             collide_all(dim);
+        }
+    }
+}
+
+void physics_step_world(World* world, u32 active, float dt, MassPortalCallback on_cross, void* context) {
+    struct Start {
+        WorldPos position;
+        u32 mass;
+    };
+    std::vector<Start> tracks;
+    for (u32 slot = 0; slot < world->dimensions.count; ++slot) {
+        auto& dim = world->dimensions.data[slot];
+        bool simulate = arena_id_at_slot(&world->dimensions, slot) == active;
+        for (u32 n = 0; n < dim.physics.masses.count; ++n) {
+            const auto& body = dim.physics.masses.data[n];
+            if (body.fixed) continue;
+            const float idle_displacement = .04f * dt / std::max(1u, dim.physics.substeps);
+            if (!simulate && body.touched_ground && Vector3LengthSqr(body.acceleration) < 1e-9f &&
+                Vector3LengthSqr(world_delta_meters(body.pos, body.prev, dim.chunk_size_m)) <
+                    idle_displacement * idle_displacement)
+                continue;
+            simulate = true;
+            if (dim.portals.empty()) continue;
+            const u32 id = arena_id_at_slot(&dim.physics.masses, n);
+            bool constrained = false;
+            for (u32 j = 0; j < dim.physics.links.count; ++j) {
+                const auto& link = dim.physics.links.data[j];
+                if (link.a == id || link.b == id) {
+                    constrained = true;
+                    break;
+                }
+            }
+            if (!constrained) tracks.push_back({body.pos, id});
+        }
+        if (simulate) physics_step(&dim, dt);
+    }
+    for (auto [start, id] : tracks) {
+        auto* dim = world_get_dimension(world, start.dimension);
+        for (int hop = 0; hop < portal_max_crossings; ++hop) {
+            auto* body = arena_get(&dim->physics.masses, id);
+            float fraction;
+            const auto* gate = body ? portal_first_crossing(dim, start, body->pos, &fraction) : nullptr;
+            if (!gate) break;
+            auto* next = world_get_dimension(world, gate->destination.center.dimension);
+            if (!next) break;
+            const auto map = [&](WorldPos p) {
+                return portal_map_position(*gate, p, dim->chunk_size_m, next->chunk_size_m);
+            };
+            const auto hit = worldpos_offset(
+                start, world_delta_meters(body->pos, start, dim->chunk_size_m) * fraction, dim->chunk_size_m);
+            PointMass mapped = *body;
+            mapped.pos = map(body->pos);
+            const auto velocity =
+                physics_mass_velocity(body, dim->chunk_size_m, dt / std::max(1u, dim->physics.substeps));
+            physics_set_mass_velocity(&mapped, portal_map_vector(*gate, velocity), next->chunk_size_m,
+                                      dt / std::max(1u, next->physics.substeps));
+            mapped.acceleration = portal_map_vector(*gate, body->acceleration);
+            mapped.touched_ground = false;
+            u32 new_id = id;
+            if (dim == next)
+                *body = mapped;
+            else {
+                new_id = physics_add_point_mass(&next->physics, mapped);
+                if (new_id == invalid_id) break;
+                arena_remove(&dim->physics.masses, id);
+            }
+            if (on_cross) on_cross(*gate, id, new_id, context);
+            start = map(hit);
+            start = worldpos_offset(start, world_delta_meters(mapped.pos, start, next->chunk_size_m) * .001f,
+                                    next->chunk_size_m);
+            dim = next;
+            id = new_id;
         }
     }
 }

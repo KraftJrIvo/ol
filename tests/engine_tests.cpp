@@ -2365,11 +2365,18 @@ bool run_visual_test() {
         }
     }
     for (const ol::MeshPaintSurfaceCache& surface : renderer.mesh_paint_surfaces) {
-        const ol::MeshInstance* mesh = ol::arena_get(&dim->meshes, surface.mesh_id);
-        if (mesh && std::strcmp(mesh->name, "box") == 0 && surface.width == 16 && surface.height == 16) {
-            paint_tracks_world_ppm = true;
-            break;
-        }
+        const auto* mesh = ol::arena_get(&dim->meshes,surface.mesh_id);
+        if (!mesh || std::strcmp(mesh->name,"box") != 0) continue;
+        // Both adjacent 16 ppm dabs now fall in one 8 ppm cell. Its texture
+        // contains the later dab and one transparent texel of padding around it.
+        const Vector3 local = ol::world_delta_meters(adjacent_paint.center,mesh->origin,dim->chunk_size_m);
+        const int x = int(std::floor(Vector3DotProduct(local,surface.tangent)*8)) - surface.grid_min_u;
+        const int y = int(std::floor(Vector3DotProduct(local,surface.bitangent)*8)) - surface.grid_min_v;
+        if (surface.width != 3 || surface.height != 3 || x != 1 || y != 1) continue;
+        Image image = LoadImageFromTexture(surface.texture);
+        const Color color = GetImageColor(image,x,y);
+        paint_tracks_world_ppm = ColorToInt(color) == ColorToInt(YELLOW) && GetImageColor(image,0,0).a == 0;
+        UnloadImage(image);
     }
 
     const ol::u32 sky_dim_id = ol::world_add_dimension(world.get(), "sky-only-lighting", 16.0f, 64.0f);
@@ -8565,6 +8572,7 @@ bool run_menu_visual_test() {
         return Vector2{pause_origin.x + x * pause_scale, pause_origin.y + y * pause_scale};
     };
     const bool probe_hit = ol::demo_pause_hit_test(pause_point(830.0f, 90.0f)).control == ol::pause_control_lighting_probe_levels;
+    const bool bob_hit = ol::demo_pause_hit_test(pause_point(165.0f, 481.0f)).control == ol::pause_control_head_bob;
     const bool enabled_hit = ol::demo_pause_hit_test(pause_point(692.0f, 561.0f)).control == ol::pause_control_lighting_enabled;
     const bool corner_hit = ol::demo_pause_hit_test(pause_point(967.0f, 561.0f)).control == ol::pause_control_lighting_corner_merge;
     const bool indirect_choice = ol::demo_pause_value_from_mouse(
@@ -8586,6 +8594,7 @@ bool run_menu_visual_test() {
                     expect_true(bright > 500, "Menu smoke image contains large readable text") &&
                     expect_true(color_swatch > 300, "Menu smoke image contains player color swatch") &&
                     expect_true(pause_exported, "Pause smoke image exported") &&
+                    expect_true(bob_hit, "Pause head bob toggle has its own hit target") &&
                     expect_true(pause_bright > 500, "Pause smoke image contains readable controls") &&
                     expect_true(pause_enabled_accent > 300, "Pause smoke image contains enabled toggles") &&
                     expect_true(probe_hit && enabled_hit && corner_hit, "Pause lighting controls have matching hit regions") &&
@@ -8634,7 +8643,7 @@ bool test_hills_house_block_contact_keeps_floor_support() {
 
 int run_portal_appearance_tests();
 int run_portal_session_lifecycle_tests();
-int run_portal_crossing_benchmark(bool smooth_turn, bool present);
+int run_portal_crossing_benchmark(bool smooth_turn, bool present, float lateral_offset);
 int run_structure_x_gameplay_tests();
 int run_linked_world_tests();
 
@@ -8646,12 +8655,15 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--portal-appearance") == 0) return run_portal_appearance_tests();
     if (argc >= 2 && std::strcmp(argv[1], "--portal-crossing-benchmark") == 0) {
         bool smooth_turn = false, present = true;
+        float lateral_offset = 0;
         for (int i = 2; i < argc; ++i) {
             if (std::strcmp(argv[i], "--smooth-turn") == 0) smooth_turn = true;
             else if (std::strcmp(argv[i], "--offscreen") == 0) present = false;
+            else if (std::strcmp(argv[i], "--left") == 0) lateral_offset = -.30f;
+            else if (std::strcmp(argv[i], "--right") == 0) lateral_offset = .30f;
             else return 1;
         }
-        return run_portal_crossing_benchmark(smooth_turn, present);
+        return run_portal_crossing_benchmark(smooth_turn, present, lateral_offset);
     }
     if (argc==2 && std::strcmp(argv[1],"--portcube-controls")==0) return run_portcube_control_test()?0:1;
     if (argc==2 && std::strcmp(argv[1],"--structure-puzzles")==0) return run_structure_puzzle_tests()?0:1;

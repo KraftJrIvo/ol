@@ -29,6 +29,7 @@ struct CameraView {
     float eye_height = 1.4f;
     float yaw = 0.0f;
     float pitch = 0.0f;
+    bool show_crosshair = true;
     bool has_lighting_chunk = false;
     ChunkCoord lighting_chunk{};
 };
@@ -241,6 +242,8 @@ struct RenderState : DimensionRenderResources {
     std::unordered_set<u32> exit_clip_enabled{};
     u32 debug_portal_native_views=0, debug_portal_cached_views=0;
     struct PortalRenderCache* portal_cache = nullptr;
+    WorldPos portal_arrival_center{};
+    u64 portal_arrival_instance = 0;
     u64 portal_transport_signature = 0;
     Shader portal_shader{};
     bool portal_shader_ready = false;
@@ -437,6 +440,7 @@ bool renderer_register_texture(RenderState* renderer, u32 id, const unsigned cha
 Texture2D renderer_texture(RenderState* renderer, u32 id);
 void renderer_init(RenderState* renderer);
 void renderer_prepare_portal_shaders(RenderState* renderer);
+void renderer_note_portal_arrival(RenderState* renderer, const Dimension* dim, WorldPos exit_center);
 void renderer_shutdown(RenderState* renderer);
 void renderer_change_scale(RenderState* renderer, int delta);
 bool renderer_toggle_pathtrace_comparison(RenderState* renderer);

@@ -1,26 +1,52 @@
 #include "demo/hub.h"
 #include "demo/demo.h"
-#include "demo/school_worlds.h"
-#include "resource_tree.h"
+#include "engine/assets.h"
 
 #include <cmath>
 #include <cstring>
+#include <iomanip>
+#include <vector>
+#include <sstream>
 
 namespace ol {
 namespace {
+constexpr Color brass{205, 160, 93, 255};
 struct Gate {
-    const char* label;
-    float angle;
-    Color accent;
-    PortalShape shape;
+    std::string destination, district, mounting;
+    int sign = 0;
+    float angle = 0, yaw = 0, depth = 0;
+    Color accent{};
+    PortalShape shape{};
+    Vector3 half{}, arrival{};
 };
-constexpr Color brass{205, 160, 93, 255}, moss{125, 179, 127, 255}, teal{103, 183, 187, 255};
-constexpr Gate gates[]{
-    {"Structure-X", 0, brass, PortalShape::flat}, {"Playground", -52, moss, PortalShape::flat},
-    {"Hills", -85, moss, PortalShape::sphere},    {"Cave", -118, moss, PortalShape::flat},
-    {"Flat 207", 46, teal, PortalShape::flat},    {"Dream Hub", 72, teal, PortalShape::flat},
-    {"The Well", 98, teal, PortalShape::sphere},  {"White Room", 124, teal, PortalShape::flat},
-    {"Isle", 150, teal, PortalShape::flat}};
+const std::vector<Gate>& gates() {
+    static const auto routes = [] {
+        std::vector<Gate> result;
+        const auto bytes = embedded_asset("hub/arrivals.olscene");
+        std::istringstream input(std::string(bytes.begin(),bytes.end()));
+        std::string line;
+        while (std::getline(input,line)) {
+            if (line.empty() || line.front() == '#') continue;
+            std::istringstream row(line);
+            Gate g;
+            std::string shape;
+            int red, green, blue;
+            if (!(row >> g.sign >> std::quoted(g.destination) >> g.district >> g.angle >> shape >>
+                  red >> green >> blue >> g.half.x >> g.half.y >> g.half.z >>
+                  g.arrival.x >> g.arrival.y >> g.arrival.z >> g.yaw >> g.mounting >> g.depth) ||
+                g.sign < 0 || g.sign >= 9 || (shape != "sphere" && shape != "door")) {
+                TraceLog(LOG_ERROR, "Invalid Hub route: %s", line.c_str());
+                continue;
+            }
+            g.accent = {u8(red),u8(green),u8(blue),255};
+            g.shape = shape == "sphere" ? PortalShape::sphere : PortalShape::flat;
+            result.push_back(std::move(g));
+        }
+        return result;
+    }();
+    return routes;
+}
+
 constexpr u32 first_sign = 900;
 constexpr u32 floor_material = 914, window_material = 915, valley_panorama = 916;
 constexpr float station_jamb = .18f;
@@ -199,11 +225,12 @@ void build_districts(const Station& hub) {
         shell.triangles[i] = shell.triangles[i + 2];
     shell.triangle_count -= 2;
     const auto wall_shell = add_shape(hub.dim, shell);
-    for (int gate = 1; gate <= 8; ++gate) {
-        const float angle = gates[gate].angle * DEG2RAD, yaw = -angle;
+    for (const Gate& gate : gates()) {
+        if (gate.district == "arcade") continue;
+        const float angle = gate.angle * DEG2RAD, yaw = -angle;
         const Vector3 anchor{14 * std::sin(angle), 0, -14 * std::cos(angle)};
         auto at = [&](float x, float y, float z) { return offset(anchor, yaw, {x, y, z}); };
-        if (gate <= 3) {
+        if (gate.district == "terraces") {
             for (int side : {-1, 1}) {
                 const float x = side * 2.48f;
                 hub.part("terrace footing", at(x, .10f, -1.7f), {1.36f, .20f, 2.42f}, yaw, basalt, true);
@@ -224,8 +251,8 @@ void build_districts(const Station& hub) {
                          window_material, false, hub.lettering);
                 hub.part("station window sill", at(x, .96f, .065f), {1.36f, .055f, .13f}, yaw, limestone);
             }
-            if (gates[gate].shape == PortalShape::flat) {
-                const float reveal = .72f + station_jamb;
+            if (gate.shape == PortalShape::flat) {
+                const float reveal = gate.half.x + station_jamb;
                 for (int side : {-1, 1})
                     hub.part("stone door reveal", at(side * (1.53f + reveal) * .5f, 1.65f, -.51f),
                              {1.53f - reveal, 3.30f, 1.02f}, yaw, limestone, true);
@@ -245,13 +272,8 @@ void build_districts(const Station& hub) {
 
 void register_hub_signs(RenderState* renderer) {
     auto add = [&](u32 id, const char* path) {
-        for (u32 i = 0; i < g_resource_nodes_count; ++i) {
-            const auto& entry = g_resource_nodes[i];
-            if (!entry.is_dir && std::strcmp(path, entry.path) == 0) {
-                renderer_register_texture(renderer, id, entry.data, static_cast<int>(*entry.len) - 1);
-                return;
-            }
-        }
+        const auto bytes = embedded_asset(path);
+        if (!bytes.empty()) renderer_register_texture(renderer,id,bytes.data(),static_cast<int>(bytes.size()));
     };
     for (u32 i = 0; i < std::size(signs); ++i) {
         char name[48];
@@ -263,7 +285,7 @@ void register_hub_signs(RenderState* renderer) {
     add(valley_panorama, "hub/valley.png");
 }
 
-void build_portal_hub(DemoApp* app, u32 playground_id, float hills_floor) {
+void build_portal_hub(DemoApp* app, float hills_floor) {
     const u32 id = app->hub_dimension;
     auto station = [&](u32 index) {
         auto* dim = world_get_dimension(&app->world, index);
@@ -278,47 +300,38 @@ void build_portal_hub(DemoApp* app, u32 playground_id, float hills_floor) {
     hub.dim->ambient = 0.66f;
     hub.part("concourse foundation", {0, -.40f, 0}, {42, .80f, 42}, 0, WHITE, true, floor_material, false,
              foundation_geometry(hub.dim));
-    for (int i = 0; i < 9; ++i) {
-        const Gate& gate = gates[i];
-        const float theta = gate.angle * DEG2RAD, yaw = -theta;
-        Vector3 half{1.35f, 1.55f, 1};
-        if (gate.shape == PortalShape::sphere) half = {1.52f, 1.52f, 1.52f};
-        else if (i == 0) half = {.78f, 1.32f, 1};
-        else if (i >= 4) half = {.72f, 1.25f, 1};
-        const Vector3 position{14 * std::sin(theta), half.y, -14 * std::cos(theta)};
-        gateway(hub, position, yaw, half, i, gate.accent, gate.shape, true);
-        const u32 other_id = i == 0   ? app->structure_dimensions[0]
-                             : i == 1 ? playground_id
-                             : i == 2 ? app->hills_dimension
-                             : i == 3 ? app->cave_dimension
-                                      : app->school_dimensions[i - 4];
-        const Station dest = station(other_id);
-        Vector3 arrival{};
-        float out_yaw = 0;
-        if (i == 0) {
-            arrival = {-1.20f, 1.32f, 0};
-            out_yaw = PI * .5f;
-        } else if (i == 1) {
-            arrival = {-5, 1.55f, 10};
-            out_yaw = PI;
-        } else if (i == 2) {
-            arrival = {4, hills_floor + 1.55f, 12.5f};
-            out_yaw = PI;
-        } else if (i == 3) {
-            arrival = {8, 1.55f, 31};
-            out_yaw = PI;
-        } else {
-            // Keep return gates away from the original TLW player markers and room entrances.
-            constexpr Vector3 entries[] = {{2.85f, 1.25f, -.85f},
-                                           {-.9f, 1.25f, 3.9f},
-                                           {2.0f, 1.55f, 1.1f},
-                                           {-4.8f, 1.25f, -.5f},
-                                           {1.8f, 1.25f, 4.4f}};
-            constexpr float outward[] = {-.15f, PI+.175f, 0, PI-.58f, PI};
-            arrival = entries[i - 4];
-            out_yaw = outward[i - 4];
+    for (const Gate& gate : gates()) {
+        u32 destination = invalid_id;
+        for (u32 slot = 0; slot < app->world.dimensions.count; ++slot)
+            if (app->world.dimensions.data[slot].name == gate.destination) {
+                destination = arena_id_at_slot(&app->world.dimensions,slot);
+                break;
+            }
+        if (destination == invalid_id) {
+            TraceLog(LOG_ERROR, "Missing Hub destination %s", gate.destination.c_str());
+            continue;
         }
-        gateway(dest, arrival, out_yaw, half, 9, gate.accent, gate.shape, false);
+        const float theta = gate.angle * DEG2RAD, yaw = -theta;
+        const Vector3 half = gate.half;
+        const Vector3 position{14 * std::sin(theta), half.y, -14 * std::cos(theta)};
+        gateway(hub, position, yaw, half, gate.sign, gate.accent, gate.shape, true);
+        const Station dest = station(destination);
+        Vector3 arrival = gate.arrival;
+        const float out_yaw = gate.yaw * DEG2RAD;
+        if (gate.mounting == "terrain") arrival.y += hills_floor;
+        if (gate.depth > 0) {
+            const auto center = make_world_pos(destination,arrival,dest.dim->chunk_size_m);
+            const bool along_x = std::abs(std::sin(out_yaw)) > .5f;
+            const Vector3 cut = along_x ? Vector3{gate.depth,half.y,half.x} : Vector3{half.x,half.y,gate.depth};
+            dimension_cut_wall(dest.dim,center,cut);
+            if (gate.mounting == "wall") {
+                const auto plaque = [&](float depth) { return offset(arrival,out_yaw,{half.x+.34f,.20f,depth}); };
+                dest.part("station plaque",plaque(.015f),{.56f,.22f,.03f},out_yaw,{60,72,71,255});
+                dest.part(signs[9],plaque(.033f),{.52f,.12f,1},out_yaw,WHITE,false,first_sign+9,true);
+            }
+        } else if (gate.mounting != "existing") {
+            gateway(dest,arrival,out_yaw,half,9,gate.accent,gate.shape,false);
+        }
         const auto a = frame(hub, position, yaw, half), b = frame(dest, arrival, out_yaw, half);
         dimension_add_portal(hub.dim, {gate.shape, a, b, true});
         dimension_add_portal(dest.dim, {gate.shape, b, a, true});

@@ -9,9 +9,8 @@ using namespace ol;
 
 static Image capture(RenderState *renderer, World *world, Dimension *dim,
                      WorldPos eye, Vector3 direction, u32 player,
-                     int frames = 16) {
+                     int frames = 16, float height = 1.45f) {
   // Keep the same upright eye/feet convention as the first-person controller.
-  const float height = 1.45f;
   const CameraView view = {
       worldpos_offset(eye, {0, -height, 0}, dim->chunk_size_m), height,
       std::atan2(direction.x, -direction.z),
@@ -21,6 +20,54 @@ static Image capture(RenderState *renderer, World *world, Dimension *dim,
   Image image = LoadImageFromTexture(renderer->target.texture);
   ImageFlipVertical(&image);
   return image;
+}
+
+static bool paint_visible(DemoApp& app, const Portal& corridor) {
+  // The second view looks down through a real recessed door onto the
+  // receiving floor. Use the ordinary player brush and both lighting modes.
+  bool ok = true;
+  auto* hub = world_get_dimension(&app.world,app.hub_dimension);
+  const bool lighting = app.renderer.lighting.enabled;
+  for (bool through : {false,true}) {
+    const WorldPos eye = through ? worldpos_offset(corridor.source.center,{0,0,.35f},hub->chunk_size_m)
+                                 : make_world_pos(app.hub_dimension,{1,1.4f,2.5f},hub->chunk_size_m);
+    const float pitch = through ? -.75f : -1.15f;
+    const auto direction = forward_from_angles(0,pitch);
+    auto* receiver = world_get_dimension(&app.world,through ? corridor.destination.center.dimension : app.hub_dimension);
+    for (bool lit : {false,true}) {
+      app.renderer.lighting.enabled = lit;
+      auto before = capture(&app.renderer,&app.world,hub,eye,direction,app.local_player_id,8);
+      CameraView brush{eye,0,0,pitch};
+      for (int y=-3; y<=3; ++y) {
+        app.last_drag_pixel_valid = false;
+        for (int x=-4; x<=4; ++x) {
+          brush.yaw = x*.035f;
+          brush.pitch = pitch+y*.025f;
+          demo_paint_at_view(&app,brush,{10,250,20,255});
+        }
+      }
+      auto after = capture(&app.renderer,&app.world,hub,eye,direction,app.local_player_id,8);
+      int changed = 0;
+      for(int y=before.height/3;y<2*before.height/3;++y)
+        for(int x=before.width/3;x<2*before.width/3;++x) {
+          const Color a=GetImageColor(before,x,y), b=GetImageColor(after,x,y);
+          if(int(b.g)-std::max(b.r,b.b)>int(a.g)-std::max(a.r,a.b)+12) ++changed;
+        }
+      std::printf("PAINT_VIEW %s lighting=%d marks=%zu green_pixels=%d\n",through?"through":"local",
+                  int(lit),receiver->painted_pixels.size(),changed);
+      ok &= receiver->painted_pixels.size()>5 && changed>=12;
+      ExportImage(after,TextFormat("test-output/paint-%s-%s.png",through?"through":"local",lit?"lit":"unlit"));
+      UnloadImage(before);
+      UnloadImage(after);
+      for(int y=-3;y<=3;++y) for(int x=-4;x<=4;++x) {
+        brush.yaw=x*.035f; brush.pitch=pitch+y*.025f;
+        demo_erase_at_view(&app,brush);
+      }
+      ok &= receiver->painted_pixels.empty();
+    }
+  }
+  app.renderer.lighting.enabled = lighting;
+  return ok;
 }
 
 int run_portal_appearance_tests() {
@@ -153,6 +200,38 @@ int run_portal_appearance_tests() {
   };
   ok &= check_grid({2.85f,1.45f,.1f}, {}) && check_grid({2.85f,1.45f,-.85f}, {}) &&
         check_grid({22.4f,1.45f,-50.4f}, {1,0,-4});
+  auto *tunnel = world_get_dimension(&app->world,app->structure_dimensions[1]);
+  ok &= structure_x_activate(app.get(),1,"button_for_space_cut/button");
+  for (bool lit : {true,false}) {
+    app->renderer.lighting.enabled=lit;
+    const auto tunnel_frame=[&](float height,int frames) {
+      const Vector3 eye{3,height,2};
+      const auto origin=make_world_pos(app->structure_dimensions[1],eye,tunnel->chunk_size_m);
+      const Vector3 sight=Vector3Normalize(Vector3{0,.58f,2}-eye);
+      return capture(&app->renderer,&app->world,tunnel,origin,sight,invalid_id,frames,height);
+    };
+    auto crouch=tunnel_frame(.82f,8);
+    auto standing=tunnel_frame(1.48f,6);
+    for (float height : {.82f,1.48f}) {
+      auto current=tunnel_frame(height,1);
+      const auto& reference=height<1.f ? crouch : standing;
+      long total=0;
+      int count=0;
+      for (int y=current.height*2/5;y<current.height*3/5;++y)
+        for (int x=current.width*2/5;x<current.width*3/5;++x) {
+          const auto a=GetImageColor(current,x,y), b=GetImageColor(reference,x,y);
+          total+=std::abs(a.r-b.r)+std::abs(a.g-b.g)+std::abs(a.b-b.b);
+          count+=3;
+        }
+      const double mean=double(total)/count;
+      std::printf("001 tunnel return, lighting %d, eye %.2f m, mean channel error %.3f\n",lit,height,mean);
+      ok &= mean<3;
+      UnloadImage(current);
+    }
+    UnloadImage(crouch);
+    UnloadImage(standing);
+  }
+  ok &= paint_visible(*app,hub->portals.front());
   renderer_shutdown(&app->renderer);
   structure_x_shutdown_audio();
   CloseWindow();

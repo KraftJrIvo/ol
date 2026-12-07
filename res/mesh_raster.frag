@@ -15,6 +15,7 @@ uniform vec3 fogColor;
 void main() {
     if (beforeExit(gl_FragCoord.z)) discard;
     vec4 material = texture(texture0, fragTexCoord);
+    if (premultiplied != 0 && (any(lessThan(fragTexCoord,vec2(0))) || any(greaterThanEqual(fragTexCoord,vec2(1))))) discard;
     if (material.a < (premultiplied != 0 ? 0.001 : 0.5)) discard;
     if (premultiplied != 0 && material.a > 0.0) material.rgb /= material.a;
     material *= fragColor;

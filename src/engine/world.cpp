@@ -15,8 +15,16 @@ static void copy_name(char* dst, size_t dst_size, const char* src) {
     std::snprintf(dst, dst_size, "%s", src ? src : "");
 }
 
-void world_init(World* world) {
+void world_init(World* world, u32 first_dimension_id) {
     arena_clear(&world->dimensions);
+    // A session can load a subset of a world catalogue. Preserve the
+    // catalogue IDs used by saved objects and network peers without loading
+    // the omitted dimensions' geometry, colliders or renderer resources.
+    auto& dims = world->dimensions;
+    dims.next_id = std::min(first_dimension_id, max_dimensions);
+    dims.slot_of_id.resize(dims.next_id, invalid_id);
+    dims.id_of_slot.resize(dims.next_id, invalid_id);
+    dims.free_ids.resize(dims.next_id, invalid_id);
 }
 
 u32 world_add_dimension(World* world, const char* name, float chunk_size_m, float meter_size_px) {
@@ -32,6 +40,7 @@ u32 world_add_dimension(World* world, const char* name, float chunk_size_m, floa
     arena_clear(&dim->players);
     dim->painted_pixels.clear();
     dim->portals.clear();
+    dim->geometry_overrides.clear();
     dim->portal_meshes_immutable = false;
     dim->punctual_lights.clear();
     dim->static_triangles.clear();
@@ -112,6 +121,11 @@ u32 dimension_add_geometry(Dimension* dim, const MeshGeometry& geometry) {
 u32 dimension_add_mesh(Dimension* dim, MeshInstance mesh) {
     if (dim->meshes.count >= max_meshes) return invalid_id;
     canonicalize(&mesh.origin, dim->chunk_size_m);
+    for (const auto& patch : dim->geometry_overrides) {
+        if (mesh.geometry == patch.original && chunk_equal(mesh.origin.chunk, patch.origin.chunk) &&
+            Vector3Equals(mesh.origin.local, patch.origin.local) && std::memcmp(&mesh.se3, &patch.transform, sizeof(Matrix)) == 0)
+            mesh.geometry = patch.replacement;
+    }
     const u32 chunk_id = dimension_get_or_add_chunk(dim, mesh.origin.chunk);
     Chunk* chunk = arena_get(&dim->chunks, chunk_id);
     if (!chunk) return invalid_id;
@@ -133,6 +147,25 @@ u32 dimension_add_sprite(Dimension* dim, SpriteInstance sprite) {
     return id;
 }
 
+bool dimension_remove_sprite(Dimension* dim,u32 id) {
+    const auto* sprite=dim?arena_get(&dim->sprites,id):nullptr;
+    if(!sprite)return false;
+    auto remove=[&](u32 chunk_id) {
+        auto* chunk=arena_get(&dim->chunks,chunk_id);
+        if(!chunk || !chunk_remove_ref(chunk->sprites.data(),&chunk->sprite_count,id))return false;
+        chunk->sprites.resize(chunk->sprite_count);
+        if(!chunk->sprite_count && !chunk->mesh_count) {
+            dim->chunk_lookup.erase(chunk->coord);arena_remove(&dim->chunks,chunk_id);
+        }
+        return true;
+    };
+    if(!remove(dimension_find_chunk(dim,sprite->origin.chunk))) {
+        for(u32 slot=0;slot<dim->chunks.count;++slot)
+            if(remove(arena_id_at_slot(&dim->chunks,slot)))break;
+    }
+    arena_remove(&dim->sprites,id);
+    return true;
+}
 bool dimension_paint_pixel(Dimension* dim, PaintedPixel pixel) {
     if (!dim) return false;
     canonicalize(&pixel.center, dim->chunk_size_m);
@@ -304,6 +337,25 @@ MeshGeometry make_box_geometry(const char* name, Vector3 size) {
     return g;
 }
 
+MeshGeometry make_sphere_geometry() {
+    MeshGeometry g{};
+    int rings = 5, sides = 12;
+    for (int j = 0; j <= rings; ++j)
+        for (int i = 0; i < sides; ++i) {
+            const float a = PI * j / rings, b = 2 * PI * i / sides;
+            g.vertices[g.vertex_count++] = {.5f * std::sin(a) * std::cos(b), .5f * std::cos(a),
+                                            .5f * std::sin(a) * std::sin(b)};
+        }
+    for (int j = 0; j < rings; ++j)
+        for (int i = 0; i < sides; ++i) {
+            const u16 a = j * sides + i, b = j * sides + (i + 1) % sides, c = a + sides, d = b + sides;
+            if (j > 0)
+                g.triangles[g.triangle_count++] = {a, b, c};
+            if (j + 1 < rings)
+                g.triangles[g.triangle_count++] = {c, b, d};
+        }
+    return g;
+}
 MeshGeometry make_wedge_geometry(const char* name, Vector3 size) {
     MeshGeometry g{};
     copy_name(g.name, sizeof(g.name), name);

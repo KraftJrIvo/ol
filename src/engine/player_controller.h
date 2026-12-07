@@ -33,6 +33,8 @@ struct PlayerControllerInput {
 
 void player_sync_masses_to_pose(Dimension* dim, PlayerEntity* player, WorldPos feet_pos);
 bool player_can_use_height(const Dimension* dim, const PlayerEntity* player, WorldPos feet_pos, float height);
+// Select the nearest clear standing position supported by world collision.
+bool player_find_spawn(const Dimension* dim, const PlayerEntity* player, WorldPos requested, WorldPos* found);
 void player_controller_step(Dimension* dim, PlayerEntity* player, const PlayerControllerInput& input, float dt);
 
 } // namespace ol

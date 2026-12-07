@@ -68,6 +68,56 @@ void walk_gate(DemoApp* app, const Portal& gate) {
     std::printf("  %s walked both ways\n", label.c_str());
 }
 
+void portal_paint(DemoApp* app, const Portal& gate) {
+    const u32 from=gate.source.center.dimension, to=gate.destination.center.dimension;
+    const CameraView view{worldpos_offset(gate.source.center,{0,0,.6f},16),0,0,-.32f};
+    const auto hit=demo_interaction_ray(app,view.anchor,forward_from_angles(view.yaw,view.pitch),10);
+    check(hit.hit && hit.crossings==1 && hit.origin.dimension==to && id_valid(hit.mesh_id),
+          "aperture ray selects a real triangle in the receiving corridor");
+    auto* source=world_get_dimension(&app->world,from);
+    auto* dest=world_get_dimension(&app->world,to);
+    check(demo_paint_at_view(app,view,RED) && dest->painted_pixels.size()==1 && source->painted_pixels.empty(),
+          "paint through a wall-mounted doorway belongs to its receiving dimension");
+    check(dest->painted_pixels.front().mesh_id==hit.mesh_id && demo_erase_at_view(app,view) && dest->painted_pixels.empty(),
+          "erase through the same opening targets the visible mark");
+    const CameraView paving{make_world_pos(from,{1.25f,1.4f,2.5f},16),0,0,-1.2f};
+    check(demo_paint_at_view(app,paving,BLUE) && source->painted_pixels.size()==1 && demo_erase_at_view(app,paving),
+          "ordinary Hub paving remains editable");
+}
+void portal_button(DemoApp* app) {
+    const int receiver = 0;
+    auto& state = app->structure_x;
+    auto* source = current(app);
+    const auto from = app->dimension_id, to = app->structure_dimensions[receiver];
+    auto* dest = world_get_dimension(&app->world,to);
+    const auto& refs = state.rooms[receiver].meshes;
+    const auto it = std::find_if(refs.begin(), refs.end(), [](const auto& ref) {
+        return ref.path == "port_cube/cube/seg2/btn_arrow2/button";
+    });
+    check(it!=refs.end(),"cube units button exists");
+    const auto* button = arena_get(&dest->meshes,it->mesh);
+    const auto cube = state.cube_position;
+    const Vector3 remote_eye{cube.x,player_stand_eye_m,cube.z+1.28f};
+    const Vector3 direction = safe_norm(meters(button->origin)-remote_eye);
+    const Vector3 origin{0,player_stand_eye_m,0};
+    Portal gate{};
+    // With opposing face normals the two ray frames differ only by translation.
+    gate.source = {make_world_pos(from,origin+direction*.24f,16),MatrixIdentity()};
+    gate.destination = {make_world_pos(to,remote_eye+direction*.24f,16),MatrixRotateY(PI)};
+    const auto gate_id = dimension_add_portal(source,gate);
+    check(demo_travel_to(app,from,{0,0,0},std::atan2(direction.x,-direction.z),std::asin(direction.y)),
+          "stand in front of the button's test doorway");
+    app->frame_input.mouse_left_down=false;
+    step(app,1);
+    app->frame_input.mouse_left_down=true;
+    step(app,1);
+    check(state.cube_code==1 && app->dimension_id==from && structure_x_uses_pointer(app),
+          "real Hub-side click turns the receiving PortCube dial");
+    app->frame_input.mouse_left_down=false;
+    step(app,1);
+    state.cube_code=0;
+    source->portals[gate_id].enabled=false;
+}
 void portcube_routes(DemoApp* app) {
     constexpr int codes[]{0, 1, 2, 3, 10, 900};
     auto& state = app->structure_x;
@@ -108,9 +158,13 @@ void roundtrip(DemoApp* app) {
     const WorldPos before = feet(app);
     app->structure_x.cube_code = 3;
     ++app->structure_x.revision;
+    check(app->profile.head_bob,"head bob defaults on");
+    app->profile.head_bob = false;
     demo_record_world_state(app);
     demo_save_profile(app);
+    app->profile.head_bob = true;
     demo_load_profile(app);
+    check(!app->profile.head_bob,"head bob opt-out survives profile reload");
     demo_generate_world(app);
     check(app->dimension_id == before.dimension &&
               Vector3Length(world_delta_meters(before, feet(app), 16)) < .001f,
@@ -208,10 +262,29 @@ void shared_progress(DemoApp* app) {
     net.structure_actions.push_back({103, 5, action});
     demo_update_network_state(app);
     check(state.puzzle_cells[0] == before, "out-of-world board request ignored");
-    net.remote_players[0].dimension_id = app->structure_dimensions[5];
+    auto& peer = net.remote_players[0];
+    peer.dimension_id = app->structure_dimensions[5];
+    net.structure_actions.push_back({103, 5, action});
+    demo_update_network_state(app);
+    check(state.puzzle_cells[0] == before, "out-of-reach board request ignored in same room");
+    auto* board_room = world_get_dimension(&app->world, peer.dimension_id);
+    const auto* symbol = arena_get(&board_room->meshes,state.puzzle_symbol_meshes[0][cell]);
+    check(symbol != nullptr, "authored board symbol is present");
+    const auto pose = worldpos_offset(symbol->origin,{0,-player_stand_eye_m,-.85f},board_room->chunk_size_m);
+    peer.chunk = pose.chunk;
+    peer.local = pose.local;
+    peer.yaw = PI;
+    peer.pitch = 0;
     net.structure_actions.push_back({103, 5, action});
     demo_update_network_state(app);
     const auto after = state.puzzle_cells[0];
+    if (after == before) {
+        auto* actor = &board_room->players.data[0];
+        const auto eye = meters(player_eye_pos(board_room,actor));
+        const auto where = meters(symbol->origin);
+        const auto hit = demo_interaction_ray(app,player_eye_pos(board_room,actor),forward_from_angles(actor->yaw,actor->pitch),2.08f,actor);
+        std::fprintf(stderr, "board cell=%d symbol=%u hit=%u dist=%f actor=(%.3f %.3f %.3f) target=(%.3f %.3f %.3f) valid=%d\n",cell,state.puzzle_symbol_meshes[0][cell],hit.mesh_id,hit.distance,eye.x,eye.y,eye.z,where.x,where.y,where.z,structure_puzzle_validate_target(app,5,action,hit));
+    }
     check(after != before && state.puzzle_history[0].size() == 1, "host applies a peer's legal board move");
     net.structure_actions.push_back({103, 5, action});
     demo_update_network_state(app);
@@ -227,10 +300,10 @@ void shared_progress(DemoApp* app) {
     check(state.puzzle_cells[0] == after, "new guest receives shared board");
     state.inventory = true;
     state.inventory_selection = 4;
-    state.active_puzzle = 3;
+    state.puzzle_cursor = 3;
     net.received_structure_state = snapshot;
     demo_update_network_state(app);
-    check(state.inventory && state.inventory_selection == 4 && state.active_puzzle == 3,
+    check(state.inventory && state.inventory_selection == 4 && state.puzzle_cursor == 3,
           "local menus survive host update");
 }
 
@@ -321,18 +394,29 @@ void choose_worlds(DemoApp* app) {
     demo_select_world(app, "school-isle");
     check(demo_prepare_host_session(app), "select direct School entry");
     demo_generate_world(app);
-    check(app->dimension_id == app->school_dimensions[4] && app->profile.session_count == 2,
-          "explicit direct School entry in same session");
-    check(world_get_dimension(&app->world, app->hub_dimension)->painted_pixels.size() == 1,
-          "linked-world paint survived direct entry");
-    check(demo_travel_to(app, app->structure_dimensions[2], {.875f, 0, -.5f}, .1f, .2f),
-          "travel after direct entry");
+    check(app->dimension_id == app->school_dimensions[4] && app->profile.session_count == 3 &&
+          app->hub_dimension == invalid_id && app->world.dimensions.count == 5,
+          "direct School session loads only School areas");
+    for (u32 i=0; i<app->world.dimensions.count; ++i)
+        for (const auto& gate : app->world.dimensions.data[i].portals)
+            check(gate.destination.center.dimension >= 10, "School only has its own connections");
+    check(demo_travel_to(app, app->school_dimensions[2], {.875f, .01f, -.5f}, .1f, .2f), "travel inside School");
     demo_record_world_state(app);
     demo_save_profile(app);
     demo_load_profile(app);
     demo_generate_world(app);
-    check(app->dimension_id == app->structure_dimensions[2] && std::fabs(feet(app).local.x - .875f) < .001f,
-          "regular resume after direct launch restores exact last location");
+    check(app->dimension_id == app->school_dimensions[2] && std::fabs(feet(app).local.x - .875f) < .001f,
+          "standalone resume restores exact position with stable dimension IDs");
+    demo_select_world(app, "Structure-X");
+    check(demo_prepare_host_session(app), "start direct Structure-X session");
+    demo_generate_world(app);
+    check(app->dimension_id == 4 && app->world.dimensions.count == 6 && app->hub_dimension == invalid_id &&
+          current(app)->portals.empty(), "direct Structure-X has its original closed starting corridor");
+    std::snprintf(app->session_name, sizeof(app->session_name), "legacy-hub");
+    std::snprintf(app->world_name, sizeof(app->world_name), "hub");
+    demo_generate_world(app);
+    check(world_get_dimension(&app->world,app->hub_dimension)->painted_pixels.size() == 1,
+          "Hub session and paint survive direct sessions");
     std::snprintf(app->session_name, sizeof(app->session_name), "legacy");
     std::snprintf(app->world_name, sizeof(app->world_name), "cave");
     demo_generate_world(app);
@@ -359,6 +443,7 @@ int run_linked_world_tests() {
         demo_generate_world(app.get());
         check(app->linked_worlds && current(app.get())->portals.size() == 9, "nine hub gates");
         const auto portals = current(app.get())->portals;
+        portal_paint(app.get(),portals.front());
         for (const auto& gate : portals) {
             try {
                 for (Vector3 axis : {Vector3{1,0,0}, Vector3{0,1,0}, Vector3{0,0,1}}) {
@@ -371,6 +456,7 @@ int run_linked_world_tests() {
                 result = 1;
             }
         }
+        portal_button(app.get());
         portcube_routes(app.get());
         roundtrip(app.get());
         remote_restore(app.get());

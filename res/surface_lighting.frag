@@ -84,6 +84,7 @@ uniform vec3 MATERIAL_EMISSION;
 uniform float MATERIAL_REFLECTIVITY;
 uniform vec3 CAMERA_POSITION;
 uniform float AMBIENT;
+uniform float diffuseFill;
 uniform float LIGHTING_WEIGHT;
 uniform float TEMPORAL_BLEND;
 uniform int DYNAMIC_SHADOW_ONLY;
@@ -114,7 +115,7 @@ float hash13(vec3 p) {
 }
 
 vec3 environmentRadiance(vec3 direction) {
-    if (SKY_TEXTURE_ID >= 32) return 0.55 * pow(contentAlbedo(SKY_TEXTURE_ID, contentSkyUV(direction)), vec3(2.2));
+    if (SKY_TEXTURE_ID >= 32) return contentSkyLight(SKY_TEXTURE_ID, direction, SKY_BOTTOM_RADIANCE, SKY_TOP_RADIANCE);
     if (direction.y<=0.0) return vec3(0.0);
     float height=sqrt(clamp(direction.y,0.0,1.0));
     return mix(SKY_BOTTOM_RADIANCE,SKY_TOP_RADIANCE,height);
@@ -497,7 +498,7 @@ vec3 sampleSky(vec3 position, vec3 normal) {
 
 vec3 directIrradiance(vec3 position, vec3 normal) {
     float potential;
-    return localPunctual(position,normal,false,potential)+sampleFiniteEmitters(position,normal)+sampleSky(position,normal)+portalIrradiance(position,normal);
+    return vec3(diffuseFill)+localPunctual(position,normal,false,potential)+sampleFiniteEmitters(position,normal)+sampleSky(position,normal)+portalIrradiance(position,normal);
 }
 
 vec3 indirectIrradiance(vec3 position, vec3 normal) {
@@ -618,7 +619,7 @@ void main() {
     if (SEPARATE_ALBEDO == 0 && baseSample.a < 0.5) { finalColor = vec4(0); return; }
     vec3 base=pow(max(baseSample.rgb*MATERIAL_TINT.rgb,vec3(0.0)),vec3(2.2));
     if (SEPARATE_ALBEDO != 0) base=vec3(1.0);
-    if (HAS_PAINT!=0) {
+    if (HAS_PAINT!=0 && SEPARATE_ALBEDO==0) {
         vec2 paintGrid=vec2(dot(local,PAINT_TANGENT),dot(local,PAINT_BITANGENT))*PIXELS_PER_METER;
         vec2 paintUv=(paintGrid-PAINT_GRID_MIN)/PAINT_GRID_SIZE;
         ivec2 paintSize=textureSize(texture2,0);

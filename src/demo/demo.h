@@ -97,6 +97,7 @@ struct DemoProfile {
     RadianceCascadeSettings lighting{};
     bool fullscreen = false;
     bool show_fps = false;
+    bool head_bob = true;
     u32 session_count = 0;
     std::array<SavedSessionState, max_saved_sessions> sessions{};
 };
@@ -184,6 +185,7 @@ struct DemoApp {
     WorldPos last_drag_pixel_center{};
     Vector3 last_drag_pixel_normal{};
     u32 last_drag_sprite_id = invalid_id;
+    u32 last_drag_mesh_id = invalid_id;
     i32 last_drag_sprite_x = 0;
     i32 last_drag_sprite_y = 0;
     u64 input_frame = 0;
@@ -209,6 +211,8 @@ struct DemoApp {
 };
 
 bool demo_travel_to(DemoApp* app, u32 dimension_id, Vector3 feet, float yaw, float pitch);
+bool demo_respawn_player(DemoApp* app);
+float demo_camera_eye_height(const DemoApp* app, const PlayerEntity* player);
 void demo_fixed_step(DemoApp* app, float dt);
 void demo_record_world_state(DemoApp* app);
 void demo_load_profile(DemoApp* app);
@@ -222,6 +226,22 @@ bool demo_prepare_host_session(DemoApp* app);
 void demo_generate_world(DemoApp* app);
 void demo_update_landscape_streaming(DemoApp* app, Dimension* dim, const PlayerEntity* player);
 void demo_draw_menu(DemoApp* app);
+struct InteractionRay {
+    WorldPos origin{};
+    Vector3 direction{}, point{}, mesh_origin{};
+    Vector3 normal{0, 1, 0};
+    float distance = 0;
+    float source_distance = 0;
+    float first_segment_distance = 0;
+    int crossings = 0;
+    bool hit = false;
+    u32 mesh_id = invalid_id, sprite_id = invalid_id;
+    i32 sprite_pixel_x = 0, sprite_pixel_y = 0;
+};
+using InteractionMeshFilter = bool (*)(const MeshInstance&, void*);
+InteractionRay demo_interaction_ray(DemoApp* app, WorldPos origin, Vector3 direction, float reach,
+                                    const PlayerEntity* observer = nullptr,
+                                    InteractionMeshFilter include = nullptr, void* filter_data = nullptr);
 bool demo_paint_at_view(DemoApp* app, const CameraView& view, Color color);
 bool demo_erase_at_view(DemoApp* app, const CameraView& view);
 bool demo_update_and_draw(DemoApp* app);

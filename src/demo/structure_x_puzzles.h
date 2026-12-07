@@ -1,25 +1,25 @@
 #pragma once
-#include "engine/math.h"
-#include <vector>
+#include "engine/scene_boards.h"
 #include <string>
+#include <vector>
 
 namespace ol {
 struct DemoApp;
 struct Dimension;
 struct RenderState;
-void register_puzzle_textures(RenderState* renderer);
+struct InteractionRay;
 struct StructureXState;
 
-struct PuzzleMove {
-    int rule, x, y;
-    std::vector<int> result;
-};
+using PuzzleMove = BoardMove;
 bool structure_puzzle_apply_remote(DemoApp* app, int level, const std::string& action);
+int structure_x_puzzle_level();
+size_t structure_x_puzzle_cell_count(size_t board);
 void structure_x_puzzles_init(StructureXState* state);
 std::vector<PuzzleMove> structure_x_puzzle_moves(const StructureXState& state, int board, int cell);
 bool structure_x_puzzle_apply(StructureXState* state, int board, int cell, int choice);
 bool structure_x_puzzle_undo(StructureXState* state, int board, bool redo);
 void structure_x_puzzles_build(DemoApp* app, Dimension* dim);
-void structure_x_puzzles_update(DemoApp* app, Dimension* dim, Vector3 eye, Vector3 forward, float dt);
-void structure_x_puzzles_draw(DemoApp* app);
+void structure_x_puzzles_update(DemoApp* app, Dimension* dim, const InteractionRay& hit, bool use);
+bool structure_puzzle_validate_target(DemoApp* app, int level, const std::string& action,
+                                      const InteractionRay& ray);
 } // namespace ol

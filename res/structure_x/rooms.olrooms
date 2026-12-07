@@ -1,0 +1,36 @@
+OLROOMS 1
+room lvl0 "Starting corridor" 0 0 0
+audio default "" 1
+default sky 1
+sky sky 180 181 182 183 184 185 186
+room test0 "Test chamber" 3 0 -3
+audio default "" 1
+indicator button_for_space_cut/LED1/LED cuts 241 0 255
+indicator button_for_space_cut/LED2/LED cuts 241 0 255
+indicator combiner/button_panel/button_open/LED/LED opened 32 255 0
+indicator combiner/button_panel/button_create/LED/LED created 32 255 0
+default cuts 0
+default displays 1
+default created 0
+default opened 0
+default display 0
+gate 0 cuts -
+gate 1 cuts -
+gate 2 cuts -
+gate 3 cuts -
+gate 4 created opened
+visibility portal1 created !opened
+display combiner/7seg0 display displays 100
+display combiner/7seg1 display displays 10
+display combiner/7seg2 display displays 1
+room yn0 "Apartment" 0 0 0
+audio default "" 1
+zone steps_carpet/collision carpet 2.0 1.0 1.5
+room liminal0 "Liminal space" 0 0 0
+audio default "amb_calm_sea" 0.02
+zone steps_water/collision shallow_water 3.375 1.0 4.75
+water water water_outline
+room neu "Recursive portals" 0 0 0
+audio default "" 1
+room fs0 "Symbol puzzles" 0 0 0
+audio default "" 1

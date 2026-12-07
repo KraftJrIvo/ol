@@ -1,8 +1,13 @@
 #include "demo/structure_x.h"
 #include "demo/demo.h"
 #include "demo/structure_x_puzzles.h"
+#include "engine/audio_bank.h"
 #include "engine/portal.h"
-#include "resource_tree.h"
+#include "engine/scene_controls.h"
+#include "engine/scene_animation.h"
+#include "engine/scene_props.h"
+#include "engine/scene_rooms.h"
+#include "engine/assets.h"
 #include "rlgl.h"
 
 #include <algorithm>
@@ -10,6 +15,7 @@
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <span>
 #include <sstream>
 #include <string_view>
 
@@ -17,23 +23,99 @@ namespace ol {
 namespace {
 
 void sync_room(DemoApp *app, int level);
+void update_items(DemoApp* app, Dimension* dim, int level, float dt);
 void install_warp(DemoApp *app);
-constexpr const char *tags[] = {"lvl0", "test0", "yn0", "liminal0", "neu", "fs0"};
-constexpr const char *names[] = {"Starting corridor", "Test chamber",      "Apartment",
-                                 "Liminal space",     "Recursive portals", "Symbol puzzles"};
-constexpr int codes[] = {0, 1, 2, 3, 10, 900};
-constexpr Vector3 destinations[] = {{0, 1.15f, 33}, {3, 1.15f, -3}, {0, 1.15f, 0},
-                                    {0, 1.15f, 0},  {0, 1.15f, 0},  {0, 1.15f, 0}};
-constexpr const char *item_paths[] = {"good", "evil", "ball1", "ball2", "ball3", "cube"};
-constexpr int item_sources[] = {0, 0, 1, 1, 1, 1};
-constexpr Color item_colors[] = {WHITE, WHITE, WHITE, {105, 101, 255, 255}, {0, 255, 16, 255}, WHITE};
-
-const ResourceNode *resource(const std::string &name) {
-    const std::string path = "structure_x/" + name;
-    for (unsigned i = 0; i < g_resource_nodes_count; ++i)
-        if (g_resource_nodes[i].data && path == g_resource_nodes[i].path)
-            return &g_resource_nodes[i];
-    return nullptr;
+std::span<const unsigned char> resource(const std::string& name) {
+    return embedded_asset("structure_x/" + name);
+}
+const std::vector<SceneRoomInfo>& rooms() {
+    static const auto info = [] {
+        std::istringstream input{std::string(structure_x_resource_bytes("rooms.olrooms"))};
+        return read_scene_rooms(input);
+    }();
+    return info;
+}
+std::array<SceneChannel, 7> channels_for(StructureXState& s) {
+    return {{{"sky", &s.sky},
+             {"display", &s.display_code},
+             {"code", &s.cube_code},
+             {"cuts", nullptr, &s.tunnel_open},
+             {"displays", nullptr, &s.displays_enabled},
+             {"created", nullptr, &s.portal_created},
+             {"opened", nullptr, &s.portal_open}}};
+}
+const std::vector<SceneClip>& motion() {
+    static const auto clips=[] {
+        std::vector<SceneClip> result;
+        std::istringstream stream{std::string(structure_x_resource_bytes("motion.olanim"))};
+        if (!read_scene_clips(stream,result)) TraceLog(LOG_ERROR,"Invalid scene animation asset");
+        return result;
+    }();
+    return clips;
+}
+struct TransportDevice {
+    int scene = -1;
+    std::string root;
+    Vector3 collider_half{};
+    float rest_height = 0, portal_height = 0;
+    const SceneClip* clip=nullptr;
+    const SampledCurve* lift=nullptr;
+    std::array<std::array<const SampledCurve*,7>,10> digits{};
+    float create=0,open=0,transfer=0,land=0;
+    std::array<Vector3,6> destinations{};
+    std::array<int,6> codes{};
+};
+const TransportDevice& device() {
+    static const auto result=[] {
+        TransportDevice data; data.codes.fill(-1);
+        std::string clip_name;
+        if (auto routes = structure_x_resource_bytes("routes.olroutes"); !routes.empty()) {
+            std::istringstream stream{std::string(routes)};
+            std::string op, scene, room;
+            int version = 0, code = 0;
+            Vector3 dest{};
+            if (!(stream >> op >> version) || op != "OLROUTES" || version != 1 ||
+                !(stream >> op >> scene >> data.root >> clip_name >> data.collider_half.x >> data.collider_half.y >>
+                  data.collider_half.z >> data.rest_height >> data.portal_height) || op != "device")
+                return data;
+            data.scene = structure_x_scene_index(scene);
+            while (stream >> op) {
+                if (op != "route" || !(stream >> code >> room >> dest.x >> dest.y >> dest.z)) {
+                    data.scene = -1;
+                    break;
+                }
+                const int index = structure_x_scene_index(room);
+                if (index < 0 || index >= int(data.codes.size()) || data.codes[index] >= 0) {
+                    data.scene = -1;
+                    break;
+                }
+                data.codes[index] = code;
+                data.destinations[index] = dest;
+            }
+            if (std::find(data.codes.begin(),data.codes.end(),-1) != data.codes.end())
+                data.scene = -1;
+        }
+        for(const auto& clip:motion()) if(clip.name==clip_name) {
+            data.clip=&clip;data.create=clip.event_time("create_portal");data.open=clip.event_time("open_portal");
+            data.transfer=clip.event_time("transfer");data.land=clip.event_time("land");
+            for(const auto& curve:clip.curves) {
+                if(curve.name=="lift")data.lift=&curve;
+                else if(curve.name.size()==7 && curve.name.starts_with("digit") &&
+                        curve.name[5]>='0' && curve.name[5]<='9' && curve.name[6]>='a' && curve.name[6]<='g')
+                    data.digits[curve.name[5]-'0'][curve.name[6]-'a']=&curve;
+            }
+        }
+        return data;
+    }();
+    return result;
+}
+float jump_height(float time) { return device().lift ? device().lift->sample(time) : 0; }
+const std::vector<SceneProp>& props() {
+    static const auto catalog = [] {
+        std::istringstream stream{std::string(structure_x_resource_bytes("props.olprops"))};
+        return read_scene_props(stream);
+    }();
+    return catalog;
 }
 struct Reader {
     const unsigned char *data;
@@ -71,10 +153,16 @@ struct Part {
     MeshGeometry geometry{};
 };
 struct RoomAsset {
+    struct Gate { bool sphere, enabled; Matrix source, destination; };
     std::vector<Part> parts;
     std::vector<BoxCollider> boxes;
     std::vector<std::array<Vector3, 3>> triangles;
     std::map<std::string, Matrix> transforms;
+    std::vector<Gate> gates;
+    std::vector<PunctualLight> lights;
+    u32 sky = invalid_id;
+    Color sky_color = GRAY, fog_color = GRAY;
+    float fog_end = 0, ambient = 0, diffuse_fill = 0;
 };
 
 Matrix from_columns(Vector3 x, Vector3 y, Vector3 z, Vector3 origin = {}) {
@@ -86,14 +174,14 @@ Matrix transform(const RoomAsset &a, const std::string &path) {
     return it == a.transforms.end() ? MatrixIdentity() : it->second;
 }
 const RoomAsset &room_asset(int level) {
-    static std::array<RoomAsset, 6> rooms;
-    auto &a = rooms[level];
+    static std::array<RoomAsset, 6> assets;
+    auto &a = assets[level];
     if (!a.parts.empty())
         return a;
-    const auto *file = resource(std::string(tags[level]) + ".sx");
-    if (!file || *file->len < 21 || std::memcmp(file->data, "SX02", 4) != 0)
+    const auto file = resource(rooms()[level].key + ".sx");
+    if (file.size() < 20 || std::memcmp(file.data(), "SX03", 4) != 0)
         return a;
-    Reader r{file->data + 4, static_cast<size_t>(*file->len) - 5};
+    Reader r{file.data() + 4, file.size() - 4};
     const u32 nm = r.read<u32>(), nb = r.read<u32>(), nn = r.read<u32>(), nt = r.read<u32>();
     for (u32 i = 0; i < nm && r.valid; ++i) {
         auto &p = a.parts.emplace_back();
@@ -144,8 +232,34 @@ const RoomAsset &room_asset(int level) {
     }
     for (u32 i = 0; i < nt && r.valid; ++i)
         a.triangles.push_back(r.read<std::array<Vector3, 3>>());
+    a.sky = r.read<u32>();
+    a.sky_color = r.read<Color>();
+    a.fog_color = r.read<Color>();
+    a.sky_color.a = a.fog_color.a = 255;
+    a.fog_end = r.read<float>();
+    a.ambient = r.read<float>();
+    a.diffuse_fill = r.read<float>();
+    const u32 gates = r.read<u32>();
+    auto frame = [&] {
+        const auto columns = r.read<std::array<Vector3,4>>();
+        return from_columns(columns[0],columns[1],columns[2],columns[3]);
+    };
+    for (u32 i = 0; i < gates && r.valid; ++i) {
+        const bool sphere = r.read<u32>() != 0;
+        const bool enabled = r.read<u32>() != 0;
+        a.gates.push_back({sphere, enabled, frame(), frame()});
+    }
+    const u32 lights = r.read<u32>();
+    for (u32 i=0; i<lights && r.valid; ++i) {
+        auto& light=a.lights.emplace_back();
+        light.position.local=r.read<Vector3>();
+        light.direction=r.read<Vector3>();
+        light.intensity=r.read<Vector3>();
+        light.range=r.read<float>();
+        light.cone_cos=r.read<float>();
+    }
     if (!r.valid || r.remaining) {
-        TraceLog(LOG_ERROR, "Invalid Structure-X level %s", tags[level]);
+        TraceLog(LOG_ERROR, "Invalid Structure-X level %s", rooms()[level].key.c_str());
         a = {};
     }
     return a;
@@ -154,9 +268,9 @@ const RoomAsset &room_asset(int level) {
 bool under(std::string_view path, std::string_view root) {
     return path == root || (path.size() > root.size() && path.starts_with(root) && path[root.size()] == '/');
 }
-int item_for(std::string_view path) {
-    for (int i = 0; i < 6; ++i)
-        if (under(path, item_paths[i]))
+int item_for(int scene,std::string_view path) {
+    for (int i = 0; i < int(props().size()); ++i)
+        if (props()[i].scene == scene && under(path, props()[i].path))
             return i;
     return -1;
 }
@@ -168,31 +282,46 @@ int level_for(const DemoApp *app, u32 id) {
             return n;
     return -1;
 }
+u32 item_dimension(const DemoApp* app, int location) {
+    return location < 0 ? invalid_id : location < 6 ? app->structure_dimensions[location] : u32(location - 6);
+}
 Vector3 meters(WorldPos pos, float chunk) {
     WorldPos origin{};
     origin.dimension = pos.dimension;
     return world_delta_meters(pos, origin, chunk);
-}
-void note(StructureXState &sx, const char *text) {
-    sx.feedback = text;
-    sx.feedback_time = 1.7f;
 }
 void instantiate(Dimension *dim, StructureMeshRef &ref, int level, const DemoApp *app, Vector3 offset) {
     MeshInstance m{};
     std::snprintf(m.name, sizeof(m.name), "SX %s", ref.path.c_str());
     m.geometry = ref.geometry;
     m.origin =
-        make_world_pos(app->structure_dimensions[level], ref.authored_center + offset, dim->chunk_size_m);
+        make_world_pos(item_dimension(app,level), ref.authored_center + offset, dim->chunk_size_m);
     m.color = ref.tint;
     m.texture_id = ref.texture;
-    m.ray_only = ref.path == "water_outline";
+    m.ray_only = ref.ray_only;
     m.draw_edges = false;
     m.bounds_radius = ref.bounds_radius;
     ref.mesh = dimension_add_mesh(dim, m);
 }
-void add_part(DemoApp *app, Dimension *dim, int level, const Part &p) {
+void add_part(DemoApp *app, Dimension *dim, int level, int source, const Part &p) {
     StructureMeshRef ref{};
     ref.path = p.path;
+    ref.device_part = source == device().scene && under(p.path, device().root);
+    ref.ray_only = p.path == rooms()[source].water_proxy;
+    for (const auto& output : rooms()[source].outputs)
+        if (under(p.path,output.path)) ref.output = &output;
+    for(const auto& clip:motion()) {
+        if(clip.scene!="*" && clip.scene!=rooms()[source].key)continue;
+        const auto* track=clip.find_track(p.path);
+        if(!track)continue;
+        ref.clip=&clip;ref.track=track;
+        const auto split=p.path.rfind('/');
+        ref.track_frame=split==p.path.npos ? MatrixIdentity():transform(room_asset(source),p.path.substr(0,split));
+        const Vector3 pivot=position(transform(room_asset(source),p.path));
+        ref.track_frame.m12=pivot.x;ref.track_frame.m13=pivot.y;ref.track_frame.m14=pivot.z;
+        ref.inverse_track_frame=MatrixInvert(ref.track_frame);
+        break;
+    }
     ref.authored_geometry = &p.geometry;
     ref.authored_center = p.center;
     ref.texture = p.texture;
@@ -201,151 +330,132 @@ void add_part(DemoApp *app, Dimension *dim, int level, const Part &p) {
     ref.geometry = dimension_add_geometry(dim, p.geometry);
     auto *g = arena_get(&dim->geometries, ref.geometry);
     if (!g) {
-        TraceLog(LOG_ERROR, "Structure-X geometry capacity, %s", tags[level]);
+        TraceLog(LOG_ERROR, "Structure-X geometry capacity, %s", level < 6 ? rooms()[level].key.c_str() : dim->name);
         return;
     }
     g->lod_geometry = ref.geometry;
-    const int item = item_for(p.path);
+    const int item = ref.prop_id = item_for(source,p.path);
     if (item >= 0)
-        ref.tint = item_colors[item];
-    if (item < 0 && !under(p.path, "port_cube"))
+        ref.tint = props()[item].tint;
+    if (item < 0 && !ref.device_part)
         instantiate(dim, ref, level, app, {});
     app->structure_x.rooms[level].meshes.push_back(std::move(ref));
 }
 WorldPos wp(const DemoApp *app, int level, Vector3 pos) {
-    return make_world_pos(app->structure_dimensions[level], pos, 16.0f);
+    const u32 id = item_dimension(app,level);
+    const auto* dim = world_get_dimension(&app->world,id);
+    return make_world_pos(id, pos, dim->chunk_size_m);
 }
-PortalFrame flat_frame(const DemoApp *app, int level, Matrix m, Vector2 half) {
+PortalFrame authored_frame(const DemoApp *app, int level, Matrix m) {
     const Vector3 pos = position(m);
     m.m12 = m.m13 = m.m14 = 0;
-    m.m0 *= half.x;
-    m.m1 *= half.x;
-    m.m2 *= half.x;
-    m.m4 *= half.y;
-    m.m5 *= half.y;
-    m.m6 *= half.y;
     return {wp(app, level, pos), m};
-}
-Portal sphere_portal(DemoApp *app, int level, Vector3 a, int dst, Vector3 b, bool enabled) {
-    Portal portal{};
-    portal.shape = PortalShape::sphere;
-    portal.source = {wp(app, level, a), MatrixIdentity()};
-    portal.destination = {wp(app, dst, b), portal.source.basis};
-    portal.enabled = enabled;
-    return portal;
 }
 void scene_portals(DemoApp *app, Dimension *dim, int level, const RoomAsset &asset) {
     auto &room = app->structure_x.rooms[level];
-    auto assign = [&](int index, const Portal &p) {
-        auto &id = room.portals[index];
+    for (size_t i = 0; i < asset.gates.size() && i < room.portals.size(); ++i) {
+        const auto& src = asset.gates[i];
+        Portal p{};
+        p.source = authored_frame(app,level,src.source);
+        p.destination = authored_frame(app,level,src.destination);
+        p.shape = src.sphere ? PortalShape::sphere : PortalShape::flat;
+        p.distance_animated = src.sphere;
+        p.enabled = src.enabled;
+        auto &id = room.portals[i];
         if (id < dim->portals.size())
             dim->portals[id] = p;
         else
             id = dimension_add_portal(dim, p);
-    };
-    if (level == 1) {
-        for (int i = 0; i < 4; ++i) {
-            const int other[] = {1, 0, 3, 2};
-            const Matrix a = transform(asset, "spacecut" + std::to_string(i + 1));
-            const Matrix b = transform(asset, "spacecut" + std::to_string(other[i] + 1));
-            Portal p{};
-            p.source = flat_frame(app, level, a, {0.5f, 0.5f});
-            p.destination = flat_frame(app, level, b, {0.5f, 0.5f});
-            p.enabled = false;
-            assign(i, p);
-        }
-        for (int i = 0; i < 2; ++i) {
-            auto path = "portal" + std::to_string(i + 1);
-            assign(4 + i, sphere_portal(app, level, position(transform(asset, path)), level,
-                                        position(transform(asset, path + "/dest")), i == 1));
-        }
-    }
-    if (level == 4) {
-        for (int i = 0; i < 2; ++i) {
-            auto a = transform(asset, "sc3_" + std::to_string(i + 1) + "/p");
-            auto b = transform(asset, "sc3_" + std::to_string(2 - i) + "/p");
-            Portal p{};
-            p.source = flat_frame(app, level, a, {0.5f, 0.875f});
-            p.destination = flat_frame(app, level, b, {0.5f, 0.875f});
-            assign(i, p);
-        }
     }
 }
-std::map<std::string, Sound> sounds;
-std::string ambient;
-bool own_audio = false;
-Sound source_sound(const std::string &name) {
-    if (!IsWindowReady())
-        return {};
-    if (!IsAudioDeviceReady()) {
-        InitAudioDevice();
-        own_audio = IsAudioDeviceReady();
-    }
-    if (!IsAudioDeviceReady())
-        return {};
-    auto [it, inserted] = sounds.try_emplace(name);
-    if (inserted)
-        if (const auto *res = resource(name + ".wav")) {
-            Wave wave = LoadWaveFromMemory(".wav", res->data, static_cast<int>(*res->len));
-            if (wave.frameCount) {
-                it->second = LoadSoundFromWave(wave);
-                UnloadWave(wave);
-            }
-        }
-    return it->second;
-}
-void play(const char *name, float volume = 0.45f) {
-    Sound snd = source_sound(name);
-    if (snd.frameCount) {
-        SetSoundVolume(snd, volume);
-        PlaySound(snd);
-    }
-}
+AudioBank room_audio;
+void play(const char* name, float volume = .45f) { room_audio.play(name,volume); }
 } // namespace
 
-const char *structure_x_level_name(int level) { return level >= 0 && level < 6 ? names[level] : "Structure-X"; }
-Vector3 structure_x_spawn(int level) { return level == 1 ? Vector3{3, 0, -3} : Vector3{}; }
+int structure_x_scene_index(std::string_view tag) {
+    for (int i=0; i<int(rooms().size()); ++i)
+        if (rooms()[i].key==tag) return i;
+    return -1;
+}
+std::string_view structure_x_resource_bytes(const char* name) {
+    const auto file = resource(name);
+    return file.empty() ? std::string_view{} : std::string_view(reinterpret_cast<const char*>(file.data()),file.size());
+}
+const char *structure_x_level_name(int level) { return level >= 0 && level < int(rooms().size()) ? rooms()[level].title.c_str() : "Structure-X"; }
+Vector3 structure_x_spawn(int level) { return level >= 0 && level < int(rooms().size()) ? rooms()[level].spawn : Vector3{}; }
 void register_structure_x_textures(RenderState *renderer) {
-    register_puzzle_textures(renderer);
-    for (int id = 128; id < 187; ++id) {
-        std::string name = id >= 180 ? "sky" + std::to_string(id - 180) : "tex" + std::to_string(id);
-        if (const auto *f = resource(name + ".png"))
-            renderer_register_texture(renderer, id, f->data, static_cast<int>(*f->len));
-    }
+    auto add = [&](u32 id, const std::string& name) {
+        const auto data = resource(name + ".png");
+        if (!data.empty()) renderer_register_texture(renderer,id,data.data(),static_cast<int>(data.size()));
+    };
+    for (int i=0; i<10; ++i) add(850+i,"symbol"+std::to_string(i));
+    const char* cursors[] = {"crosshair", "hand", "hand_grab", "hand_point", "hand_press"};
+    for (int i=0; i<int(std::size(cursors)); ++i) add(860+i,std::string("cursor_")+cursors[i]);
+    for (int id=128; id<187; ++id)
+        add(id,id>=180 ? "sky"+std::to_string(id-180) : "tex"+std::to_string(id));
 }
 static void set_room_environment(Dimension *dim, int level) {
-    dim->ambient = 0.69f;
-    dim->sky_top = dim->sky_bottom = dim->fog_color =
-        level == 3 ? Color{136, 136, 136, 255} : Color{166, 166, 166, 255};
-    constexpr u32 sky_textures[] = {181, 144, 181, invalid_id, 139, 181};
-    dim->sky_texture_id = sky_textures[level];
+    const auto& style = room_asset(level);
+    dim->ambient = style.ambient;
+    dim->diffuse_fill = style.diffuse_fill;
+    dim->sky_top = dim->sky_bottom = style.sky_color;
+    dim->sky_texture_id = style.sky;
+    dim->fog_color = style.fog_color;
+    dim->fog_end_m = style.fog_end;
+}
+void structure_x_build_lights(DemoApp *app, Dimension *dim, int level) {
+    auto& slots=app->structure_x.rooms[level].lights;
+    const auto& lights=room_asset(level).lights;
+    slots.resize(lights.size(),invalid_id);
+    for (size_t i=0; i<lights.size(); ++i) {
+        auto light=lights[i];
+        light.position=wp(app,level,light.position.local);
+        if (slots[i]>=dim->punctual_lights.size()) {
+            slots[i]=static_cast<u32>(dim->punctual_lights.size());
+            dim->punctual_lights.push_back(light);
+        } else {
+            dim->punctual_lights[slots[i]]=light;
+        }
+    }
 }
 void structure_x_build(DemoApp *app, Dimension *dim, int level) {
     if (!app || !dim || level < 0 || level >= 6)
         return;
     auto &sx = app->structure_x;
+    if (rooms().size() != app->structure_dimensions.size() || props().size() != sx.items.size() ||
+        device().scene < 0 || !device().clip ||
+        std::any_of(props().begin(), props().end(), [](const SceneProp& p) { return p.scene >= int(rooms().size()); })) {
+        TraceLog(LOG_ERROR,"Invalid Structure-X scene catalogue");
+        return;
+    }
     if (!sx.initialized) {
         sx.initialized = true;
-        for (int i = 0; i < 6; ++i) {
+        sx.cube_level = device().scene;
+        sx.cube_position = position(transform(room_asset(device().scene), device().root));
+        const auto channels = channels_for(sx);
+        for (const auto& info : rooms())
+            for (const auto& [name, value] : info.defaults)
+                if (const auto* channel = room_channel(channels,name)) channel->set(value);
+        for (int i = 0; i < int(props().size()); ++i) {
             auto &item = sx.items[i];
-            item.level = item_sources[i];
-            item.position = position(transform(room_asset(item.level), item_paths[i]));
+            item.level = props()[i].scene;
+            item.position = position(transform(room_asset(item.level), props()[i].path));
         }
     }
     const auto &asset = room_asset(level);
     sx.rooms[level] = {};
     set_room_environment(dim, level);
     for (const auto &part : asset.parts)
-        if (part.path != "water")
-            add_part(app, dim, level, part);
-    if (level == 3) {
-        Matrix pose = transform(asset, "water");
+        if (part.path != rooms()[level].water_surface)
+            add_part(app, dim, level, level, part);
+    if (auto surface=asset.transforms.find(rooms()[level].water_surface); surface!=asset.transforms.end()) {
+        Matrix pose = surface->second;
         const Vector3 source = position(pose);
         dim->water.origin = wp(app, level, source);
         pose.m12 = pose.m13 = pose.m14 = 0;
         dim->water.basis = pose;
         for (const auto &part : asset.parts)
-            if (part.path == "water") {
+            if (part.path == rooms()[level].water_surface) {
                 const auto &g = part.geometry;
                 for (u32 i = 0; i < g.triangle_count; ++i)
                     for (u16 v : {g.triangles[i].a, g.triangles[i].b, g.triangles[i].c}) {
@@ -354,11 +464,13 @@ void structure_x_build(DemoApp *app, Dimension *dim, int level) {
                     }
             }
     }
-    for (int model_level = 0; model_level < 2; ++model_level)
-        if (model_level != level) {
+    for (int model_level = 0; model_level < int(rooms().size()); ++model_level)
+        if (model_level != level &&
+            (model_level == device().scene ||
+             std::any_of(props().begin(),props().end(),[&](const SceneProp& p){ return p.scene == model_level; }))) {
             for (const auto &part : room_asset(model_level).parts)
-                if (item_for(part.path) >= 0 || under(part.path, "port_cube"))
-                    add_part(app, dim, level, part);
+                if (item_for(model_level,part.path) >= 0 || (model_level == device().scene && under(part.path, device().root)))
+                    add_part(app, dim, level, model_level, part);
         }
     for (auto b : asset.boxes) {
         b.pos = wp(app, level, b.pos.local);
@@ -368,33 +480,22 @@ void structure_x_build(DemoApp *app, Dimension *dim, int level) {
     for (const auto &tri : asset.triangles)
         dimension_add_static_triangle(dim, wp(app, level, {}), tri[0], tri[1], tri[2]);
     scene_portals(app, dim, level, asset);
+    // The first portal view and first physical visit share one set of props.
+    // Gravity can settle them on their authored support while the player approaches.
+    update_items(app, dim, level, 0.f);
     sync_room(app, level);
     structure_x_build_lights(app, dim, level);
-    if (level == 5)
+    if (level == structure_x_puzzle_level())
         structure_x_puzzles_build(app, dim);
     if (level == sx.warp_from)
         install_warp(app);
 }
-void structure_x_stop_audio() {
-    for (auto &[key, snd] : sounds)
-        if (snd.frameCount)
-            StopSound(snd);
-    ambient.clear();
-}
-void structure_x_shutdown_audio() {
-    structure_x_stop_audio();
-    for (auto &[key, snd] : sounds)
-        if (snd.frameCount)
-            UnloadSound(snd);
-    sounds.clear();
-    if (own_audio && IsAudioDeviceReady())
-        CloseAudioDevice();
-    own_audio = false;
-}
+void structure_x_prepare_audio() { room_audio.preload("structure_x"); }
+void structure_x_stop_audio() { room_audio.stop(); }
+void structure_x_shutdown_audio() { room_audio.shutdown(); }
 namespace {
 constexpr const char *segments[10] = {"abcdef", "bc",     "abdeg", "abcdg",   "bcfg",
                                       "acdfg",  "acdefg", "abc",   "abcdefg", "abcdfg"};
-constexpr const char *item_names[] = {"Good cube", "Evil cube", "Ball", "Blue ball", "Green ball", "Cube"};
 int seg_index(std::string_view path) {
     auto n = path.find("/seg");
     if (n == path.npos)
@@ -413,12 +514,20 @@ void sync_room(DemoApp *app, int level) {
     auto &room = s.rooms[level];
     if (room.meshes.empty())
         return;
-    auto *dim = world_get_dimension(&app->world, app->structure_dimensions[level]);
+    auto *dim = world_get_dimension(&app->world, item_dimension(app,level));
     if (!dim)
         return;
-    if (level == 0)
-        dim->sky_texture_id = 180u + s.sky;
-    if (level != s.cube_level || (s.warp_to >= 0 && s.warp_time < 1.3f)) {
+    const auto channels = channels_for(s);
+    if (level < int(rooms().size())) {
+        const auto& info = rooms()[level];
+        if (const auto* sky = room_channel(channels,info.sky_channel)) {
+            if (unsigned(sky->get()) < info.sky_textures.size()) dim->sky_texture_id = info.sky_textures[sky->get()];
+        }
+        for (const auto& g : info.gates)
+            if (g.index < room.portals.size())
+                set_portal(dim,room.portals[g.index],room_condition(channels,g.signal) && room_condition(channels,g.condition));
+    }
+    if (level != s.cube_level || (s.warp_to >= 0 && s.warp_time < device().land)) {
         if (room.cube_collider != invalid_id) {
             physics_remove_box(&dim->physics, room.cube_collider);
             room.cube_collider = invalid_id;
@@ -430,41 +539,42 @@ void sync_room(DemoApp *app, int level) {
         else {
             BoxCollider b{};
             b.pos = wp(app, level, s.cube_position);
-            b.half = {.25f, .25f, .25f};
+            b.half = device().collider_half;
             room.cube_collider = physics_add_box(&dim->physics, b);
         }
     }
-    if (level == 1) {
-        for (int n = 0; n < 4; ++n)
-            set_portal(dim, room.portals[n], s.tunnel_open);
-        set_portal(dim, room.portals[4], s.portal_created && s.portal_open);
-    }
     for (auto &ref : room.meshes) {
-        const int item = item_for(ref.path);
-        const bool cube = under(ref.path, "port_cube");
+        const int item = ref.prop_id;
+        const bool cube = ref.device_part;
         const int digit = seg_index(ref.path);
-        if (item < 0 && !cube && digit < 0 && ref.path.find("/LED") == std::string::npos &&
-            !under(ref.path, "portal1"))
+        if (item < 0 && !ref.track && !cube && !ref.output)
             continue;
         Vector3 offset{};
         bool show = true;
+        Matrix animated=MatrixIdentity();
+        float bound_scale=1;
         if (cube) {
             show = level == s.cube_level;
-            offset = s.cube_position - position(transform(room_asset(0), "port_cube"));
-            if (s.warp_to >= 0 && s.warp_time < 1.3f) {
-                float t = std::clamp((s.warp_time - 0.24f) / 1.06f, 0.f, 1.f);
-                offset.y += 5.f * t * (1.f - t);
-                if (!t)
-                    offset.x += 0.015f * std::sin(160.f * s.warp_time);
+            offset = s.cube_position - position(transform(room_asset(device().scene), device().root));
+            if (s.warp_to >= 0 && s.warp_time < device().land) {
+                offset.y += jump_height(s.warp_time);
             }
         } else if (item >= 0) {
             const auto &obj = s.items[item];
             show = obj.level == level && !obj.stored;
-            const Vector3 root = position(transform(room_asset(item_sources[item]), item_paths[item]));
+            const Vector3 root = position(transform(room_asset(props()[item].scene), props()[item].path));
             offset = obj.position + Vector3RotateByQuaternion(ref.authored_center - root, obj.rotation) -
                      ref.authored_center;
-        } else if (under(ref.path, "portal1")) {
-            show = s.portal_created && !s.portal_open;
+        } else if (ref.output && ref.output->kind == RoomOutput::visibility) {
+            show = room_condition(channels,ref.output->signal) && room_condition(channels,ref.output->condition);
+        }
+        if(ref.track && (ref.clip->autoplay || (cube && s.warp_to>=0))) {
+            const float time=ref.clip->local_time(ref.clip->autoplay?s.elapsed-room.animation_start:s.warp_time);
+            const auto key=ref.track->sample(time);
+            animated=scene_pose_delta(key,ref.track_frame,ref.inverse_track_frame);
+            offset+=Vector3Transform(ref.authored_center,animated)-ref.authored_center;
+            animated.m12=animated.m13=animated.m14=0;
+            bound_scale=std::max({std::abs(key.scale.x),std::abs(key.scale.y),std::abs(key.scale.z)});
         }
         auto *mesh = arena_get(&dim->meshes, ref.mesh);
         if (!show) {
@@ -476,7 +586,7 @@ void sync_room(DemoApp *app, int level) {
             continue;
         }
         const WorldPos next =
-            make_world_pos(app->structure_dimensions[level], ref.authored_center + offset, dim->chunk_size_m);
+            make_world_pos(item_dimension(app,level), ref.authored_center + offset, dim->chunk_size_m);
         if (mesh && !chunk_equal(next.chunk, mesh->origin.chunk)) {
             dimension_remove_mesh(dim, ref.mesh);
             mesh = nullptr;
@@ -489,90 +599,59 @@ void sync_room(DemoApp *app, int level) {
             continue;
         mesh->origin = next;
         mesh->visible = true;
+        if (ref.track) {
+            mesh->se3=animated;
+            mesh->bounds_radius=ref.bounds_radius*bound_scale;
+        }
         if (item >= 0)
             mesh->se3 = QuaternionToMatrix(s.items[item].rotation);
         auto slash = ref.path.rfind('/');
-        if (digit >= 0 && slash + 2 == ref.path.size() && ref.path.back() >= 'a' && ref.path.back() <= 'g') {
-            int number = cube ? s.cube_code : s.display_code;
-            int value = (number / (digit == 0 ? 100 : digit == 1 ? 10 : 1)) % 10;
-            const bool on = (cube || s.displays_enabled) && std::strchr(segments[value], ref.path.back());
-            mesh->color = on ? Color{255, 120, 0, 255} : Color{40, 28, 23, 255};
-            mesh->lit = !on;
-        } else if (ref.path.ends_with("/LED")) {
-            bool on =
-                under(ref.path, "button_for_space_cut")
-                    ? s.tunnel_open
-                    : (ref.path.find("button_open") != std::string::npos ? s.portal_open : s.portal_created);
-            mesh->color =
-                on ? (under(ref.path, "button_for_space_cut") ? MAGENTA : GREEN) : Color{48, 45, 45, 255};
+        const bool display = ref.output && ref.output->kind == RoomOutput::display;
+        if (((cube && digit >= 0) || display) && slash + 2 == ref.path.size() && ref.path.back() >= 'a' && ref.path.back() <= 'g') {
+            const auto* channel = display ? room_channel(channels,ref.output->signal) : nullptr;
+            const bool locked = cube && s.warp_to>=0 && s.warp_from!=s.warp_to;
+            const int number = display ? (channel ? channel->get() : 0) : locked ? device().codes[s.warp_to] : s.cube_code;
+            const int value = (number / (display ? ref.output->place : digit == 0 ? 100 : digit == 1 ? 10 : 1)) % 10;
+            const char segment = ref.path.back();
+            float brightness = std::strchr(segments[value],segment) ? 1.f : 0.f;
+            if (locked)
+                if(const auto* curve=device().digits[value][segment-'a']) brightness=curve->sample(s.warp_time);
+            if (display && !room_condition(channels,ref.output->condition)) brightness=0;
+            const Color tint = cube && s.cube_error_time > 0 ? RED : Color{255,120,0,255};
+            mesh->visible = brightness>0.002f;
+            mesh->color = {u8(std::lround(tint.r*brightness)),u8(std::lround(tint.g*brightness)),
+                           u8(std::lround(tint.b*brightness)),255};
+            mesh->lit = false;
+        } else if (ref.output && ref.output->kind == RoomOutput::indicator) {
+            const bool on = room_condition(channels,ref.output->signal);
+            mesh->color = on ? ref.output->tint : BLACK;
             mesh->lit = !on;
         }
     }
 }
 int cube_target(int code) {
     for (int i = 0; i < 6; ++i)
-        if (codes[i] == code)
+        if (device().codes[i] == code)
             return i;
     return -1;
 }
-std::string action_name(const std::string &path) {
-    if (path.find("/btn_arrow2") != path.npos)
-        return "Increase digit";
-    if (path.find("/btn_arrow") != path.npos)
-        return "Decrease digit";
-    if (under(path, "port_cube/cube/button"))
-        return "Activate PortCube";
-    if (under(path, "combiner/CSGBox3D/CSGBox5/button"))
-        return "Change sky";
-    if (under(path, "button_for_space_cut"))
-        return "Switch space cut";
-    if (under(path, "button_7seg_test"))
-        return "Toggle displays";
-    if (under(path, "combiner/button_panel/button_open"))
-        return "Open / close portal";
-    if (under(path, "combiner/button_panel/button_create"))
-        return "Create / remove portal";
-    return {};
+const SceneControl* control_for(int level, std::string_view path) {
+    static const auto controls = [] {
+        std::vector<SceneControl> result;
+        read_scene_controls(structure_x_resource_bytes("controls.olrules"),result);
+        return result;
+    }();
+    return level < 0 || level >= int(rooms().size()) ? nullptr : find_scene_control(controls, rooms()[level].key, path);
 }
-const StructureMeshRef *target(const StructureRoom &room, const Dimension *dim, Ray ray, float *limit,
-                               int ignore_item = -1) {
-    const StructureMeshRef *closest = nullptr;
-    for (const auto &ref : room.meshes) {
-        auto *m = arena_get(&dim->meshes, ref.mesh);
-        if (!m || !m->visible || m->ray_only)
-            continue;
-        if (ignore_item >= 0 && item_for(ref.path) == ignore_item)
-            continue;
-        Vector3 center = meters(m->origin, dim->chunk_size_m);
-        Vector3 diff = center - ray.position;
-        float d = Vector3DotProduct(ray.direction, diff);
-        if (d + ref.bounds_radius < 0 || d - ref.bounds_radius > *limit ||
-            Vector3LengthSqr(diff) - d * d > ref.bounds_radius * ref.bounds_radius + 1e-5f)
-            continue;
-        const auto *g = arena_get(&dim->geometries, ref.geometry);
-        if (!g)
-            continue;
-        Ray local{ray.position - center, ray.direction};
-        if (item_for(ref.path) >= 0) {
-            const Matrix inverse = MatrixTranspose(m->se3);
-            local.position = Vector3Transform(local.position, inverse);
-            local.direction = Vector3Transform(local.direction, inverse);
-        }
-        for (u32 t = 0; t < g->triangle_count; ++t) {
-            auto tri = g->triangles[t];
-            auto hit =
-                GetRayCollisionTriangle(local, g->vertices[tri.a], g->vertices[tri.b], g->vertices[tri.c]);
-            if (hit.hit && hit.distance < *limit) {
-                *limit = hit.distance;
-                closest = &ref;
-            }
-        }
-    }
-    return closest;
+const StructureMeshRef *picked_mesh(const StructureRoom &room, const InteractionRay &hit) {
+    if (!hit.hit || !id_valid(hit.mesh_id)) return nullptr;
+    for (const auto& ref:room.meshes)
+        if (ref.mesh==hit.mesh_id) return &ref;
+    return nullptr;
 }
 void remove_mass(DemoApp *app, StructureItem &i) {
     if (i.mass_level >= 0)
-        if (auto *previous = world_get_dimension(&app->world, app->structure_dimensions[i.mass_level]))
+        if (auto *previous = world_get_dimension(&app->world, item_dimension(app,i.mass_level)))
             arena_remove(&previous->physics.masses, i.mass);
     i.mass = invalid_id;
     i.mass_level = -1;
@@ -590,10 +669,11 @@ void update_items(DemoApp *app, Dimension *dim, int level, float dt) {
         if (!m) {
             PointMass b{};
             b.pos = b.prev = wp(app, level, i.position);
-            b.mass = .25f;
-            b.radius = n >= 2 && n <= 4 ? .24f : .25f;
-            b.color = item_colors[n];
-            b.bounce = n >= 2 && n <= 4 ? .42f : .08f;
+            b.mass = props()[n].mass;
+            b.radius = props()[n].radius;
+            b.friction = props()[n].friction;
+            b.color = props()[n].tint;
+            b.bounce = props()[n].bounce;
             i.mass = physics_add_point_mass(&dim->physics, b);
             i.mass_level = level;
             m = arena_get(&dim->physics.masses, i.mass);
@@ -602,24 +682,6 @@ void update_items(DemoApp *app, Dimension *dim, int level, float dt) {
             physics_set_mass_velocity(m, i.velocity, dim->chunk_size_m, substep(dim));
         }
         Vector3 pos = meters(m->pos, dim->chunk_size_m);
-        WorldPos before = wp(app, level, i.position);
-        if (!m->fixed && Vector3DistanceSqr(pos, i.position) > 1e-8f)
-            if (auto *p = portal_first_crossing(dim, before, m->pos)) {
-                int dest = level_for(app, p->destination.center.dimension);
-                if (dest >= 0) {
-                    i.position = meters(portal_map_position(*p, m->pos, dim->chunk_size_m, 16), 16);
-                    i.velocity =
-                        portal_map_vector(*p, physics_mass_velocity(m, dim->chunk_size_m, substep(dim)));
-                    const auto rotation =
-                        QuaternionNormalize(QuaternionFromMatrix(portal_linear_transform(*p)));
-                    i.rotation = QuaternionMultiply(rotation, i.rotation);
-                    i.angular_velocity = Vector3RotateByQuaternion(i.angular_velocity, rotation);
-                    i.level = dest;
-                    remove_mass(app, i);
-                    ++s.revision;
-                    continue;
-                }
-            }
         i.velocity = physics_mass_velocity(m, dim->chunk_size_m, substep(dim));
         if (i.grabbed)
             i.angular_velocity = {};
@@ -638,98 +700,180 @@ void update_items(DemoApp *app, Dimension *dim, int level, float dt) {
             ++s.revision;
         i.position = pos;
         if (i.position.y < -50.f) {
-            i.level = item_sources[n];
-            i.position = position(transform(room_asset(i.level), item_paths[n]));
+            i.level = props()[n].scene;
+            i.position = position(transform(room_asset(i.level), props()[n].path));
             i.velocity = {};
             remove_mass(app, i);
             ++s.revision;
         }
     }
 }
-void move_held(DemoApp *app, Dimension *dim, int level, Ray ray, bool release, bool throwing) {
-    auto &s = app->structure_x;
-    if (s.held < 0)
-        return;
-    auto &i = s.items[s.held];
-    auto *m = arena_get(&dim->physics.masses, i.mass);
-    if (!m || i.level != level)
-        return;
-    float distance = s.grab_distance + .18f;
-    target(s.rooms[level], dim, ray, &distance, s.held);
-    Vector3 dest = ray.position + ray.direction * std::max(.35f, std::min(s.grab_distance, distance - .18f));
-    Vector3 vel = (dest - i.position) * 24.f;
-    if (Vector3LengthSqr(vel) > 144.f)
-        vel = Vector3Normalize(vel) * 12.f;
-    if (throwing)
-        vel += ray.direction * 8.f;
+} // namespace
+int structure_x_item_location(const DemoApp* app, u32 dimension_id) {
+    const int room = level_for(app, dimension_id);
+    return room >= 0 ? room : dimension_id < max_dimensions ? 6 + int(dimension_id) : -1;
+}
+void structure_x_mass_crossed(const Portal& gate, u32 old_id, u32 new_id, void* context) {
+    auto* app = static_cast<DemoApp*>(context);
+    auto& state = app->structure_x;
+    const int from = structure_x_item_location(app, gate.source.center.dimension);
+    const int to = structure_x_item_location(app, gate.destination.center.dimension);
+    auto* dim = world_get_dimension(&app->world, gate.destination.center.dimension);
+    for (auto& item : state.items) {
+        if (item.mass_level != from || item.mass != old_id) continue;
+        const auto* body = arena_get(&dim->physics.masses, new_id);
+        item.position = meters(body->pos, dim->chunk_size_m);
+        item.velocity = physics_mass_velocity(body, dim->chunk_size_m, substep(dim));
+        const auto q = QuaternionNormalize(QuaternionFromMatrix(portal_linear_transform(gate)));
+        item.rotation = QuaternionMultiply(q, item.rotation);
+        item.angular_velocity = Vector3RotateByQuaternion(item.angular_velocity, q);
+        item.mass_level = item.level = to;
+        item.mass = new_id;
+        sync_room(app, from);
+        ++state.revision;
+        break;
+    }
+}
+void structure_x_tick_items(DemoApp* app, float dt) {
+    if (!app->structure_x.initialized) return;
+    std::array<bool, 6 + max_dimensions> active{};
+    const int current = structure_x_item_location(app, app->dimension_id);
+    for (const auto& item : app->structure_x.items) {
+        if (item.level >= 0 && !item.stored &&
+            (item.level == current || item.grabbed ||
+             (item.level >= 6 && app->structure_x.rooms[item.level].meshes.empty()) ||
+             Vector3LengthSqr(item.velocity) > .0016f || Vector3LengthSqr(item.angular_velocity) > 1e-8f))
+            active[item.level] = true;
+        if (item.mass_level >= 0) {
+            auto* dim = world_get_dimension(&app->world, item_dimension(app, item.mass_level));
+            auto* body = dim ? arena_get(&dim->physics.masses, item.mass) : nullptr;
+            if (item.stored || item.level != item.mass_level ||
+                (body && (!body->touched_ground ||
+                          Vector3DistanceSqr(meters(body->pos,dim->chunk_size_m),item.position) > 1e-8f)))
+                active[item.mass_level] = true;
+        }
+    }
+    for (int loc = 0; loc < int(active.size()); ++loc) {
+        if (!active[loc]) continue;
+        auto* dim = world_get_dimension(&app->world, item_dimension(app, loc));
+        if (!dim) continue;
+        if (loc >= 6 && app->structure_x.rooms[loc].meshes.empty()) {
+            for (int src = 0; src < int(rooms().size()); ++src)
+                if (std::any_of(props().begin(), props().end(),
+                                [&](const SceneProp& p) { return p.scene == src; }))
+                    for (const auto& part : room_asset(src).parts)
+                        if (item_for(src, part.path) >= 0) add_part(app, dim, loc, src, part);
+        }
+        update_items(app, dim, loc, dt);
+        sync_room(app, loc);
+    }
+}
+static bool steer_item(DemoApp* app, int item_index, WorldPos eye, Vector3 direction, float grip_distance,
+                       bool throwing, const PlayerEntity* observer) {
+    auto& i = app->structure_x.items[item_index];
+    auto* item_dim = world_get_dimension(&app->world, item_dimension(app, i.level));
+    auto* m = item_dim ? arena_get(&item_dim->physics.masses, i.mass) : nullptr;
+    if (!m) return false;
+    std::vector<const MeshInstance*> own_meshes;
+    for (const auto& ref : app->structure_x.rooms[i.level].meshes)
+        if (ref.prop_id == item_index && ref.mesh != invalid_id)
+            own_meshes.push_back(arena_get(&item_dim->meshes, ref.mesh));
+    const auto include = [](const MeshInstance& mesh, void* user) {
+        const auto& ignored = *static_cast<const std::vector<const MeshInstance*>*>(user);
+        return std::find(ignored.begin(), ignored.end(), &mesh) == ignored.end();
+    };
+    const auto hit =
+        demo_interaction_ray(app, eye, direction, grip_distance + .3f, observer, include, &own_meshes);
+    const float reach =
+        hit.hit ? std::clamp(hit.source_distance - m->radius, .1f, grip_distance) : grip_distance;
+    PortalRaySegment segments[portal_max_crossings + 1];
+    const int count = portal_ray_segments(&app->world, eye, direction, grip_distance + 1.f, segments);
+    // Map the grip into the body's current segment, even if the hand and
+    // body are on opposite sides of a doorway or of a same-room space cut.
+    const PortalRaySegment* best = nullptr;
+    float nearest = 1e30f;
+    for (int n = 0; n < count; ++n) {
+        const auto& segment = segments[n];
+        if (segment.origin.dimension != m->pos.dimension) continue;
+        const Vector3 rel = world_delta_meters(m->pos, segment.origin, item_dim->chunk_size_m);
+        const auto close =
+            segment.direction * std::clamp(Vector3DotProduct(rel, segment.direction), 0.f, segment.length);
+        const float d = Vector3DistanceSqr(rel, close);
+        if (d < nearest) {
+            nearest = d;
+            best = &segment;
+        }
+    }
+    Vector3 vel{};
+    if (best) {
+        const auto dest = worldpos_offset(
+            best->origin, best->direction * ((reach - best->travelled) * best->scale), item_dim->chunk_size_m);
+        vel = world_delta_meters(dest, m->pos, item_dim->chunk_size_m) * 24.f;
+    } else {
+        // The hand turned away from the opening and can no longer reach the body.
+        return false;
+    }
+    if (Vector3LengthSqr(vel) > 144.f) vel = Vector3Normalize(vel) * 12.f;
+    if (throwing) vel += best->direction * 8.f;
     m->fixed = false;
     m->inv_mass = 1.f / m->mass;
-    physics_set_mass_velocity(m, vel, dim->chunk_size_m, substep(dim));
+    physics_set_mass_velocity(m, vel, item_dim->chunk_size_m, substep(item_dim));
+    return true;
+}
+void structure_x_move_held(DemoApp* app, Dimension* dim, int, Ray ray, bool release, bool throwing) {
+    auto& s = app->structure_x;
+    if (s.held < 0) return;
+    auto& i = s.items[s.held];
+    const auto eye = make_world_pos(app->dimension_id, ray.position, dim->chunk_size_m);
+    const auto* player = arena_get(&dim->players, app->local_player_id);
+    i.grip_distance = s.grab_distance;
+    if (i.mass == invalid_id) {
+        auto* item_dim = world_get_dimension(&app->world, item_dimension(app, i.level));
+        if (item_dim) update_items(app, item_dim, i.level, 0);
+    }
+    if (!steer_item(app, s.held, eye, ray.direction, i.grip_distance, throwing, player)) {
+        release = true;
+        throwing = false;
+    }
     if (release) {
         const auto action = std::string(throwing ? "item_throw/" : "item_drop/") + std::to_string(s.held);
-        demo_request_structure_action(app, level, action);
+        demo_request_structure_action(app, i.level, action);
         i.grabbed = false;
         i.grabber = 0;
         s.held = -1;
         ++s.revision;
     }
 }
-} // namespace
 Matrix structure_x_authored_transform(int level, const char *path) {
     return level >= 0 && level < 6 && path ? transform(room_asset(level), path) : MatrixIdentity();
 }
 bool structure_x_activate(DemoApp *app, int level, const std::string &path) {
-    if (!app || level < 0 || level >= 6 || action_name(path).empty())
-        return false;
-    if (demo_request_structure_action(app, level, path))
-        return true;
-    auto &s = app->structure_x;
-    const bool cube = under(path, "port_cube");
-    if (cube && (s.cube_level != level || s.warp_to >= 0))
-        return false;
-    if (path.find("/btn_arrow") != path.npos) {
-        int digit = seg_index(path);
-        if (digit < 0 || (!cube && level != 1))
-            return false;
-        int &value = cube ? s.cube_code : s.display_code;
-        int scale = digit == 0 ? 100 : digit == 1 ? 10 : 1;
-        int v = value / scale % 10;
-        value += (((v + (path.find("/btn_arrow2") != path.npos ? 1 : 9)) % 10) - v) * scale;
-        play("click_beep", .3f);
-    } else if (cube) {
-        int dest = cube_target(s.cube_code);
-        if (dest < 0 || (level == dest && Vector3Distance(s.cube_position, destinations[dest]) <= 10)) {
+    const auto* control = control_for(level, path);
+    if (!app || !control) return false;
+    auto& s = app->structure_x;
+    const bool cube = control->channel == "code" || control->channel == "launch";
+    if (cube && (s.cube_level != level || s.warp_to >= 0)) return false;
+    if (demo_request_structure_action(app, level, path)) return true;
+    if (control->channel == "launch") {
+        const int dest = cube_target(s.cube_code);
+        if (!device().clip || !device().lift || dest < 0 || (level == dest && Vector3Distance(s.cube_position, device().destinations[dest]) <= 10)) {
+            s.cube_error_time = .65f;
             play("portcube_error");
-            note(s, "PortCube destination unavailable");
             return false;
         }
+        s.warp_entered=false;
         s.warp_to = dest;
         s.warp_time = 0;
         s.warp_from = level;
         s.warp_position = s.cube_position;
         s.cube_code = 0;
-        play("portcube_shake");
-    } else if (level == 0 && under(path, "combiner/CSGBox3D/CSGBox5/button")) {
-        s.sky = (s.sky + 1) % 7;
-        play("click1");
-    } else if (level == 1 && under(path, "button_for_space_cut")) {
-        s.tunnel_open = !s.tunnel_open;
-        play("click1");
-    } else if (level == 1 && under(path, "button_7seg_test")) {
-        s.displays_enabled = !s.displays_enabled;
-        play("click2");
-    } else if (level == 1 && under(path, "combiner/button_panel/button_create")) {
-        s.portal_created = !s.portal_created;
-        if (!s.portal_created)
-            s.portal_open = false;
-        play(s.portal_created ? "portal_create" : "portal_destroy");
-    } else if (level == 1 && under(path, "combiner/button_panel/button_open")) {
-        if (!s.portal_created)
-            return false;
-        s.portal_open = !s.portal_open;
-        play(s.portal_open ? "portal_open" : "portal_close");
-    } else
-        return false;
+        play("portcube_spring");
+    } else {
+        const auto channels = channels_for(s);
+        std::string_view sound;
+        if (!apply_scene_control(*control, channels, sound)) return false;
+        if (sound != "-") play(sound.data(), sound == "click_beep" ? .3f : 1.f);
+    }
     ++s.revision;
     sync_room(app, level);
     return true;
@@ -791,10 +935,10 @@ void draw_inventory(const DemoApp *app) {
     for (int n = 0; n < 6; ++n)
         if (owns(app, n)) {
             Vector2 center = inventory_point(s, n, rect);
-            const auto &asset = room_asset(item_sources[n]);
-            Vector3 pivot = position(transform(asset, item_paths[n]));
+            const auto &asset = room_asset(props()[n].scene);
+            Vector3 pivot = position(transform(asset, props()[n].path));
             for (const auto &part : asset.parts)
-                if (item_for(part.path) == n) {
+                if (item_for(props()[n].scene,part.path) == n) {
                     const auto &g = part.geometry;
                     for (u32 t = 0; t < g.triangle_count; ++t) {
                         auto tri = g.triangles[t];
@@ -810,7 +954,7 @@ void draw_inventory(const DemoApp *app) {
                         float light =
                             .47f +
                             .53f * std::max(0.f, Vector3DotProduct(normal, safe_norm({-.45f, .85f, -.35f})));
-                        Color color = item_colors[n];
+                        Color color = props()[n].tint;
                         color.r = u8(color.r * light);
                         color.g = u8(color.g * light);
                         color.b = u8(color.b * light);
@@ -841,7 +985,6 @@ void draw_inventory(const DemoApp *app) {
         rlEnd();
     }
     rlSetTexture(0);
-    DrawText("Drag to move    Double click to take", int(rect.x), int(rect.y + rect.height + 6), 16, RAYWHITE);
 }
 void update_inventory(DemoApp *app, int level, Ray ray, bool click) {
     if (!IsWindowReady())
@@ -888,35 +1031,52 @@ void update_inventory(DemoApp *app, int level, Ray ray, bool click) {
     s.inventory_selection = stored[row];
     if (!take)
         return;
-    float reach = 2.f;
-    auto *dim = world_get_dimension(&app->world, app->structure_dimensions[level]);
-    target(s.rooms[level], dim, ray, &reach);
-    if (reach < 1.5f) {
-        note(s, "Make room to take out the item");
-        return;
-    }
+    const auto eye=wp(app,level,ray.position);
+    const auto hit=demo_interaction_ray(app,eye,ray.direction,2.f);
+    if (hit.source_distance<1.5f) return;
     const auto action = "item_take/" + std::to_string(s.inventory_selection);
     if (demo_request_structure_action(app, level, action)) {
         inventory_open(app, false);
         return;
     }
+    if (!structure_x_handle_item(app,level,action,local_owner(app),eye,ray.direction,&hit)) return;
     auto &i = s.items[s.inventory_selection];
-    i.stored = false;
-    i.owner = 0;
-    i.level = level;
-    i.position = ray.position + ray.direction * (reach * .66f);
-    i.velocity = {};
     inventory_open(app, false);
     s.held = s.inventory_selection;
-    s.grab_distance = reach * .66f;
+    s.grab_distance = i.grip_distance;
     i.grabbed = true;
     i.grabber = local_owner(app);
     play("click2");
     ++s.revision;
 }
+void show_forming_portal(DemoApp* app) {
+    auto& s=app->structure_x;
+    if(s.warp_from<0 || s.warp_to<0)return;
+    auto* dim=world_get_dimension(&app->world,app->structure_dimensions[s.warp_from]);
+    if(!dim)return;
+    auto& room=s.rooms[s.warp_from];
+    if(s.warp_time<device().create || s.warp_time>=device().open) {
+        if(room.forming_portal!=invalid_id)dimension_remove_mesh(dim,room.forming_portal);
+        room.forming_portal=invalid_id;return;
+    }
+    if(room.forming_geometry==invalid_id) {
+        room.forming_geometry=dimension_add_geometry(dim,make_sphere_geometry());
+        if(auto* g=arena_get(&dim->geometries,room.forming_geometry))g->lod_geometry=room.forming_geometry;
+    }
+    const float appearance=std::clamp((s.warp_time-device().create)/(device().open-device().create),0.f,1.f);
+    const float diameter=.15f*appearance;
+    auto* mesh=arena_get(&dim->meshes,room.forming_portal);
+    if(!mesh) {
+        MeshInstance seed{};seed.geometry=room.forming_geometry;seed.color=BLACK;seed.lit=seed.draw_edges=false;
+        seed.origin=wp(app,s.warp_from,{s.warp_position.x,device().portal_height,s.warp_position.z});
+        room.forming_portal=dimension_add_mesh(dim,seed);mesh=arena_get(&dim->meshes,room.forming_portal);
+    }
+    if(mesh) {mesh->se3=MatrixScale(diameter,diameter,diameter);mesh->bounds_radius=diameter*.5f;}
+}
 void install_warp(DemoApp *app) {
     auto &s = app->structure_x;
-    if (s.warp_from < 0 || s.warp_to < 0 || s.warp_time < 1.3f)
+    show_forming_portal(app);
+    if (s.warp_from < 0 || s.warp_to < 0 || s.warp_time < device().open || s.warp_entered)
         return;
     auto *dim = world_get_dimension(&app->world, app->structure_dimensions[s.warp_from]);
     if (!dim)
@@ -926,9 +1086,10 @@ void install_warp(DemoApp *app) {
         return;
     Portal gate{};
     gate.shape = PortalShape::sphere;
-    const Vector3 source{s.warp_position.x, 1.15f, s.warp_position.z};
+    gate.distance_animated = true;
+    const Vector3 source{s.warp_position.x, device().portal_height, s.warp_position.z};
     gate.source.center = wp(app, s.warp_from, source);
-    gate.destination.center = wp(app, s.warp_to, destinations[s.warp_to]);
+    gate.destination.center = wp(app, s.warp_to, device().destinations[s.warp_to]);
     if (room.cube_portal < dim->portals.size())
         dim->portals[room.cube_portal] = gate;
     else
@@ -940,92 +1101,83 @@ void update_warp(DemoApp *app, int level, Vector3 feet, float dt) {
         return;
     const float prev = s.warp_time;
     s.warp_time = std::min(2.f, s.warp_time + dt);
-    if (prev < .24f && s.warp_time >= .24f)
-        play("portcube_spring");
-    if (prev < .8f && s.warp_time >= .8f)
+    if(prev < device().open && s.warp_time>=device().create)show_forming_portal(app);
+    if (prev < device().create && s.warp_time >= device().create)
         play("portal_create");
-    if (prev < 1.3f && s.warp_time >= 1.3f) {
+    if (prev < device().open && s.warp_time >= device().open) {
         install_warp(app);
-        s.cube_level = s.warp_to;
-        s.cube_position = destinations[s.warp_to];
-        s.cube_position.y = .25f;
-        sync_room(app, s.warp_from);
-        if (s.warp_from != s.warp_to)
-            sync_room(app, s.warp_to);
         play("portal_open2");
         ++s.revision;
     }
-    if (s.warp_time > 1.3f && level == s.warp_to &&
-        (s.previous_level == s.warp_from || s.warp_from == s.warp_to) &&
-        Vector3DistanceSqr(feet, destinations[level]) < 5.f) {
-        auto *prev_dim = world_get_dimension(&app->world, app->structure_dimensions[s.warp_from]);
-        set_portal(prev_dim, s.rooms[s.warp_from].cube_portal, false);
-        s.warp_to = s.warp_from = -1;
-        s.warp_time = 0;
-        play("portal_transfer");
-        play("portcube_land");
+    // Godot's Area3D transfers the body on a fixed physics frame during descent.
+    constexpr float tick_roundoff = 1e-5f;
+    if (prev + tick_roundoff < device().transfer && s.warp_time + tick_roundoff >= device().transfer) {
+        s.cube_level = s.warp_to;
+        s.cube_position = device().destinations[s.warp_to];
+        s.cube_position.y = device().rest_height;
+        sync_room(app, s.warp_from);
+        if (s.warp_from != s.warp_to)
+            sync_room(app, s.warp_to);
         ++s.revision;
     }
-}
-void loop_sound(const char *next, float volume) {
-    if (!IsWindowReady())
-        return;
-    if (ambient != next) {
-        auto it = sounds.find(ambient);
-        if (it != sounds.end() && it->second.frameCount)
-            StopSound(it->second);
-        ambient = next;
+    if (prev < device().land) {
+        if (s.cube_level != level) sync_room(app, s.cube_level);
+        if (s.warp_time >= device().land) play("portcube_land");
     }
-    if (ambient.empty())
-        return;
-    auto sound = source_sound(ambient);
-    if (sound.frameCount) {
-        SetSoundVolume(sound, volume);
-        if (!IsSoundPlaying(sound))
-            PlaySound(sound);
+    if (!s.warp_entered && s.warp_time >= device().open && level == s.warp_to &&
+        (s.previous_level == s.warp_from || s.warp_from == s.warp_to) &&
+        Vector3DistanceSqr(feet, device().destinations[level]) < 5.f) {
+        s.warp_entered=true;
+        set_portal(world_get_dimension(&app->world,app->structure_dimensions[s.warp_from]),s.rooms[s.warp_from].cube_portal,false);
+        play("portal_transfer");++s.revision;
+    }
+    if(s.warp_entered && s.warp_time>=device().land) {
+        s.warp_to=s.warp_from=-1;s.warp_time=0;s.warp_entered=false;++s.revision;
     }
 }
-void room_sounds(DemoApp *app, Dimension *dim, int level, const PlayerEntity *player, Vector3 feet, float dt) {
-    auto &s = app->structure_x;
+const std::string& footstep_bank(int level, Vector3 feet) {
+    const auto& info = rooms()[level];
+    for (const auto& zone : info.zones) {
+        const auto local = Vector3Transform(feet, MatrixInvert(transform(room_asset(level), zone.node)));
+        if (std::abs(local.x) <= zone.half.x && std::abs(local.y) <= zone.half.y &&
+            std::abs(local.z) <= zone.half.z)
+            return zone.bank;
+    }
+    return info.step_bank;
+}
+void room_sounds(DemoApp* app, Dimension* dim, int level, const PlayerEntity* player, Vector3 feet, float dt) {
+    auto& s = app->structure_x;
     const float walked =
         s.previous_level == level ? std::hypot(feet.x - s.previous_feet.x, feet.z - s.previous_feet.z) : 0.f;
     s.step_time += dt;
     if (player->on_ground && ((walked > .002f && s.step_time > (app->input.sprint ? .29f : .45f)) ||
                               (s.previous_level == level && !s.step_grounded))) {
-        const bool carpet =
-            level == 2 && (std::abs(feet.x) <= 2 && std::abs(feet.y) <= 1 && feet.z >= 0 && feet.z <= 3);
-        const bool water = level == 3 && (std::abs(feet.x - 24.125f) <= 3.375f &&
-                                          std::abs(feet.y + 8.125f) <= 1 && std::abs(feet.z) <= 4.75f);
-        auto step = std::string("steps_") +
-                    (carpet  ? "carpet_"
-                     : water ? "shallow_water_"
-                             : "default_") +
-                    std::to_string((++s.step_index) % 6);
+        const auto step =
+            "steps_" + std::string(footstep_bank(level, feet)) + "_" + std::to_string((++s.step_index) % 6);
         play(step.c_str(), app->input.sprint ? .45f : .28f);
         s.step_time = 0;
     }
     s.step_grounded = player->on_ground;
     float nearest = 25;
-    for (const auto &p : dim->portals)
+    for (const auto& p : dim->portals)
         if (p.enabled && p.shape == PortalShape::sphere)
             nearest = std::min(nearest, Vector3DistanceSqr(feet, meters(p.source.center, dim->chunk_size_m)));
     if (nearest < 25)
-        loop_sound("portal_ambient", (1.f - std::sqrt(nearest) / 5.f) * .3f);
-    else if (level == 3)
-        loop_sound("amb_calm_sea", .02f);
+        room_audio.loop("portal_ambient", (1.f - std::sqrt(nearest) / 5.f) * .3f);
     else
-        loop_sound("", 0);
+        room_audio.loop(rooms()[level].ambient_loop.c_str(), rooms()[level].ambient_volume);
 }
 } // namespace
+const char* structure_x_step_bank(int level, Vector3 feet) {
+    return level >= 0 && level < int(rooms().size()) ? footstep_bank(level, feet).c_str() : "";
+}
 bool structure_x_modal(const DemoApp *app) {
-    return app && (app->structure_x.inventory || app->structure_x.active_puzzle >= 0 || app->structure_x.dead);
+    return app && (app->structure_x.inventory || app->structure_x.dead);
 }
 void structure_x_update(DemoApp *app, Dimension *dim, float dt) {
-    if (!app || !dim || dt <= 0)
+    if (!app || !app->structure_x.initialized || !dim || dt <= 0)
         return;
     int level = level_for(app, app->dimension_id);
-    if (level < 0)
-        return;
     auto *player = arena_get(&dim->players, app->local_player_id);
     if (!player)
         return;
@@ -1042,116 +1194,106 @@ void structure_x_update(DemoApp *app, Dimension *dim, float dt) {
     s.inventory_was_down = tab;
     s.grab_was_down = grab;
     s.elapsed += dt;
-    s.feedback_time = std::max(0.f, s.feedback_time - dt);
-    s.prompt.clear();
+    s.cube_error_time = std::max(0.f, s.cube_error_time - dt);
+    s.press_time = std::max(0.f, s.press_time - dt);
+    s.pointer = StructureXState::Pointer::crosshair;
     Vector3 feet = meters(player_feet_pos(dim, player), dim->chunk_size_m);
-    Ray ray{feet + Vector3{0, player->eye_height + player->camera_y_offset, 0},
+    Ray ray{feet + Vector3{0, demo_camera_eye_height(app, player), 0},
             forward_from_angles(player->yaw, player->pitch)};
-    if (s.previous_level != level) {
-        if (s.held >= 0 && s.items[s.held].level != level)
-            s.held = -1;
-        if (s.inventory)
-            inventory_open(app, false);
-        s.active_puzzle = -1;
-    }
-    if (feet.y < -50)
-        s.dead = true;
-    if (s.dead) {
-        if (pickup || click || (window && IsKeyPressed(KEY_ENTER))) {
-            s.dead = false;
-            demo_travel_to(app, app->dimension_id, structure_x_spawn(level), PI, 0);
+    if (s.previous_level != level && s.inventory)
+        inventory_open(app, false);
+    if (level >= 0) {
+        if (feet.y < -50) s.dead = true;
+        if (s.dead) {
+            if (pickup || click || (window && IsKeyPressed(KEY_ENTER)))
+                demo_respawn_player(app);
+            return;
         }
-        return;
+        if (!dim->water.vertices.empty()) dim->water.time = s.elapsed;
+        update_warp(app, level, feet, dt);
+        sync_room(app, level);
     }
-    if (level == 3)
-        dim->water.time = s.elapsed;
-    if (level == 5) {
-        const float t = std::fmod(s.elapsed - s.bump_started, 1.f);
-        const float extra = (1.f - std::abs(2.f * t - 1.f)) * .756f;
-        for (const auto &ref : s.rooms[level].meshes)
-            if (ref.path == "bump") {
-                if (auto *m = arena_get(&dim->meshes, ref.mesh))
-                    m->origin = wp(app, level, ref.authored_center + Vector3{extra, -.057f, 0});
-            }
-    }
-    update_warp(app, level, feet, dt);
-    update_items(app, dim, level, dt);
-    sync_room(app, level);
-    if (s.active_puzzle < 0 && (open_inv || (s.inventory && app->frame_input.escape_pressed)))
+    if (level >= 0 && (open_inv || (s.inventory && app->frame_input.escape_pressed)))
         inventory_open(app, !s.inventory);
     if (s.inventory) {
         s.previous_level = level;
         update_inventory(app, level, ray, click);
         return;
     }
-    if (level == 5)
-        structure_x_puzzles_update(app, dim, ray.position, ray.direction, dt);
-    if (s.active_puzzle >= 0) {
-        s.previous_level = level;
-        return;
+    const WorldPos origin=worldpos_offset(player_feet_pos(dim,player),
+        {0,demo_camera_eye_height(app,player),0},dim->chunk_size_m);
+    constexpr float reach=2.f;
+    if(level<0 && s.held<0) {
+        // A distant portal cannot put a nearby interactive object under the reticle.
+        // Walking in a terrain-only world needs no per-mesh picking pass.
+        PortalRaySegment segments[portal_max_crossings+1];
+        int count=portal_ray_segments(&app->world,origin,ray.direction,reach,segments);
+        bool candidate=false;
+        for(int i=0;i<count && !candidate;++i) {
+            const int location=structure_x_item_location(app,segments[i].origin.dimension);
+            candidate=location>=0 && (location<6 || std::any_of(s.items.begin(),s.items.end(),
+                [location](const auto& object){return object.level==location && !object.stored;}));
+        }
+        if(!candidate) { s.previous_level=level; s.hovered_puzzle=-1; return; }
     }
-    float reach = 2.f;
-    const auto *ref = target(s.rooms[level], dim, ray, &reach, s.held);
-    int item = ref ? item_for(ref->path) : -1;
+    const auto hit=demo_interaction_ray(app,origin,ray.direction,reach,player);
+    const int target_level = structure_x_item_location(app, hit.origin.dimension);
+    const StructureMeshRef *ref = nullptr;
+    s.hovered_puzzle = -1;
+    auto *target_dim = world_get_dimension(&app->world, hit.origin.dimension);
+    if (target_level >= 0 && target_dim) {
+        ref=picked_mesh(s.rooms[target_level],hit);
+        if (target_level == structure_x_puzzle_level())
+            structure_x_puzzles_update(app, target_dim, hit, click || pickup);
+    }
+    const int item = ref ? ref->prop_id : -1;
     if (s.held >= 0) {
+        s.pointer = StructureXState::Pointer::grab;
         if (window)
             s.grab_distance = std::clamp(s.grab_distance + GetMouseWheelMove() * .12f, 1.f, 2.f);
-        s.prompt = "Release right mouse to drop   Left click to throw";
-        move_held(app, dim, level, ray, !grab || click, click);
+        structure_x_move_held(app, dim, level, ray, !grab || click, click);
     } else if (item >= 0) {
-        s.prompt = std::string(item_names[item]) + "   E to store   Right mouse to grab";
+        s.pointer = StructureXState::Pointer::hand;
         if (grabbed && (!s.items[item].grabbed || s.items[item].grabber == local_owner(app))) {
             const auto action = "item_grab/" + std::to_string(item);
-            demo_request_structure_action(app, level, action);
-            s.items[item].grabbed = true;
-            s.items[item].grabber = local_owner(app);
-            s.held = item;
-            s.grab_distance = std::clamp(reach, 1.f, 2.f);
+            if (demo_request_structure_action(app,target_level,action)) {
+                s.items[item].grabbed=true;
+                s.items[item].grabber=local_owner(app);
+                s.items[item].grip_distance=std::clamp(hit.source_distance,1.f,2.f);
+            } else if (!structure_x_handle_item(app,target_level,action,local_owner(app),origin,ray.direction,&hit)) {
+                return;
+            }
+            s.held=item;
+            s.grab_distance=s.items[item].grip_distance;
         } else if (pickup) {
             const auto action = "item_store/" + std::to_string(item);
-            if (!demo_request_structure_action(app, level, action))
-                structure_x_handle_item(app, level, action, local_owner(app), ray.position, ray.direction);
+            if (!demo_request_structure_action(app, target_level, action))
+                structure_x_handle_item(app, target_level, action, local_owner(app), origin, ray.direction, &hit);
         }
-    } else if (ref) {
-        auto action = action_name(ref->path);
-        if (!action.empty()) {
-            s.prompt = action + "   E / left click";
-            if (click || pickup)
-                structure_x_activate(app, level, ref->path);
+    } else if ((ref && control_for(target_level, ref->path) != nullptr) || s.hovered_puzzle >= 0) {
+        if (click || pickup) {
+            s.press_time = 10.f / 60.f;
+            if (ref) structure_x_activate(app, target_level, ref->path);
         }
+        s.pointer = s.press_time > 0 || left || use ? StructureXState::Pointer::press : StructureXState::Pointer::point;
     }
-    room_sounds(app, dim, level, player, feet, dt);
+    if (level >= 0)
+        room_sounds(app, dim, level, player, feet, dt);
     s.previous_feet = feet;
     s.previous_level = level;
 }
+bool structure_x_uses_pointer(const DemoApp *app) {
+    return app && app->linked_worlds && (app->structure_x.pointer != StructureXState::Pointer::crosshair ||
+           structure_x_modal(app));
+}
 void structure_x_draw_hud(DemoApp *app) {
-    if (!app || !IsWindowReady())
-        return;
+    if (!app || !IsWindowReady()) return;
     auto &s = app->structure_x;
-    int w = GetScreenWidth(), h = GetScreenHeight(), level = level_for(app, app->dimension_id);
-    if (level < 0)
-        return;
-    if (s.dead) {
-        DrawRectangle(0, 0, w, h, {10, 12, 16, 186});
-        const char *msg = "Press Enter to return to the room";
-        DrawText(msg, (w - MeasureText(msg, 22)) / 2, h / 2, 22, RAYWHITE);
-        return;
-    }
-    if (s.inventory) {
-        draw_inventory(app);
-    } else {
-        if (level == 5)
-            structure_x_puzzles_draw(app);
-        if (s.active_puzzle < 0 && !s.prompt.empty()) {
-            int len = MeasureText(s.prompt.c_str(), 16);
-            DrawRectangle((w - len) / 2 - 6, h / 2 + 22, len + 12, 24, {12, 14, 19, 165});
-            DrawText(s.prompt.c_str(), (w - len) / 2, h / 2 + 26, 16, RAYWHITE);
-        }
-    }
-    if (s.feedback_time > 0 && !s.feedback.empty()) {
-        int len = MeasureText(s.feedback.c_str(), 18);
-        DrawText(s.feedback.c_str(), (w - len) / 2, h - 52, 18, ORANGE);
-    }
+    if (s.dead) return;
+    if (s.inventory) { draw_inventory(app); return; }
+    const auto cursor = renderer_texture(&app->renderer, 860 + static_cast<int>(s.pointer));
+    if (cursor.id)
+        DrawTexture(cursor, (GetScreenWidth()-cursor.width)/2, (GetScreenHeight()-cursor.height)/2, WHITE);
 }
 
 namespace {
@@ -1273,7 +1415,8 @@ bool read_state(StructureXState *s, const std::string &data) {
     p.cube_code = r.bounded(999);
     p.display_code = r.bounded(999);
     p.sky = r.bounded(6);
-    int flags = r.bounded(15);
+    int flags = r.bounded(31);
+    p.warp_entered=(flags&16)!=0;
     p.tunnel_open = flags & 1;
     p.portal_created = flags & 2;
     p.portal_open = flags & 4;
@@ -1285,7 +1428,7 @@ bool read_state(StructureXState *s, const std::string &data) {
     if ((p.warp_from < 0) != (p.warp_to < 0) || p.warp_time < 0)
         return false;
     for (auto &i : p.items) {
-        i.level = r.bounded(5);
+        i.level = r.bounded(5 + max_dimensions);
         i.position = r.vector();
         i.velocity = r.vector();
         i.stored = r.bounded(1) != 0;
@@ -1303,11 +1446,10 @@ bool read_state(StructureXState *s, const std::string &data) {
             if (std::abs(slot.x) > 1.f || std::abs(slot.y) > 1.f)
                 r.valid = false;
         }
-    constexpr int sizes[] = {16, 128, 64, 64, 20, 25, 25, 25};
     for (size_t n = 0; n < p.puzzle_cells.size() && r.valid; ++n) {
         auto read_board = [&]() {
             auto cells = r.board();
-            if (!cells.empty() && static_cast<int>(cells.size()) != sizes[n])
+            if (!cells.empty() && cells.size() != structure_x_puzzle_cell_count(n))
                 r.valid = false;
             return cells;
         };
@@ -1329,6 +1471,7 @@ bool read_state(StructureXState *s, const std::string &data) {
     s->portal_created = p.portal_created;
     s->portal_open = p.portal_open;
     s->displays_enabled = p.displays_enabled;
+    s->warp_entered=p.warp_entered;
     s->warp_from = p.warp_from;
     s->warp_to = p.warp_to;
     s->warp_position = p.warp_position;
@@ -1356,7 +1499,8 @@ static std::string write_state(const StructureXState &s, bool shared) {
     w.number(s.cube_code);
     w.number(s.display_code);
     w.number(s.sky);
-    w.number(s.tunnel_open | (s.portal_created << 1) | (s.portal_open << 2) | (s.displays_enabled << 3));
+    w.number(unsigned(s.tunnel_open) | (unsigned(s.portal_created) << 1) | (unsigned(s.portal_open) << 2) |
+             (unsigned(s.displays_enabled) << 3) | (unsigned(s.warp_entered) << 4));
     w.number(s.warp_from + 1);
     w.number(s.warp_to + 1);
     w.vector(s.warp_position);
@@ -1420,21 +1564,20 @@ static void rebuild_room_instances(DemoApp *app, Dimension *dim, int level) {
             dimension_remove_mesh(dim, ref.mesh);
             ref.mesh = invalid_id;
         }
-        if (had_mesh || (item_for(ref.path) < 0 && !under(ref.path, "port_cube")))
+        if (had_mesh || (ref.prop_id < 0 && !ref.device_part))
             instantiate(dim, ref, level, app, {});
     }
     set_room_environment(dim, level);
     scene_portals(app, dim, level, room_asset(level));
     structure_x_build_lights(app, dim, level);
     sync_room(app, level);
-    if (level == 5) {
-        s.bump_started = s.elapsed;
+    room.animation_start=s.elapsed;
+    if (level == structure_x_puzzle_level()) {
         for (auto &drawn : s.drawn_puzzle_cells) drawn.clear();
     }
     if (app->dimension_id == app->structure_dimensions[level]) {
         structure_x_stop_audio();
-        if (level == 3)
-            loop_sound("amb_calm_sea", .02f);
+        room_audio.loop(rooms()[level].ambient_loop.c_str(),rooms()[level].ambient_volume);
     }
 }
 bool structure_x_reload_room(DemoApp *app, int level) {
@@ -1445,24 +1588,18 @@ bool structure_x_reload_room(DemoApp *app, int level) {
         return false;
     auto &s = app->structure_x;
     if (s.warp_to >= 0) {
-        note(s, "Finish the PortCube transfer before reloading");
+
         return false;
     }
     if (demo_request_structure_action(app, level, "room_refresh")) {
         s.pending_reload = level;
-        note(s, "Requesting room state from host");
+
         return true;
     }
-    if (level == 0)
-        s.sky = 1;
-    if (level == 1) {
-        s.tunnel_open = false;
-        s.portal_created = false;
-        s.portal_open = false;
-        s.displays_enabled = true;
-        s.display_code = 0;
-    }
-    if (level == 5) {
+    const auto channels=channels_for(s);
+    for (const auto& [name,value] : rooms()[level].defaults)
+        if (const auto* channel=room_channel(channels,name)) channel->set(value);
+    if (level == structure_x_puzzle_level()) {
         for (auto &cells : s.puzzle_cells)
             cells.clear();
         for (auto &stack : s.puzzle_history)
@@ -1470,27 +1607,26 @@ bool structure_x_reload_room(DemoApp *app, int level) {
         for (auto &stack : s.puzzle_future)
             stack.clear();
         structure_x_puzzles_init(&s);
-        s.active_puzzle = -1;
         s.puzzle_rule = 0;
         s.puzzle_cursor = 0;
     }
     if (s.cube_level == level) {
         s.cube_code = 0;
-        s.cube_position = destinations[level];
-        s.cube_position.y = .25f;
+        s.cube_position = device().destinations[level];
+        s.cube_position.y = device().rest_height;
     }
     for (int n = 0; n < 6; ++n) {
         auto &item = s.items[n];
-        if (item_sources[n] != level || item.level != level || item.stored || item.grabbed)
+        if (props()[n].scene != level || item.level != level || item.stored || item.grabbed)
             continue;
         remove_mass(app, item);
         item = StructureItem{};
         item.level = level;
-        item.position = position(transform(room_asset(level), item_paths[n]));
+        item.position = position(transform(room_asset(level), props()[n].path));
     }
     rebuild_room_instances(app, dim, level);
     ++s.revision;
-    note(s, "Room reloaded");
+
     return true;
 }
 bool structure_x_load_shared(DemoApp *app, const std::string &data) {
@@ -1521,6 +1657,10 @@ bool structure_x_load_shared(DemoApp *app, const std::string &data) {
             s.held = -1;
         remove_mass(app, i);
     }
+    // A previous snapshot may have left a visible prop outside its authored
+    // family. Its old renderable must disappear when stored or moved elsewhere.
+    for (int loc = 6; loc < int(s.rooms.size()); ++loc)
+        if (!s.rooms[loc].meshes.empty()) sync_room(app,loc);
     for (int n = 0; n < 6; ++n) {
         sync_room(app, n);
         auto *d = world_get_dimension(&app->world, app->structure_dimensions[n]);
@@ -1534,49 +1674,16 @@ bool structure_x_load_shared(DemoApp *app, const std::string &data) {
             auto *dim = world_get_dimension(&app->world, app->dimension_id);
             if (dim)
                 rebuild_room_instances(app, dim, level);
-            note(s, "Room refreshed from host");
+
         }
     }
     install_warp(app);
     return true;
 }
 
-void structure_x_cross_held(DemoApp *app, const Portal &gate) {
-    if (!app)
-        return;
-    auto &s = app->structure_x;
-    if (s.held < 0)
-        return;
-    const int source = level_for(app, gate.source.center.dimension),
-              dest = level_for(app, gate.destination.center.dimension);
-    if (source < 0 || dest < 0) {
-        s.held = -1;
-        return;
-    }
-    auto &i = s.items[s.held];
-    if (i.level != source)
-        return;
-    auto *dim = world_get_dimension(&app->world, gate.source.center.dimension);
-    auto *mass = dim ? arena_get(&dim->physics.masses, i.mass) : nullptr;
-    WorldPos at = mass ? mass->pos : wp(app, source, i.position);
-    if (source == dest && Vector3LengthSqr(world_delta_meters(at, gate.destination.center, 16)) <
-                              Vector3LengthSqr(world_delta_meters(at, gate.source.center, 16)))
-        return;
-    i.position = meters(portal_map_position(gate, at, 16, 16), 16);
-    i.velocity = portal_map_vector(gate, mass ? physics_mass_velocity(mass, 16, substep(dim)) : i.velocity);
-    const auto rotation = QuaternionNormalize(QuaternionFromMatrix(portal_linear_transform(gate)));
-    i.rotation = QuaternionMultiply(rotation, i.rotation);
-    i.angular_velocity = {};
-    i.level = dest;
-    remove_mass(app, i);
-    sync_room(app, source);
-    sync_room(app, dest);
-    ++s.revision;
-}
-
-bool structure_x_handle_item(DemoApp *app, int level, const std::string &action, u64 peer, Vector3 eye,
-                             Vector3 forward) {
-    if (!app || level < 0 || level >= 6 || !action.starts_with("item_") || action.size() < 3)
+bool structure_x_handle_item(DemoApp *app, int level, const std::string &action, u64 peer, WorldPos eye,
+                             Vector3 forward, const InteractionRay* selection) {
+    if (!app || level < 0 || level >= 6 + int(max_dimensions) || !action.starts_with("item_") || action.size() < 3)
         return false;
     const size_t slash = action.find('/');
     if (slash == action.npos || slash + 2 != action.size() || action.back() < '0' || action.back() > '5')
@@ -1585,31 +1692,50 @@ bool structure_x_handle_item(DemoApp *app, int level, const std::string &action,
     auto verb = action.substr(0, slash);
     auto &s = app->structure_x;
     auto &i = s.items[n];
-    auto *dim = world_get_dimension(&app->world, app->structure_dimensions[level]);
+    auto *dim = world_get_dimension(&app->world, item_dimension(app,level));
     if (!dim)
         return false;
-    const Ray ray{eye, safe_norm(forward)};
-    float reach = 2.f;
+    auto* source=world_get_dimension(&app->world,eye.dimension);
+    if (!source) return false;
+    const PlayerEntity* observer=nullptr;
+    for (u32 slot=0; slot<max_players; ++slot)
+        if (app->remote_peer_ids[slot]==peer && app->remote_dimension_ids[slot]==eye.dimension)
+            observer=arena_get(&source->players,app->remote_player_ids[slot]);
+    InteractionRay queried{};
+    if (!selection && (verb=="item_take" || verb=="item_grab" || verb=="item_store")) {
+        queried=demo_interaction_ray(app,eye,forward,2.f,observer);
+        selection=&queried;
+    }
     if (verb == "item_take") {
-        if (!i.stored || i.owner != peer)
+        if (!i.stored || i.owner != peer || eye.dimension!=item_dimension(app,level) ||
+            selection->source_distance<1.5f)
             return false;
-        target(s.rooms[level], dim, ray, &reach);
-        if (reach < 1.5f)
-            return false;
+        const float grip_distance=std::min(2.f,selection->source_distance)*.66f;
+        PortalRaySegment segments[portal_max_crossings+1];
+        const int count=portal_ray_segments(&app->world,eye,forward,grip_distance,segments);
+        if (!count) return false;
+        const auto& hand=segments[count-1];
+        level=structure_x_item_location(app,hand.origin.dimension);
+        if (level<0) return false;
+        dim=world_get_dimension(&app->world,hand.origin.dimension);
         i.stored = false;
         i.owner = 0;
         i.level = level;
-        i.position = eye + ray.direction * (reach * .66f);
+        i.position = meters(hand.origin,dim->chunk_size_m)+hand.direction*hand.length;
+        i.grip_distance=grip_distance;
         i.velocity = {};
     } else if (verb == "item_store" || verb == "item_grab") {
-        if (i.level != level || i.stored || (i.grabbed && i.grabber != peer))
+        if (i.level != level || i.stored || (i.grabbed && i.grabber != peer) ||
+            selection->origin.dimension!=item_dimension(app,level))
             return false;
-        const auto *hit = target(s.rooms[level], dim, ray, &reach);
-        if (!hit || item_for(hit->path) != n)
+        const auto *picked=picked_mesh(s.rooms[level],*selection);
+        if (!picked || picked->prop_id!=n)
             return false;
         if (verb == "item_grab") {
             i.grabbed = true;
             i.grabber = peer;
+            i.grip_distance = std::clamp(selection->source_distance,1.f,2.f);
+            if (i.mass == invalid_id) update_items(app,dim,level,0);
         } else {
             i.stored = true;
             i.owner = peer;
@@ -1621,11 +1747,7 @@ bool structure_x_handle_item(DemoApp *app, int level, const std::string &action,
     } else if (verb == "item_drop" || verb == "item_throw") {
         if (!i.grabbed || i.grabber != peer || i.stored)
             return false;
-        target(s.rooms[level], dim, ray, &reach, n);
-        remove_mass(app, i);
-        i.level = level;
-        i.position = eye + ray.direction * std::clamp(reach - .25f, .35f, 1.35f);
-        i.velocity = verb == "item_throw" ? ray.direction * 8.f : Vector3{};
+        steer_item(app,n,eye,safe_norm(forward),i.grip_distance,verb == "item_throw",observer);
         i.grabbed = false;
         i.grabber = 0;
     } else
@@ -1635,17 +1757,6 @@ bool structure_x_handle_item(DemoApp *app, int level, const std::string &action,
     return true;
 }
 
-bool structure_x_validate_action(DemoApp *app, int level, const std::string &path, Vector3 eye,
-                                 Vector3 forward) {
-    if (!app || level < 0 || level >= 6 || action_name(path).empty())
-        return false;
-    auto *dim = world_get_dimension(&app->world, app->structure_dimensions[level]);
-    if (!dim)
-        return false;
-    float reach = 2.08f;
-    const auto *ref = target(app->structure_x.rooms[level], dim, {eye, safe_norm(forward)}, &reach);
-    return ref && ref->path == path;
-}
 void structure_x_release_peer(DemoApp *app, u64 peer) {
     for (auto &item : app->structure_x.items)
         if (item.grabbed && item.grabber == peer) {
@@ -1654,24 +1765,37 @@ void structure_x_release_peer(DemoApp *app, u64 peer) {
             ++app->structure_x.revision;
         }
 }
-void structure_x_service_remote(DemoApp *app, float dt) {
-    if (!app || !app->linked_worlds)
-        return;
-    auto &s = app->structure_x;
-    if (s.warp_from >= 0 && level_for(app, app->dimension_id) < 0)
-        update_warp(app, -1, {}, dt);
+void structure_x_service_remote(DemoApp* app, float dt) {
+    if (!app || !app->structure_x.initialized) return;
+    auto& s = app->structure_x;
+    for (int n = 0; n < int(s.items.size()); ++n) {
+        auto& item = s.items[n];
+        if (!item.grabbed || item.grabber == local_owner(app)) continue;
+        for (u32 slot = 0; slot < max_players; ++slot) {
+            if (app->remote_peer_ids[slot] != item.grabber) continue;
+            auto* dim = world_get_dimension(&app->world, app->remote_dimension_ids[slot]);
+            auto* player = dim ? arena_get(&dim->players, app->remote_player_ids[slot]) : nullptr;
+            if (player)
+                steer_item(app, n, worldpos_offset(player_eye_pos(dim,player),{0,player->camera_y_offset,0},dim->chunk_size_m), forward_from_angles(player->yaw, player->pitch),
+                           item.grip_distance, false, player);
+            break;
+        }
+    }
+    if (s.warp_from >= 0 && level_for(app, app->dimension_id) < 0) update_warp(app, -1, {}, dt);
 }
 void structure_x_peer_arrived(DemoApp *app, int from, int to, Vector3 feet) {
     if (!app || from < 0 || to < 0)
         return;
     auto &s = app->structure_x;
-    if (s.warp_from != from || s.warp_to != to || s.warp_time < 1.3f ||
-        Vector3DistanceSqr(feet, destinations[to]) >= 5.f)
+    if (s.warp_from != from || s.warp_to != to || s.warp_time < device().open ||
+        Vector3DistanceSqr(feet, device().destinations[to]) >= 5.f)
         return;
     set_portal(world_get_dimension(&app->world, app->structure_dimensions[from]), s.rooms[from].cube_portal,
                false);
-    s.warp_to = s.warp_from = -1;
-    s.warp_time = 0;
+    s.warp_entered=true;
+    if(s.warp_time>=device().land) {
+        s.warp_to=s.warp_from=-1;s.warp_time=0;s.warp_entered=false;
+    }
     ++s.revision;
 }
 } // namespace ol

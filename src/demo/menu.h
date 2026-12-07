@@ -48,6 +48,7 @@ enum PauseControl : u32 {
     pause_control_lighting_radius,
     pause_control_fullscreen,
     pause_control_fps_counter,
+    pause_control_head_bob,
     pause_control_lighting_enabled,
     pause_control_lighting_jitter,
     pause_control_lighting_corner_merge,
@@ -84,6 +85,7 @@ struct PauseScreen {
     bool fullscreen = false;
     bool show_fps = false;
     RadianceCascadeSettings lighting{};
+    bool head_bob = true;
 };
 
 struct MenuHit {

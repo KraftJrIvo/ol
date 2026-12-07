@@ -73,6 +73,7 @@ uniform float EMITTER_TOTAL_WEIGHT;
 uniform vec3 SKY_TOP_RADIANCE;
 uniform vec3 SKY_BOTTOM_RADIANCE;
 uniform int SKY_TEXTURE_ID;
+uniform float diffuseFill;
 uniform float MAX_TRACE_DISTANCE;
 
 struct Hit {
@@ -105,7 +106,7 @@ vec2 randomVec2(inout uint state) {
 }
 
 vec3 environmentRadiance(vec3 direction) {
-    if (SKY_TEXTURE_ID >= 32) return 0.55 * pow(contentAlbedo(SKY_TEXTURE_ID, contentSkyUV(direction)), vec3(2.2));
+    if (SKY_TEXTURE_ID >= 32) return contentSkyLight(SKY_TEXTURE_ID, direction, SKY_BOTTOM_RADIANCE, SKY_TOP_RADIANCE);
     if (direction.y <= 0.0) return vec3(0.0);
     float height = sqrt(clamp(direction.y, 0.0, 1.0));
     return mix(SKY_BOTTOM_RADIANCE, SKY_TOP_RADIANCE, height);
@@ -537,6 +538,10 @@ vec3 tracePath(vec3 origin, vec3 direction, uint initialState, out float firstDi
         }
         if (primaryRay && hit.exists) firstDistance=hit.t;
         if (!hit.exists) {
+            if (primaryRay && SKY_TEXTURE_ID>=32) {
+                firstDistance=-1.0;
+                break;
+            }
             if (previousWasSpecular) radiance += throughput * environmentRadiance(direction);
             break;
         }
@@ -557,7 +562,7 @@ vec3 tracePath(vec3 origin, vec3 direction, uint initialState, out float firstDi
             previousWasSpecular = true;
         } else {
             float potential;
-            vec3 direct = localPunctual(hit.position,hit.normal,false,potential) + sampleDirectEmitters(hit, randomState) +
+            vec3 direct = vec3(diffuseFill) + localPunctual(hit.position,hit.normal,false,potential) + sampleDirectEmitters(hit, randomState) +
                 sampleDirectSky(hit, randomState)+rootPortalPoints(hit.position,hit.normal);
             radiance += throughput * albedo * direct;
             throughput *= albedo;
@@ -618,6 +623,7 @@ void main() {
     }
     vec3 linearColor = sum / float(SAMPLES_PER_PIXEL);
     vec3 display = pow(acesFilm(max(linearColor, vec3(0.0))), vec3(1.0 / 2.2));
+    if (primaryDepth<0.0) display=contentAlbedo(SKY_TEXTURE_ID,contentSkyUV(direction));
     if (DEPTH_FOG.w > 0.0) display=mix(display,DEPTH_FOG.rgb,clamp(primaryDepth/DEPTH_FOG.w,0.0,1.0));
     display=portalCameraFog.rgb+portalCameraFog.a*display;
     finalColor = vec4(display, 1.0);

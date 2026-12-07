@@ -4,4 +4,5 @@
 build
 build-*
 test-output
+__pycache__/
 ref

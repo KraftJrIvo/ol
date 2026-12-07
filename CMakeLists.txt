@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(OL VERSION 0.2.1 DESCRIPTION "small chunked 3d multiplayer engine prototype" LANGUAGES CXX C)
+project(OL VERSION 0.2.2 DESCRIPTION "small chunked 3d multiplayer engine prototype" LANGUAGES CXX C)
 
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 include(cmake/EmbedResources.cmake)
@@ -51,12 +51,13 @@ endif()
 embed_resources("${OL_SOURCE_DIR}/res" OL_EMBEDDED_SOURCES OL_RES EXCLUDE_EXTENSIONS ".rc" ".ico" ".txt")
 
 set(OL_ENGINE_SOURCES
-  src/demo/hub.cpp
-  src/demo/school_worlds.cpp
-  src/demo/structure_x.cpp
-  src/demo/structure_x_lights.cpp
-  src/demo/structure_x_puzzles.cpp
   src/engine/world.cpp
+  src/engine/assets.cpp
+  src/engine/wall_opening.cpp
+  src/engine/scene_animation.cpp
+  src/engine/audio_bank.cpp
+  src/engine/scene_boards.cpp
+  src/engine/scene_controls.cpp
   src/engine/portal.cpp
   src/engine/physics.cpp
   src/engine/physics_triangles.cpp
@@ -76,17 +77,25 @@ target_include_directories(ol_engine PUBLIC src PRIVATE "${CMAKE_CURRENT_BINARY_
 target_link_libraries(ol_engine PUBLIC raylib)
 target_compile_definitions(ol_engine PUBLIC RAYMATH_DISABLE_CPP_OPERATORS)
 
+add_library(ol_worlds STATIC
+  src/demo/hub.cpp
+  src/demo/school_worlds.cpp
+  src/demo/structure_x.cpp
+  src/demo/structure_x_puzzles.cpp
+)
+target_link_libraries(ol_worlds PUBLIC ol_engine)
+
 add_executable(ol ${OL_DEMO_SOURCES})
-target_link_libraries(ol PRIVATE ol_engine)
+target_link_libraries(ol PRIVATE ol_worlds)
 target_compile_definitions(ol PRIVATE
   "$<$<OR:$<CONFIG:Release>,$<CONFIG:MinSizeRel>,$<CONFIG:RelWithDebInfo>>:OL_DISABLE_RAYLIB_LOGGING>"
 )
 
 add_executable(ol_tests tests/engine_tests.cpp tests/linked_world_tests.cpp tests/structure_x_gameplay_tests.cpp tests/portal_crossing_benchmark.cpp tests/portal_appearance_tests.cpp)
 target_sources(ol_tests PRIVATE tests/structure_x_puzzle_tests.cpp src/demo/menu.cpp src/demo/demo.cpp)
-target_link_libraries(ol_tests PRIVATE ol_engine)
+target_link_libraries(ol_tests PRIVATE ol_worlds)
 add_executable(ol_school_tests tests/school_exploration_tests.cpp)
-target_link_libraries(ol_school_tests PRIVATE ol_engine)
+target_link_libraries(ol_school_tests PRIVATE ol_worlds)
 add_executable(ol_triangle_tests tests/static_triangle_tests.cpp)
 target_link_libraries(ol_triangle_tests PRIVATE ol_engine)
 

@@ -46,7 +46,7 @@ struct Route {
         auto *p = arena_get(&d->players, a.local_player_id);
         CameraView view{};
         view.anchor = player_feet_pos(d, p);
-        view.eye_height = p->eye_height + p->camera_y_offset;
+        view.eye_height = demo_camera_eye_height(&a,p);
         view.yaw = p->yaw;
         view.pitch = p->pitch;
         renderer_render_dimension_to_target(&a.renderer, d, view, a.local_player_id, &a.world);
@@ -131,7 +131,7 @@ struct Route {
     }
 };
 } // namespace
-int run_portal_crossing_benchmark(bool smooth_turn, bool present) {
+int run_portal_crossing_benchmark(bool smooth_turn, bool present, float lateral_offset) {
     SetTraceLogLevel(LOG_WARNING);
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
     InitWindow(1280, 720, "OL portal crossing benchmark");
@@ -158,7 +158,8 @@ int run_portal_crossing_benchmark(bool smooth_turn, bool present) {
         }
         Vector3 axis = world_delta_meters(gate->source.center, {}, 16);
         float yaw = std::atan2(axis.x, -axis.z);
-        demo_travel_to(app.get(), app->hub_dimension, {0, .01f, 0}, yaw, 0);
+        const Vector3 lateral={std::cos(yaw),0,std::sin(yaw)};
+        demo_travel_to(app.get(), app->hub_dimension, Vector3{0,.01f,0}+lateral*lateral_offset, yaw, 0);
         unsigned int query = 0;
         glGenQueries(1, &query);
         Route run{app.get(), query, route == 0 ? "School" : "Structure-X", present};

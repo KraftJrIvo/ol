@@ -44,6 +44,8 @@ struct NetPlayerState {
     char name[32]{};
     bool restore_applied = false;
     bool aim_ray_active = false;
+    // Uses the alignment padding in the original player packet. Zero is an unspecified eye height.
+    u16 view_height_mm = 0;
     ChunkCoord aim_ray_start_chunk{};
     Vector3 aim_ray_start_local = {0.0f, 0.0f, 0.0f};
     ChunkCoord aim_ray_end_chunk{};

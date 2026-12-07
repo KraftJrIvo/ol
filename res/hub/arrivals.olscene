@@ -1,0 +1,11 @@
+# Sign ID, dimension name, district, plaza angle, aperture, accent RGB, half extents (m)
+# followed by arrival XYZ (m), outward yaw (degrees), mounting and wall cut half-depth (m).
+0 "Starting corridor" arcade      0 door   205 160  93   .78 1.32 1      0    1.32  -1.996    0 wall     1.05
+1 "default"           terraces  -52 door   125 179 127  1.35 1.55 1       .5  1.55 -17.996    0 wall     1.05
+2 "hills"             terraces  -85 sphere 125 179 127  1.52 1.52 1.52    4    1.55  12.5    180 terrain  0
+3 "cave"              terraces -118 door   125 179 127  1.35 1.55 1       8    1.55  31.996  180 wall     1.05
+4 "school-flat207"    street     46 door   103 183 187   .72 1.25 1      3.996 1.25   0      -90 wall     1.62
+5 "school-hub"        street     72 door   103 183 187   .72 1.25 1     -2.4   1.25   5.596  180 wall     1.62
+6 "school-well"       street     98 sphere 103 183 187  1.52 1.52 1.52    .8   1.52  -2.8      0 marker   0
+7 "school-white"      street    124 door   103 183 187   .72 1.25 1      3.2   1.25  -8.36     0 existing 0
+8 "school-isle"       street    150 door   103 183 187   .72 1.25 1     -4.8   1.25   6.37   180 existing 1

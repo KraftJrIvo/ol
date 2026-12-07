@@ -18,3 +18,11 @@ vec2 contentSkyUV(vec3 direction) {
     return vec2(0.5 + atan(direction.z, direction.x) / 6.283185307,
                 min(acos(clamp(direction.y, -1.0, 1.0)) / 3.141592654, 0.9999999));
 }
+
+// The camera sees the panorama. For diffuse transport an authored broad sky
+// component supplies the low-frequency illumination absent from LDR artwork.
+// Both components are traced together so ceilings and tunnel walls occlude them.
+vec3 contentSkyLight(int id, vec3 direction, vec3 bottom, vec3 top) {
+    vec3 panorama=0.55*pow(contentAlbedo(id,contentSkyUV(direction)),vec3(2.2));
+    return panorama+mix(bottom,top,0.5+0.5*direction.y);
+}

@@ -1,6 +1,8 @@
 #version 430
 #include "portal_clip.glsl"
 #define PORTAL_VIEW
+uniform int unlitCamera;
+uniform int distanceAnimated;
 layout(binding=6) uniform sampler2D hitTextures[6];
 #include "content_texture.glsl"
 #include "punctual_lights.glsl"
@@ -61,6 +63,20 @@ void main() {
         link=range.x+11*LINK_INDEX;
         o=EYE;
         t=apertureDistance(link,o,d);
+        if (distanceAnimated!=0 && ps[link].w!=0 && t<PORTAL_FAR) {
+            mat3 inverseBasis=portalBasis(link+2);
+            vec3 local=inverseBasis*(o-ps[link].xyz), direction=inverseBasis*d;
+            float range=length(local);
+            float open=1.0-smoothstep(1.65,5.0,range);
+            vec3 surface=normalize(local+t*direction);
+            float wave=sin(dot(surface,vec3(12,8,-15))+0.72*RIM_TIME+
+                           sin(dot(surface,vec3(-5,9,3))-0.43*RIM_TIME));
+            float radius=mix(0.095+0.022*wave,1.0,open);
+            float a=dot(direction,direction), b=dot(local,direction), c=dot(local,local)-radius*radius;
+            float disc=b*b-a*c;
+            if (disc<=0.0) discard;
+            t=c/(-b+sqrt(disc));
+        }
         float depth=t/length(ray);
         if(t>=PORTAL_FAR || depth<=0.0 || depth>=CLIP.y) discard;
         gl_FragDepth=(CLIP.y-CLIP.x*CLIP.y/max(depth,CLIP.x))/(CLIP.y-CLIP.x);
@@ -89,11 +105,16 @@ void main() {
         mat3 inverseBasis = portalBasis(link+2);
         vec3 local = normalize(inverseBasis*(o+t*d-ps[link].xyz));
         vec3 normal = normalize(transpose(inverseBasis)*local);
-        float distanceWeight = smoothstep(1.3, 4.8, length(o-ps[link].xyz));
-        float ripple = 0.5 + 0.5*sin(dot(local,vec3(15,11,8)) + 0.55*RIM_TIME
-                                     + 1.5*sin(dot(local,vec3(-4,7,5))-0.27*RIM_TIME));
-        float rim = distanceWeight*(1.0-smoothstep(0.04,0.14+0.18*ripple,abs(dot(normal,d))));
-        display *= 1.0 - 0.96*rim;
+        float distanceToGate=length(o-ps[link].xyz);
+        float aperture=1.0-smoothstep(1.65,5.0,distanceToGate);
+        float phase=dot(local,vec3(9,17,5))+0.75*RIM_TIME;
+        float ripple=0.5+0.5*sin(phase+1.6*sin(dot(local,vec3(-11,3,7))-0.44*RIM_TIME));
+        float grazing=abs(dot(normal,d));
+        float rim=(1.0-smoothstep(0.02,0.20+0.18*ripple,grazing))*(1.0-aperture);
+        // Source portals swell and light up as the observer approaches. Fade
+        // the outer shell to dark at range and clear it fully before entry.
+        float opening=distanceAnimated!=0 ? max(0.12,sqrt(aperture)) : 1.0;
+        display*=mix(opening,1.0,aperture)*(1.0-0.96*rim);
     }
     finalColor=vec4(portalCameraFog.rgb+portalCameraFog.a*display,1);
 }

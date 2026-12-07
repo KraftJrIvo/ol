@@ -43,6 +43,15 @@ WorldPos portal_map_position(const Portal& portal, WorldPos point, float source_
     return worldpos_offset(portal.destination.center, portal_map_vector(portal, delta), destination_chunk_size);
 }
 
+WorldPos portal_map_avatar_feet(const Portal& portal, WorldPos feet, WorldPos mapped_eye,
+                                float eye_height, float source_chunk_size, float destination_chunk_size) {
+    // An upright avatar keeps its physical height through a scaled doorway.
+    // When gravity changes relative to the aperture, preserve the mapped eye.
+    if (safe_norm(portal_map_vector(portal, {0,1,0})).y > .9999f)
+        return portal_map_position(portal, feet, source_chunk_size, destination_chunk_size);
+    return worldpos_offset(mapped_eye, {0,-eye_height,0}, destination_chunk_size);
+}
+
 const Portal* portal_first_crossing(const Dimension* dim, WorldPos before, WorldPos after, float* fraction) {
     if (!dim || before.dimension != after.dimension) return nullptr;
     const Vector3 step = world_delta_meters(after, before, dim->chunk_size_m);
@@ -75,6 +84,38 @@ const Portal* portal_first_crossing(const Dimension* dim, WorldPos before, World
     }
     if (nearest && fraction) *fraction = best;
     return nearest;
+}
+
+int portal_ray_segments(const World* world, WorldPos origin, Vector3 direction, float reach,
+                        PortalRaySegment (&segments)[portal_max_crossings + 1]) {
+    if (!world || !std::isfinite(reach) || reach <= 0 || Vector3LengthSqr(direction) < 1e-12f) return 0;
+    direction = Vector3Normalize(direction);
+    float scale = 1, travelled = 0;
+    int count = 0;
+    while (const Dimension* dim = world_get_dimension(world, origin.dimension)) {
+        const float remaining = (reach - travelled) * scale;
+        const WorldPos end = worldpos_offset(origin, direction * remaining, dim->chunk_size_m);
+        float fraction = 1;
+        const Portal* gate = portal_first_crossing(dim, origin, end, &fraction);
+        const float length = fraction * remaining;
+        segments[count++] = {origin, direction, length, travelled, scale};
+        if (!gate || count > portal_max_crossings) break;
+        const Dimension* next = world_get_dimension(world, gate->destination.center.dimension);
+        if (!next) break;
+        const auto intersection = worldpos_offset(origin, direction * length, dim->chunk_size_m);
+        origin = portal_map_position(*gate, intersection, dim->chunk_size_m, next->chunk_size_m);
+        travelled += length / scale;
+        const Vector3 mapped = portal_map_vector(*gate, direction);
+        const float stretch = Vector3Length(mapped);
+        if (stretch < 1e-8f) break;
+        direction = mapped / stretch;
+        scale *= stretch;
+        constexpr float separation = .0002f;
+        if ((reach - travelled) * scale <= separation) break;
+        origin = worldpos_offset(origin, direction * separation, next->chunk_size_m);
+        travelled += separation / scale;
+    }
+    return count;
 }
 
 } // namespace ol

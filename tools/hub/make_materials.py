@@ -3,7 +3,7 @@ from pathlib import Path
 import argparse
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 
 OUTPUT = Path(__file__).resolve().parents[2] / "res" / "hub"
@@ -45,7 +45,8 @@ def concourse():
     metal |= (r > 2.47) & (r < 2.64) & (np.cos(angle * 48) > .84)
     color[metal] = (215, 173, 104)
     tone[metal] *= .45
-    Image.fromarray(np.clip(color + tone[..., None], 0, 255).astype("uint8")).save(OUTPUT / "concourse.png")
+    material=Image.fromarray(np.clip(color + tone[..., None], 0, 255).astype("uint8"))
+    material.resize((42*16,42*16),Image.Resampling.BOX).save(OUTPUT / "concourse.png")
 
 
 def glazed_panel():
@@ -79,34 +80,42 @@ def glazed_panel():
     d.rectangle((6, 228, 143, 233), fill=(224, 206, 171))
     d.rectangle((6, 234, 143, 239), fill=(146, 119, 88))
     d.rectangle((16, 252, 133, 283), outline=(193, 146, 107), width=2)
-    image.save(OUTPUT / "station_window.png")
+    image.resize((24,53),Image.Resampling.LANCZOS).save(OUTPUT / "station_window.png")
 
 
-def signs(font_path):
+def signs():
     names = ("Structure-X", "Playground", "Hills", "Cave", "Flat 207", "Dream Hub",
              "The Well", "White Room", "Isle", "Hub", "OL", "Structure-X", "School")
-    font = ImageFont.truetype(font_path, 49)
+    # The smallest fitted return plates are less than a metre wide. Give
+    # their text a single compact bitmap alphabet, with one cell per stroke.
+    glyphs={
+        "A":"25755", "B":"65656", "C":"34443", "D":"65556", "E":"74647",
+        "F":"74644", "G":"34553", "H":"55755", "I":"72227", "L":"44447",
+        "M":"57755", "N":"57775", "O":"25552", "P":"65644", "R":"65765",
+        "S":"34616", "T":"72222", "U":"55557", "V":"55552", "W":"55775",
+        "X":"55255", "Y":"55222", "0":"75557", "2":"71247", "7":"71122",
+        "-":"00700"," ":"00000"
+    }
     for index, name in enumerate(names):
-        image = Image.new("RGB", (512, 88), (33, 58, 60))
+        image = Image.new("RGB", (48,9), (33,58,60))
         d = ImageDraw.Draw(image)
-        d.rectangle((3, 3, 508, 84), outline=(184, 154, 102), width=2)
-        for x in (14, 497):
-            d.ellipse((x-2, 41, x+2, 45), fill=(193, 172, 126))
+        d.rectangle((0,0,47,8),outline=(147,133,95))
         text = name.upper()
-        gap = 4
-        width = sum(font.getlength(c) for c in text) + gap * (len(text)-1)
-        x = (512-width)/2
+        x = (48-(4*len(text)-1))//2
         for c in text:
-            d.text((x, 60), c, fill=(246, 231, 198), font=font, anchor="ls")
-            x += font.getlength(c) + gap
+            for y,row in enumerate(glyphs[c]):
+                for col in range(3):
+                    if int(row) & (4>>col):
+                        d.point((x+col,y+2),fill=(246,231,198))
+            x+=4
         image.save(OUTPUT / f"sign_{index}.png")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--font", default="DejaVuSans.ttf", help="path to DejaVu Sans")
-    args = parser.parse_args()
+    parser.add_argument("--font", help=argparse.SUPPRESS)  # Older bake scripts pass this option.
+    parser.parse_args()
     OUTPUT.mkdir(exist_ok=True)
     concourse()
     glazed_panel()
-    signs(args.font)
+    signs()

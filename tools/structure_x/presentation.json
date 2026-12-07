@@ -1,0 +1,61 @@
+{
+  "pixels_per_metre": 16,
+  "tiled_uv_materials": ["lvl/yn0/floor.png", "lvl/yn0/wall.png"],
+  "material_repeat_metres": {
+    "lvl/lvl0/cross.png": [1, 1],
+    "lvl/test0/texture_01.png": [1, 1],
+    "lvl/yn0/wall.png": [1, 2],
+    "lvl/yn0/floor.png": [1, 1],
+    "lvl/yn0/carpet.png": [4, 3],
+    "shader/material/concrete/concrete_tex_ld.png": [4, 4],
+    "lvl/liminal0/checker.jpg": [8, 8],
+    "lvl/neu/checker.png": [1, 1],
+    "gui/bg0.png": [0.5, 0.5],
+    "icon.png": [0.5, 0.5]
+  },
+  "prop_save_ids": ["lvl0/good", "lvl0/evil", "test0/ball1", "test0/ball2", "test0/ball3", "test0/cube"],
+  "rooms": {
+    "lvl0": {
+      "title": "Starting corridor",
+      "defaults": {"sky": 1},
+      "outputs": [["sky", "sky", 180, 181, 182, 183, 184, 185, 186]],
+      "sky": 181, "diffuse_fill": 0.1},
+    "test0": {
+      "title": "Test chamber",
+      "spawn": [3, 0, -3],
+      "defaults": {"cuts": 0, "displays": 1, "created": 0, "opened": 0, "display": 0},
+      "indicator_values": {"ne_path": "cuts", "openness": "opened", "existence": "created"},
+      "outputs": [["gate", 0, "cuts", "-"], ["gate", 1, "cuts", "-"], ["gate", 2, "cuts", "-"], ["gate", 3, "cuts", "-"], ["gate", 4, "created", "opened"], ["visibility", "portal1", "created", "!opened"], ["display", "combiner/7seg0", "display", "displays", 100], ["display", "combiner/7seg1", "display", "displays", 10], ["display", "combiner/7seg2", "display", "displays", 1]],
+
+      "sky": 144,
+      "portals": [
+        {"pair": ["spacecut1", "spacecut2"], "half": [0.5, 0.5], "enabled": false},
+        {"pair": ["spacecut3", "spacecut4"], "half": [0.5, 0.5], "enabled": false},
+        {"sphere": ["portal1", "portal1/dest"], "enabled": false},
+        {"sphere": ["portal2", "portal2/dest"]}
+      ]
+    },
+    "yn0": {
+      "title": "Apartment",
+      "sky": 181, "diffuse_fill": 0.1},
+    "liminal0": {
+      "title": "Liminal space",
+      "outputs": [["water", "water", "water_outline"]],
+      "sky": -1, "sky_color": [164, 177, 195], "fog_color": [136, 136, 136], "fog_end": 69.7},
+    "neu": {
+      "title": "Recursive portals",
+
+      "sky": 139, "diffuse_fill": 0.05,
+      "portals": [
+        {"pair": ["sc3_1/p", "sc3_2/p"], "half": [1, 1.75]},
+        {"pair": [
+          [[1,0,0],[0,1,0],[0,0,1],[0,1.75,-6.5]],
+          [[-1,0,0],[0,1,0],[0,0,-1],[0,1.75,7.5]]
+        ], "half": [1, 1.75]}
+      ]
+    },
+    "fs0": {
+      "title": "Symbol puzzles",
+      "sky": 181, "diffuse_fill": 0.1}
+  }
+}

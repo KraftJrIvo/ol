@@ -5,6 +5,7 @@
 namespace ol {
 
 struct Dimension;
+struct World;
 
 enum class PortalShape { flat, sphere };
 
@@ -20,6 +21,9 @@ struct Portal {
     PortalFrame source{};
     PortalFrame destination{};
     bool enabled = true;
+    // Camera-facing iris for portals which unfold as the viewer approaches.
+    // Its full physical aperture is visible before the crossing threshold.
+    bool distance_animated = false;
 };
 
 constexpr int portal_max_crossings = 3;
@@ -28,6 +32,20 @@ u32 dimension_add_portal(Dimension* dim, const Portal& portal);
 Matrix portal_linear_transform(const Portal& portal);
 Vector3 portal_map_vector(const Portal& portal, Vector3 vector);
 WorldPos portal_map_position(const Portal& portal, WorldPos point, float source_chunk_size, float destination_chunk_size);
+WorldPos portal_map_avatar_feet(const Portal& portal, WorldPos feet, WorldPos mapped_eye,
+                                float eye_height, float source_chunk_size, float destination_chunk_size);
 const Portal* portal_first_crossing(const Dimension* dim, WorldPos before, WorldPos after, float* fraction = nullptr);
+
+// Each segment is measured in its own dimension. scale converts metres
+// along the initial ray to metres along the current, possibly scaled ray.
+struct PortalRaySegment {
+    WorldPos origin{};
+    Vector3 direction{};
+    float length = 0;
+    float travelled = 0;
+    float scale = 1;
+};
+int portal_ray_segments(const World* world, WorldPos origin, Vector3 direction, float reach,
+                        PortalRaySegment (&segments)[portal_max_crossings + 1]);
 
 } // namespace ol

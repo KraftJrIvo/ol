@@ -1,0 +1,47 @@
+# area  session-name  baked-map  spawn (x y z)  yaw(rad)  sky RGB  horizon RGB
+area school-flat207 ultimatetest1 0 .04 0  2.55    210 198 183  244 234 218
+area school-hub hub               0 .04 0  -.35    149 141 171  205 188 210
+area school-well again            0 .04 0  0       219 215 211  246 241 235
+area school-white yn              0 .04 0  .25     225 225 225  249 249 249
+area school-isle isle          -3.6 .04 5  -.16    144 194 212  239 222 185
+
+# Ceiling panels and courtyard daylight. Intensity is linear RGB, range in metres.
+fixture 6.5 5.9 5 11
+panel 255 241 215 0.55
+ambient 0.50
+light school-isle -4 16 14  542 495 405 72
+
+# The Dream Hub hatch scripts lead to the apartment and its garden.
+# Both sides declare their center and outward normal, followed by width and height.
+link school-hub -8.0 1.12 -27.2  0 1  school-flat207 0 1.12 -1.6      0 1  1.32 2.24
+link school-hub -6.4 1.12 -30.4  0 1  school-flat207 -22.4 1.12 -24  0 1  1.32 2.24
+
+# Stable artwork IDs used by saved sprite edits.
+sprite 400 mushroom
+sprite 401 mushroom_b
+sprite 402 mushroom_c
+sprite 403 green
+sprite 404 green_a
+sprite 405 green_small
+sprite 406 flower1
+sprite 407 flower2
+sprite 408 rock_big
+sprite 409 rock_small
+sprite 410 blue
+sprite 411 yellow
+sprite 412 clothes
+sprite 413 rod
+sprite 414 wooden_chair
+sprite 415 orange_chair
+sprite 416 sacs
+sprite 417 colabox
+sprite 418 slime_idle
+sprite 419 candle
+sprite 420 ink_arch
+sprite 421 ink_cactus
+sprite 422 ink_tuft
+sprite 423 ink_grass
+sprite 424 cola_bottles
+sprite 425 fence_panel
+sprite 426 fence_gate
+sprite 427 cola_bottles

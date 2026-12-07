@@ -31,7 +31,7 @@ float surface_distance(const ol::Dimension* dim,ol::u32 id,Vector3 eye,Vector3 d
 }
 
 bool authored_features(const ol::Dimension* dim,ol::u32 id,int area) {
-    std::array<int,27> count{};
+    std::array<int,28> count{};
     for (ol::u32 i=0;i<dim->sprites.count;++i) {
         const auto& sprite=dim->sprites.data[i];
         if (sprite.texture_id<400 || sprite.texture_id>=400+count.size()) return false;
@@ -42,7 +42,7 @@ bool authored_features(const ol::Dimension* dim,ol::u32 id,int area) {
             const Vector3 center=ol::world_delta_meters(sprite.origin,ol::make_world_pos(id,{},dim->chunk_size_m),dim->chunk_size_m);
             const float x=texture==20 ? 3.2f : 8.8f, z=texture==20 ? -8.8f : -4.f;
             if (std::abs(center.x-x)>.01f || std::abs(center.y-2.4f)>.01f || std::abs(center.z-z)>.01f ||
-                std::abs(sprite.size.y*48/dim->pixels_per_meter-4.8f)>.01f) return false;
+                sprite.paint_height!=48 || std::abs(sprite.size.y*77/dim->pixels_per_meter-4.8f)>.01f) return false;
         }
     }
     if (area==0) {
@@ -55,7 +55,7 @@ bool authored_features(const ol::Dimension* dim,ol::u32 id,int area) {
     if (area==2) return count[6]==8 && count[7]==15;
     if (area==3) {
         // The footprint behind the blue case used to become a tall grey block.
-        return count[20]==1 && count[21]==1 && count[22]==2 && count[23]==1 && count[24]==3 &&
+        return count[20]==1 && count[21]==1 && count[22]==2 && count[23]==1 && count[24]+count[27]==3 &&
             std::abs(surface_distance(dim,id,{7.2f,2,-13.f},{0,-1,0})-2)<.01f;
     }
     if (area==4) return count[18]==1 && count[19]==1 && count[25]==50 && count[26]==1;

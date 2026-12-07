@@ -54,12 +54,15 @@ static void draw_water(RenderState *renderer, const Dimension *dim, const Camera
     const auto shader = cache.shader;
     set_exit_clip(renderer,shader,renderer->portal_pass);
     auto loc = [&](const char *name) { return cached_shader_location(renderer, shader, name); };
-    const auto source = world_delta_meters(surface.origin, {}, dim->chunk_size_m);
     const auto relative = world_delta_meters(surface.origin, view.anchor, dim->chunk_size_m);
     const Vector2 nearFar{(float)rlGetCullDistanceNear(), (float)rlGetCullDistanceFar()};
     set_mesh_fog_uniforms(renderer, shader, dim, view);
     set_punctual_lights(renderer, shader, dim, view.anchor);
-    SetShaderValue(shader, loc("sourceOrigin"), &source, SHADER_UNIFORM_VEC3);
+    const float ppm = std::max(1.0f,dim->pixels_per_meter);
+    const Vector3 top = linear_color(dim->sky_top), bottom = linear_color(dim->sky_bottom);
+    SetShaderValue(shader, loc("skyTop"), &top, SHADER_UNIFORM_VEC3);
+    SetShaderValue(shader, loc("skyBottom"), &bottom, SHADER_UNIFORM_VEC3);
+    SetShaderValue(shader, loc("pixelsPerMetre"), &ppm, SHADER_UNIFORM_FLOAT);
     SetShaderValue(shader, loc("relativeOrigin"), &relative, SHADER_UNIFORM_VEC3);
     SetShaderValue(shader, loc("nearFar"), &nearFar, SHADER_UNIFORM_VEC2);
     SetShaderValue(shader, loc("time"), &surface.time, SHADER_UNIFORM_FLOAT);

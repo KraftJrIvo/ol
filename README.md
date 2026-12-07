@@ -6,7 +6,7 @@ OL is a C++20 first-person engine built on raylib. It hosts connected 3D worlds 
 
 Download the Windows x64 standalone ZIP from [Releases](https://github.com/kraftjrivo/ol/releases), extract it to a writable folder and run `ol.exe`. The Steam build in the same release supports lobbies through a running Steam client. It uses the development app ID 480.
 
-Enter a session name and click **host** to explore locally. A fresh profile starts with **hub** selected. Choose **Structure-X** in the world dropdown to begin directly in the starting corridor. Returning to a named session restores its saved position. The executable includes the maps, sounds and textures.
+Enter a session name and click **host** to explore locally. A fresh profile starts with **hub** selected. Choose **Structure-X** in the world dropdown to begin directly in the starting corridor. A direct Structure-X or School session loads its own rooms and connections. Hub return gates appear only when the session begins in the Hub. Returning to a named session restores its saved position. The executable includes the maps, sounds and textures.
 
 | Hub district | Destinations |
 | --- | --- |
@@ -14,7 +14,7 @@ Enter a session name and click **host** to explore locally. A fresh profile star
 | Moss terraces | Playground, Hills and Cave. Walk into the sphere for Hills. |
 | School street | Flat 207, Dream Hub, The Well, White Room and Isle. The Well has a spherical gate. |
 
-The gateway marked **Hub** leads back to the concourse. The School areas use the original room layouts and artwork, native 3D meshes, collisions and room connections. Flat 207 uses the expanded apartment. Flowers and mushrooms use the original transparent sprites and turn toward the viewer. House fronts and fences retain their fixed orientation. The two platforming campaigns, the duplicate apartment and the original RPG systems are outside this world port.
+In Hub sessions, the return gateways lead back to the concourse. Several entrances sit flush with the original walls. The School areas use the original room layouts and artwork, native 3D meshes, collisions and room connections. Flat 207 uses the expanded apartment. Flowers and mushrooms use the original transparent sprites and turn toward the viewer. House fronts and fences retain their fixed orientation. The two platforming campaigns, the duplicate apartment and the original RPG systems are outside this world port.
 
 ### Structure-X controls
 
@@ -24,8 +24,10 @@ The gateway marked **Hub** leads back to the concourse. The School areas use the
 | Grab, change distance, throw | Hold right mouse, scroll, then left-click to throw |
 | Store or retrieve an object | E to store. Tab or I opens inventory. Double-click or press Enter to retrieve. |
 | Use a symbol board | Aim and click to apply the selected rule. Scroll to choose a matching rule. |
-| Inspect a board | E opens it. Arrows select a cell, Tab cycles rules, Enter applies, Z/Y undo or redo, Esc closes. |
+| Board history and rule panels | Shift + wheel steps through history. Aim at the plus or minus control on the board to expand or collapse its rules. |
 | Use a portal | Walk into its opening. Hold Ctrl through the low tunnel in 001. |
+
+The cursor changes when a control or loose object is in reach, including through a portal. Left mouse draws on ordinary surfaces and right mouse erases. The pause menu includes a head-bob toggle.
 
 F5 reloads the current Structure-X room. In a solo or hosted game it resets the room's switches, display digits, sky, symbol puzzles and loose original props to their authored state. The player keeps their position, inventory and held items. Visiting items and other rooms keep their progress. Guests use F5 to refresh from the host's current state. Complete an active PortCube transfer before reloading. F3 toggles the physics debugger.
 

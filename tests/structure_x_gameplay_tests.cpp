@@ -24,6 +24,223 @@ void go(DemoApp *app, int level, Vector3 pos, float yaw) {
     app->input = {};
     check(demo_travel_to(app, app->structure_dimensions[level], pos, yaw, 0), "position player");
 }
+void unvisited_prop_physics(DemoApp* app) {
+    const auto unloaded_observer = app->structure_dimensions[5];
+    for (const auto& prop : app->structure_x.items)
+        check(prop.mass != invalid_id && prop.mass_level == prop.level, "each loaded prop has a body before first entry");
+    for (int n=0;n<120;++n) {
+        physics_step_world(&app->world,unloaded_observer,1.f/60,structure_x_mass_crossed,app);
+        structure_x_tick_items(app,1.f/60);
+    }
+    for (const auto& prop : app->structure_x.items) {
+        const auto* room=world_get_dimension(&app->world,app->structure_dimensions[prop.level]);
+        const auto* body=arena_get(&room->physics.masses,prop.mass);
+        check(body && body->touched_ground && Vector3LengthSqr(prop.velocity)<1e-5f,
+              "offscreen props settle before entry or portal previews change room");
+    }
+}
+void room_outputs(DemoApp* app) {
+    check(std::string(structure_x_step_bank(2, {0, 0, 1.5f})) == "carpet" &&
+              std::string(structure_x_step_bank(2, {3, 0, 1.5f})) == "default",
+          "002 footstep area bounds");
+    const Matrix water = structure_x_authored_transform(3, "steps_water/collision");
+    check(std::string(structure_x_step_bank(3, {water.m12, water.m13, water.m14})) == "shallow_water" &&
+              std::string(structure_x_step_bank(3, {0, 0, 0})) == "default",
+          "003 footstep area uses authored transform");
+    auto* scene = world_get_dimension(&app->world, app->structure_dimensions[1]);
+    const auto& refs = app->structure_x.rooms[1];
+    const auto lamp = std::find_if(refs.meshes.begin(), refs.meshes.end(),
+                                   [](const auto& ref) { return ref.path == "button_for_space_cut/LED1/LED"; });
+    check(lamp != refs.meshes.end(), "authored cut indicator exists");
+    check(structure_x_activate(app, 1, "button_for_space_cut/button"), "switch authored cut output on");
+    const auto* lit = arena_get(&scene->meshes, lamp->mesh);
+    check(lit && !lit->lit && lit->color.r == 241 && lit->color.g == 0 && lit->color.b == 255,
+          "authored indicator enables original LED emission color");
+    for (int n = 0; n < 4; ++n)
+        check(scene->portals[refs.portals[n]].enabled, "cut channel controls each authored opening");
+    check(structure_x_activate(app, 1, "button_for_space_cut/button") &&
+              !scene->portals[refs.portals[0]].enabled && lit->lit && lit->color.r == 0,
+          "same authored channel turns emission and gates off");
+}
+void locomotion(DemoApp* app) {
+    for (int room = 0; room < 6; ++room) {
+        go(app, room, {0, -55, 0}, 0);
+        step(app);
+        check(app->structure_x.dead, "falling below room marks player dead");
+        check(demo_respawn_player(app), "safe respawn in room " + std::to_string(room));
+        step(app, 90);
+        auto* player = arena_get(&dim(app)->players, app->local_player_id);
+        check(player->on_ground && !app->structure_x.dead && feet(app).y > -12, "supported respawn");
+    }
+    for (int sign : {-1, 1}) {
+        go(app, 2, {0, 0, 2.8f}, sign * PI / 2);
+        app->input.move.y = 1;
+        app->input.sprint = true;
+        step(app, 120);
+        check(std::abs(feet(app).x) > 4.4f && std::abs(feet(app).x) < 4.68f,
+              "002 long rotated side wall blocks sprint near its far end");
+    }
+    go(app, 3, {24, -8, 0}, -PI / 2);
+    for (int riser = 0; riser < 4; ++riser) {
+        const float lower = -8.f + 2.f * riser;
+        app->input.move.y = 1;
+        app->input.sprint = true;
+        step(app, 65);
+        check(std::abs(feet(app).y - lower) < .04f, "003 blocks the two-metre riser while walking");
+        app->input.jump_pressed = app->input.jump_held = true;
+        step(app, 2 + riser * 2);
+        app->input.crouch = true;
+        step(app, 37);
+        app->input = {};
+        step(app, 30);
+        check(std::abs(feet(app).y - lower - 2.f) < .06f,
+              "003 jump and tuck onto riser " + std::to_string(riser) + " at x=" + std::to_string(feet(app).x) +
+                  " y=" + std::to_string(feet(app).y));
+    }
+    go(app, 2, {0, 0, 2}, 0);
+    app->input.move.y = 1;
+    step(app, 12);
+    auto* player = arena_get(&dim(app)->players, app->local_player_id);
+    const float bob = player->head_bob;
+    check(bob > .01f && bob <= .2f, "walking adds source stride camera motion");
+    app->profile.head_bob = false;
+    check(std::abs(demo_camera_eye_height(app, player) - player->eye_height - player->camera_y_offset) < 1e-5f,
+          "head bob toggle keeps the physical eye and step smoothing");
+    app->profile.head_bob = true;
+    app->input.crouch = true;
+    step(app);
+    check(player->head_bob == 0, "crouching suppresses head bob");
+}
+void item_crosses_worlds(DemoApp* app) {
+    const int source = 1;
+    const u32 source_id = app->structure_dimensions[source];
+    const u32 dest_id = world_add_dimension(&app->world, "other game room", 8, 64);
+    auto* a = world_get_dimension(&app->world, source_id);
+    auto* b = world_get_dimension(&app->world, dest_id);
+    const int destination = structure_x_item_location(app, dest_id);
+    auto point = [](u32 id, const Dimension* dim, Vector3 pos) {
+        return make_world_pos(id, pos, dim->chunk_size_m);
+    };
+    const Vector3 base{80, 0, 80}, landing{-50, 0, 40};
+    for (auto [room, ground] : {std::pair{a, point(source_id, a, base + Vector3{0, -.5f, 0})},
+                                std::pair{b, point(dest_id, b, landing + Vector3{0, -.5f, 0})}}) {
+        BoxCollider floor{};
+        floor.pos = ground;
+        floor.half = {4, .5f, 4};
+        physics_add_box(&room->physics, floor);
+    }
+    Portal gate{};
+    gate.source.center = point(source_id, a, base + Vector3{0, 1, 0});
+    gate.destination.center = point(dest_id, b, landing + Vector3{0, 1, 0});
+    const auto entry_gate=dimension_add_portal(a, gate);
+    std::swap(gate.source, gate.destination);
+    const auto exit_gate=dimension_add_portal(b, gate);
+    go(app, source, base + Vector3{0, 0, .6f}, 0);
+    app->frame_input = {};
+    step(app, 2);
+    auto& state = app->structure_x;
+    auto& ball = state.items[2];
+    if (ball.mass_level >= 0 && ball.mass != invalid_id) {
+        auto* previous = world_get_dimension(&app->world, app->structure_dimensions[ball.mass_level]);
+        arena_remove(&previous->physics.masses, ball.mass);
+    }
+    ball = {};
+    ball.level = source;
+    ball.position = base + Vector3{0, 1.67f, .18f};
+    ball.velocity = {0, 0, -4.f};
+    step(app, 8);
+    check(ball.level == destination && ball.mass_level == destination && ball.velocity.z > 2.f,
+          "free ball enters non-Structure world and retains mapped velocity");
+    check(arena_get(&b->physics.masses, ball.mass) && state.rooms[destination].meshes.size() > 0,
+          "transported body and visible mesh share destination");
+    const auto saved = structure_x_save(state);
+    StructureXState restored{};
+    check(structure_x_load(&restored, saved) && restored.items[2].level == destination,
+          "save/load retains prop in external world");
+    app->frame_input.mouse_right_down = true;
+    step(app);
+    check(state.held == 2, "ordinary hand input grabs through a flat portal while player stays in source");
+    step(app, 8);
+    check(state.held == 2 && ball.mass_level == destination && app->dimension_id == source_id,
+          "remote grab keeps physical body on the far side");
+    app->frame_input.mouse_left_down = true;
+    step(app);
+    check(state.held < 0 && ball.velocity.z > 4.f, "throw through aperture uses destination direction");
+    const float z = ball.position.z;
+    app->frame_input = {};
+    step(app, 4);
+    check(ball.position.z > z + .1f, "thrown body continues in an unoccupied world");
+
+    go(app, source, base + Vector3{3, 0, 2}, 0);
+    const auto remote_id =
+        dimension_add_player(a, "peer", WHITE, point(source_id, a, base + Vector3{0, 0, .6f}), false);
+    auto* peer = arena_get(&a->players, remote_id);
+    peer->yaw = 0;
+    app->remote_peer_ids[0] = 91;
+    app->remote_dimension_ids[0] = source_id;
+    app->remote_player_ids[0] = remote_id;
+    app->net.lobby_owner = true;
+    auto* body = arena_get(&b->physics.masses, ball.mass);
+    body->pos = body->prev = point(dest_id, b, landing + Vector3{0, 1.7f, .55f});
+    ball.velocity = {};
+    structure_x_tick_items(app, 1.f / 60);
+    const auto from=point(source_id,a,base+Vector3{0,1.7f,.6f});
+    const auto grab_eye=point(source_id,a,base+Vector3{0,1.7f,1.25f});
+    const auto grab_hit=demo_interaction_ray(app,grab_eye,{0,0,-1},2.f,peer);
+    check(structure_x_handle_item(app,destination,"item_grab/2",91,grab_eye,{0,0,-1},&grab_hit) &&
+          std::abs(ball.grip_distance-grab_hit.source_distance)<.001f,
+          "host accepts authenticated remote grab from mapped aperture ray");
+    const float original = ball.position.z;
+    for (int tick = 0; tick < 12; ++tick) {
+        structure_x_service_remote(app, 1.f / 60);
+        physics_step_world(&app->world, source_id, 1.f / 60, structure_x_mass_crossed, app);
+        structure_x_tick_items(app, 1.f / 60);
+    }
+    check(ball.level == destination && ball.position.z > original + .1f,
+          "host pursues remote player's grip across aperture");
+    check(!structure_x_handle_item(app, source, "item_throw/2", 92, from, {0, 0, -1}),
+          "different peer cannot throw a held body");
+    check(structure_x_handle_item(app, source, "item_throw/2", 91, from, {0, 0, -1}),
+          "owner throws from near side while item stays in remote world");
+    const auto v = physics_mass_velocity(body, b->chunk_size_m, (1.f / 60) / b->physics.substeps);
+    check(!ball.grabbed && ball.level == destination && v.z > 5.f,
+          "host preserves remote pose and maps throw direction (v.z=" + std::to_string(v.z) +
+              ", location=" + std::to_string(ball.level) + ")");
+    // Two metres of original reach now cover over four destination metres.
+    a->portals[entry_gate].destination.basis.m10=3.f;
+    b->portals[exit_gate].source.basis.m10=3.f;
+    body->pos = body->prev = point(dest_id, b, landing + Vector3{0, 1.7f, 3.f});
+    ball.position = world_delta_meters(body->pos, {}, b->chunk_size_m);
+    ball.velocity = {};
+    structure_x_tick_items(app, 1.f / 60);
+    MeshInstance blocker{};
+    blocker.geometry=dimension_add_geometry(b,make_box_geometry("grip occluder",{1,1,.12f}));
+    blocker.origin=point(dest_id,b,landing+Vector3{0,1.7f,1.f});
+    blocker.bounds_radius=1.f;
+    const auto blocker_id=dimension_add_mesh(b,blocker);
+    const auto blocked=demo_interaction_ray(app,from,{0,0,-1},2.f,peer);
+    check(blocked.mesh_id==blocker_id &&
+          !structure_x_handle_item(app,destination,"item_grab/2",91,from,{0,0,-1},&blocked) &&
+          !structure_x_handle_item(app,destination,"item_store/2",91,from,{0,0,-1},&blocked),
+          "ordinary destination geometry blocks both grab and store through a scaled doorway");
+    dimension_remove_mesh(b,blocker_id);
+    const auto visible = demo_interaction_ray(app, from, {0, 0, -1}, 2.f, peer);
+    check(visible.hit && visible.mesh_id != invalid_id && visible.origin.dimension == dest_id &&
+          visible.distance>2.f && visible.source_distance<2.f,
+          "cross-portal reach is measured in source metres");
+    check(structure_x_handle_item(app,destination,"item_grab/2",91,from,{0,0,-1},&visible) &&
+          std::abs(ball.grip_distance-visible.source_distance)<.001f,
+          "peer grabs beyond two destination metres with the source-space grip distance");
+    check(structure_x_handle_item(app,destination,"item_store/2",91,from,{0,0,-1},&visible),
+          "peer stores the same far-side prop");
+    const auto hidden = demo_interaction_ray(app, from, {0, 0, -1}, 2.f, peer);
+    check(!hidden.hit && !arena_get(&b->meshes, visible.mesh_id) && ball.mass == invalid_id,
+          "stored prop removes its collider and painted-ray target in destination");
+    check(structure_x_handle_item(app,source,"item_take/2",91,from,{0,0,-1},&hidden) &&
+          ball.level==destination && std::abs(ball.position.z-(landing.z+(.66f*2.f-.6f)*3.f))<.01f,
+          "inventory placement maps the hand distance through the scaled doorway");
+    app->net.lobby_owner = false;
+}
 void cube_route(DemoApp *app) {
     auto &s = app->structure_x;
     constexpr int codes[] = {0, 1, 2, 3, 10, 900};
@@ -163,9 +380,28 @@ void authored_effects(DemoApp *app) {
     step(app);
     auto *water = dim(app);
     const float t = water->water.time;
-    check(water->water.vertices.size() == 19968, "original 003 water mesh");
+    float water_area=0;
+    const auto& vertices=water->water.vertices;
+    for (size_t i=2;i<vertices.size();i+=3)
+        water_area+=0.5f*Vector3Length(Vector3CrossProduct(vertices[i-1]-vertices[i-2],vertices[i]-vertices[i-2]));
+    check(vertices.size()<300 && std::abs(water_area-79584.f)<2.f,
+          "003 planar water preserves the eight-sided source footprint with a boundary fan");
     step(app);
     check(water->water.time > t, "003 water shader clock advances");
+    go(app,4,structure_x_spawn(4),0);
+    const auto* recursive=dim(app);
+    for (int i=0;i<4;++i) {
+        const auto id=s.rooms[4].portals[i];
+        check(id<recursive->portals.size(),"010 imports the paired shaft and doorway apertures");
+        if (id>=recursive->portals.size()) continue;
+        const auto& gate=recursive->portals[id];
+        const bool vertical=i>=2;
+        const auto p=meters(gate.source.center);
+        check(gate.enabled && std::abs(Vector3Length({gate.source.basis.m0,gate.source.basis.m1,gate.source.basis.m2})-1)<.001f &&
+              std::abs(Vector3Length({gate.source.basis.m4,gate.source.basis.m5,gate.source.basis.m6})-1.75f)<.001f &&
+              (vertical ? std::abs(p.x)<.01f && std::abs(p.y-1.75f)<.01f : std::abs(p.x+8)<.01f),
+              "010 live windows span both metres of the original cuts");
+    }
     go(app, 5, structure_x_spawn(5), 0);
     step(app);
     const auto *bump = static_cast<const MeshInstance *>(nullptr);
@@ -273,13 +509,16 @@ void inventory(DemoApp *app) {
     go(app, 0, structure_x_spawn(0), 0);
     step(app);
     auto &item = s.items[1];
-    Vector3 eye = item.position + Vector3{1.f, 0, 0};
+    WorldPos eye=make_world_pos(app->dimension_id,item.position+Vector3{1.f,0,0},
+                               world_get_dimension(&app->world,app->dimension_id)->chunk_size_m);
     Vector3 forward = {-1, 0, 0};
     check(structure_x_handle_item(app, 0, "item_store/1", 123, eye, forward), "store targeted item");
     check(!structure_x_handle_item(app, 0, "item_take/1", 456, eye, forward),
           "peer cannot take another player's stored item");
     go(app, 1, structure_x_spawn(1), PI);
-    check(structure_x_handle_item(app, 1, "item_take/1", 123, {3, 1.2f, -3}, {0, 0, 1}),
+    const auto hand=make_world_pos(app->dimension_id,{3,1.2f,-3},
+                                   world_get_dimension(&app->world,app->dimension_id)->chunk_size_m);
+    check(structure_x_handle_item(app, 1, "item_take/1", 123, hand, {0, 0, 1}),
           "take inventory item into another room");
     check(item.level == 1 && !item.stored, "inventory transfer has one owner/location");
     check(structure_x_activate(app, 0, "combiner/CSGBox3D/CSGBox5/button/button"), "cycle authored sky");
@@ -290,8 +529,8 @@ void inventory(DemoApp *app) {
     check(!structure_x_load(&loaded, saved.substr(0, saved.size() - 4)) && structure_x_save(loaded) == saved,
           "truncated progress cannot replace a valid save");
     s.inventory = true;
-    s.active_puzzle = 1;
-    check(structure_x_load_shared(app, structure_x_save_shared(s)) && s.inventory && s.active_puzzle == 1,
+    s.puzzle_cursor = 1;
+    check(structure_x_load_shared(app, structure_x_save_shared(s)) && s.inventory && s.puzzle_cursor == 1,
           "shared state preserves local controls");
 }
 } // namespace
@@ -312,13 +551,16 @@ int run_structure_x_gameplay_tests() {
         app->dimension_id = app->structure_dimensions[0];
         app->local_player_id = dimension_add_player(dim(app.get()), "test", WHITE,
                                                     make_world_pos(app->dimension_id, {}, 16), true);
+        unvisited_prop_physics(app.get());
+        room_outputs(app.get());
+        locomotion(app.get());
         cube_route(app.get());
         chamber(app.get());
         inventory(app.get());
-        app->structure_x.active_puzzle = -1;
         app->structure_x.inventory = false;
         authored_effects(app.get());
         reload_room(app.get());
+        item_crosses_worlds(app.get());
         std::puts("Structure-X gameplay passed");
         return 0;
     } catch (const std::exception &ex) {

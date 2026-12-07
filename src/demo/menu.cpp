@@ -49,6 +49,7 @@ struct PauseLayout {
     Rectangle lighting_radius_slider{};
     Rectangle fullscreen_button{};
     Rectangle fps_counter_button{};
+    Rectangle head_bob_button{};
     Rectangle lighting_enabled_button{};
     Rectangle lighting_jitter_button{};
     Rectangle lighting_corner_button{};
@@ -116,6 +117,7 @@ static PauseLayout make_pause_layout() {
     layout.scale_slider = scaled_rect(layout.origin, layout.scale, {70.0f, 200.0f, 400.0f, 8.0f});
     layout.render_radius_slider = scaled_rect(layout.origin, layout.scale, {70.0f, 300.0f, 400.0f, 8.0f});
     layout.fullscreen_button = scaled_rect(layout.origin, layout.scale, {70.0f, 385.0f, 190.0f, 52.0f});
+    layout.head_bob_button = scaled_rect(layout.origin, layout.scale, {70.0f, 455.0f, 190.0f, 52.0f});
     layout.fps_counter_button = scaled_rect(layout.origin, layout.scale, {280.0f, 385.0f, 190.0f, 52.0f});
 
     layout.lighting_probe_slider = scaled_rect(layout.origin, layout.scale, {630.0f, 90.0f, 400.0f, 8.0f});
@@ -630,6 +632,7 @@ static void draw_pause_controls(const PauseScreen& pause) {
 
     const Vector2 mouse = GetMousePosition();
     draw_toggle_button(pause.renderer, layout.fullscreen_button, "fullscreen", pause.fullscreen, point_in_rect(mouse, layout.fullscreen_button));
+    draw_toggle_button(pause.renderer, layout.head_bob_button, "head bob", pause.head_bob, point_in_rect(mouse, layout.head_bob_button));
     draw_toggle_button(pause.renderer, layout.fps_counter_button, "fps", pause.show_fps, point_in_rect(mouse, layout.fps_counter_button));
     draw_toggle_button(pause.renderer, layout.lighting_enabled_button, "light", pause.lighting.enabled, point_in_rect(mouse, layout.lighting_enabled_button));
     draw_toggle_button(pause.renderer, layout.lighting_jitter_button, "jitter", pause.lighting.jitter, point_in_rect(mouse, layout.lighting_jitter_button));
@@ -670,6 +673,7 @@ PauseHit demo_pause_hit_test(Vector2 mouse) {
     if (point_in_rect(mouse, slider_hit_rect(layout.lighting_temporal_slider))) return {pause_control_lighting_temporal_frames};
     if (point_in_rect(mouse, slider_hit_rect(layout.lighting_radius_slider))) return {pause_control_lighting_radius};
     if (point_in_rect(mouse, layout.fullscreen_button)) return {pause_control_fullscreen};
+    if (point_in_rect(mouse, layout.head_bob_button)) return {pause_control_head_bob};
     if (point_in_rect(mouse, layout.fps_counter_button)) return {pause_control_fps_counter};
     if (point_in_rect(mouse, layout.lighting_enabled_button)) return {pause_control_lighting_enabled};
     if (point_in_rect(mouse, layout.lighting_jitter_button)) return {pause_control_lighting_jitter};

@@ -58,10 +58,18 @@ static bool player_deeply_penetrates_axis_aligned_wall(const Dimension* dim, con
     return false;
 }
 
-static bool box_near_feet_xz(const Dimension* dim, const BoxCollider* box, WorldPos feet, float radius, float margin = 0.75f) {
+static bool box_near_feet_xz(const Dimension* dim, const BoxCollider* box, WorldPos feet, float radius,
+                             float margin = 0.75f) {
     const Vector3 rel = world_delta_meters(feet, box->pos, dim->chunk_size_m);
-    return std::fabs(rel.x) <= box->half.x + radius + margin &&
-           std::fabs(rel.z) <= box->half.z + radius + margin;
+    if (box->axis_aligned)
+        return std::fabs(rel.x) <= box->half.x + radius + margin &&
+               std::fabs(rel.z) <= box->half.z + radius + margin;
+    const Matrix m = QuaternionToMatrix(box->rotation);
+    const float half_x =
+        std::abs(m.m0) * box->half.x + std::abs(m.m4) * box->half.y + std::abs(m.m8) * box->half.z;
+    const float half_z =
+        std::abs(m.m2) * box->half.x + std::abs(m.m6) * box->half.y + std::abs(m.m10) * box->half.z;
+    return std::abs(rel.x) <= half_x + radius + margin && std::abs(rel.z) <= half_z + radius + margin;
 }
 
 static bool cylinder_blocks_box_side_y(const BoxCollider* box, Vector3 feet_rel, float height) {
@@ -287,6 +295,26 @@ bool player_can_use_height(const Dimension* dim, const PlayerEntity* player, Wor
     return true;
 }
 
+bool player_find_spawn(const Dimension* dim, const PlayerEntity* player, WorldPos requested, WorldPos* found) {
+    const float spacing = player->body_radius * 2.f + .1f;
+    for (int ring = 0; ring <= 6; ++ring) {
+        for (int z = -ring; z <= ring; ++z) {
+            for (int x = -ring; x <= ring; ++x) {
+                if (std::max(std::abs(x), std::abs(z)) != ring) continue;
+                WorldPos at = worldpos_offset(requested, {x * spacing, 0, z * spacing}, dim->chunk_size_m);
+                double ground = 0;
+                if (!find_walkable_surface(dim, player, at, .35f, 8.f, &ground, nullptr)) continue;
+                const float lift = static_cast<float>(ground - world_y_meters(at, dim->chunk_size_m));
+                worldpos_add_delta(&at, {0, lift + .005f, 0}, dim->chunk_size_m);
+                if (!player_can_use_height(dim, player, at, player_stand_height_m)) continue;
+                *found = at;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 static void resolve_vertical(Dimension* dim, PlayerEntity* player, WorldPos previous_feet, WorldPos* feet, float* vertical_velocity) {
     player->on_ground = false;
     for (u32 i = 0; i < dim->physics.boxes.count; ++i) {
@@ -500,7 +528,9 @@ static void resolve_axis(Dimension* dim, PlayerEntity* player, WorldPos previous
         }
         Vector3 rel = world_delta_meters(*feet, box->pos, dim->chunk_size_m);
         Vector3 prev_rel = world_delta_meters(previous_feet, box->pos, dim->chunk_size_m);
-        if (!cylinder_overlaps_box_y(box, rel, player->current_height)) continue;
+        // The vertical landing solver accepts this same shallow top contact.
+        // Do not cancel lateral motion when the jump has reached a ledge lip.
+        if (!cylinder_blocks_box_side_y(box, rel, player->current_height)) continue;
         if (!cylinder_overlaps_box_xz(box, rel, player->body_radius)) continue;
 
         const float perp_rel = x_axis ? rel.z : rel.x;
@@ -679,6 +709,10 @@ void player_controller_step(Dimension* dim, PlayerEntity* player, const PlayerCo
     if (!grounded_before && std::fabs(target_height - old_height) > 0.0001f) {
         const float feet_delta = old_height - target_height;
         feet = resized_feet;
+        // Tucking moves the feet up around the same airborne body. Only
+        // physical rise should count towards the variable jump's apex.
+        if (player->jump_variable_active)
+            worldpos_add_delta(&player->jump_start_feet,{0,feet_delta,0},dim->chunk_size_m);
         player->eye_height = clampf(player->eye_height - feet_delta, 0.05f, target_height + player_stand_eye_m);
     }
     player->current_height = target_height;
@@ -785,6 +819,14 @@ void player_controller_step(Dimension* dim, PlayerEntity* player, const PlayerCo
     }
     player->grounded_frames = player->on_ground ? player->grounded_frames + 1 : 0;
     update_camera_y_offset(player, dt);
+
+    const float distance = Vector3Length(world_delta_meters(feet, frame_start_feet, dim->chunk_size_m));
+    if (std::abs(player->velocity.y) < 1.f && distance > .9f * dt)
+        player->bob_phase = std::fmod(player->bob_phase + distance * (input.sprint ? 2.f : 2.5f), 2.f * PI);
+    const float moving = Vector2LengthSqr(input.move) > .0001f ? 1.f : 0.f;
+    player->bob_weight = player->is_crouching ? 0.f :
+        Lerp(player->bob_weight, moving, std::min(1.f, dt * (10.f / 1.1f)));
+    player->head_bob = player->bob_weight * (.1f + .1f * std::sin(player->bob_phase));
 
     player_sync_masses_to_pose(dim, player, feet);
     zero_player_body_velocity(dim, player);

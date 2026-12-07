@@ -1,4 +1,7 @@
 """Pack the output of export.gd for OL. Run: python pack.py export.json SOURCE OUTPUT."""
+from pack_rooms import write_rooms
+from pack_props import read_props, write_catalog
+from cube_mesh import spring_faces, button_face
 import collections
 import json
 import itertools
@@ -15,8 +18,28 @@ source = Path(sys.argv[2])
 out = Path(sys.argv[3])
 out.mkdir(parents=True, exist_ok=True)
 data = json.loads(Path(sys.argv[1]).read_text())
+presentation = json.loads(Path(__file__).with_name("presentation.json").read_text())
+write_rooms(source, LEVELS, presentation["rooms"], data, out / "rooms.olrooms")
+props = read_props(source, LEVELS)
+save_ids = {key: i for i, key in enumerate(presentation["prop_save_ids"])}
+props.sort(key=lambda p: save_ids[p["tag"] + "/" + p["path"]])
+write_catalog(props, out / "props.olprops")
+prop_textures = {(p["tag"], p["path"]): p["texture"] for p in props}
+# These existing content texture IDs are also used by the inventory.
+inventory_images = {"res://gui/bg0.png": 137, "res://icon.png": 138}
 textures = {}
 noise_textures = {}
+ppm = presentation["pixels_per_metre"]
+
+
+def material_image(resource):
+    path = resource.removeprefix("res://")
+    image = Image.open(source / path).convert("RGBA")
+    repeat = presentation["material_repeat_metres"].get(path)
+    if repeat:
+        size = tuple(max(1, round(m * ppm)) for m in repeat)
+        image = image.resize(size, Image.Resampling.LANCZOS)
+    return image
 
 
 def texture(resource):
@@ -25,7 +48,7 @@ def texture(resource):
     if resource not in textures:
         index = len(textures) + 128
         textures[resource] = index
-        image = Image.open(source / resource.removeprefix("res://")).convert("RGBA")
+        image = material_image(resource)
         image.save(out / f"tex{index}.png", optimize=True)
     return textures[resource]
 
@@ -68,7 +91,8 @@ def noise_texture(material):
     color = np.clip(near * 0.65 + base * 0.35, 0, 1)**(1/2.2)
     index = 140 + len(noise_textures)
     noise_textures[key] = index
-    Image.fromarray(np.round(color*255).astype(np.uint8)).save(out/f"tex{index}.png", optimize=True)
+    image = Image.fromarray(np.round(color*255).astype(np.uint8))
+    image.resize((ppm, ppm), Image.Resampling.BOX).save(out/f"tex{index}.png", optimize=True)
     return index
 
 
@@ -107,11 +131,41 @@ def is_portal_surface(path):
     return path.startswith(("portal2/", "spacecut", "sc3_"))
 
 
+def metric_tile_uv(tri, repeat, chart_origins):
+    # UV-to-pixel orientation belongs to the artist; authored transforms
+    # sometimes also stretch one axis. The polar factor of the world-space
+    # gradient preserves rotation/reflection and removes scale and shear.
+    positions, uv = tri[:,:3], tri[:,3:]
+    gradient = np.linalg.pinv(positions[1:]-positions[0]) @ ((uv[1:]-uv[0])*repeat)
+    u, singular, vt = np.linalg.svd(gradient, full_matrices=False)
+    if singular[-1] < 1e-7:
+        return
+    axes = u @ vt
+    # Shared phase across all coplanar triangles, including neighbors whose
+    # old U/V densities differed. Decals and paintings retain their UV charts.
+    key = tuple(np.round(axes,4).ravel())
+    origin, phase = chart_origins.setdefault(key,(positions[0].copy(),uv[0].copy()))
+    tri[:,3:] = phase + (positions-origin) @ axes / repeat
+
+
 def mesh_parts(tag, surfaces, nodes):
     grouped=collections.defaultdict(list)
     transforms = {node["path"]: node["transform"] for node in nodes if "transform" in node}
+    cylinders = {n["path"] for n in nodes if n.get("primitive") == "CylinderMesh"}
     for surface in surfaces:
         path=surface["path"]
+        if path == "water":
+            # The animated normal field is evaluated in metres in the shader.
+            # The source plane has a convex boundary and no internal obstacles.
+            from scipy.spatial import ConvexHull
+            pos = np.unique(np.array(surface["faces"])[:,:3], axis=0)
+            boundary = pos[ConvexHull(pos[:,[0,2]]).vertices]
+            fan = np.column_stack((boundary, np.zeros((len(boundary),2))))
+            for i in range(1,len(fan)-1):
+                tri = fan[[0,i+1,i]]
+                grouped["water",(255,255,255,255),0,()].append(tri)
+                grouped["water_outline",(32,106,111,255),0,()].append(tri)
+            continue
         if is_portal_surface(path) or "/dbg_mesh/" in path or "/rpos/" in path: continue
         # LED segments have independent emission. Keep their names so native button
         # logic can switch each authored segment. Other static surfaces share a batch.
@@ -121,13 +175,25 @@ def mesh_parts(tag, surfaces, nodes):
         if "noise" in mat:
             tex=noise_texture(mat)
             tint=[255,255,255,255]
-        if tag=="lvl0" and path=="evil/mesh": tex=137
-        if tag=="test0" and path in ("ball3/mesh","cube/mesh"): tex=138
+        prop_texture = prop_textures.get((tag,path.rsplit("/",1)[0]))
+        if prop_texture:
+            tex = inventory_images[prop_texture] if prop_texture in inventory_images else texture(prop_texture)
         if path=="portal1/mesh": tint=[40,46,63,255]
         keypath=path
         if path in ("combiner","CSGCombiner3D","long_corridor"):
             keypath="world"
         tris=np.array(surface["faces"]).reshape(-1,3,5)
+        repeat = presentation["material_repeat_metres"].get(mat["tex"].removeprefix("res://"))
+        cylindrical = repeat and path in cylinders
+        metric_repeat = ([1,1] if "noise" in mat else repeat if mat.get("triplanar") or
+                         mat["tex"].removeprefix("res://") in presentation["tiled_uv_materials"] else None)
+        chart_origins = {}
+        if cylindrical:
+            xyz = tris[:, :, :3].reshape(-1,3)
+            extent = xyz.max(axis=0) - xyz.min(axis=0)
+            circumference = np.pi * (extent[0] + extent[2]) * 0.5
+        if path == "port_cube/cube/spring":
+            tris = spring_faces(source, transforms[path])
         if mat.get("triplanar"):
             transform = np.array(transforms[path])
             inverse = np.linalg.inv(transform[:3])
@@ -152,21 +218,24 @@ def mesh_parts(tag, surfaces, nodes):
                 tri[:, 3:] = coordinates[:, [(2, 1), (0, 2), (0, 1)][axis]]
                 if axis == 0:
                     tri[:, 3] *= -1
+            elif cylindrical:
+                if abs(n[1]) > 0.99 * np.linalg.norm(n):
+                    tri[:,3:] = tri[:,[0,2]] / repeat
+                else:
+                    # Godot's cylinder atlas dedicates half the texture height
+                    # to the side. Convert its angular UV to physical metres.
+                    tri[:,3:] *= [circumference / repeat[0], 2 * extent[1] / repeat[1]]
             else:
                 tri[:,3:]*=mat.get("uv_scale",[1,1])[:2]
                 tri[:,3:]+=mat.get("uv_offset",[0,0])[:2]
+            if metric_repeat and not cylindrical:
+                metric_tile_uv(tri,metric_repeat,chart_origins)
             cell=tuple(np.floor(tri[:,:3].mean(axis=0)/16).astype(int)) if keypath=="world" else ()
-            grouped[keypath,tuple(tint),tex,cell].append(tri)
-    if tag=="liminal0":
-        # Ray queries need the mean water surface. Preserve its footprint with
-        # a convex fan instead of sending all 6656 wave vertices to the BVH.
-        from scipy.spatial import ConvexHull
-        water=next(s for s in surfaces if s["path"]=="water")
-        pos=np.unique(np.array(water["faces"])[:,:3],axis=0)
-        hull=ConvexHull(pos[:,[0,2]]).vertices
-        outline=np.concatenate([pos[hull],np.zeros((len(hull),2))],axis=1)
-        for i in range(1,len(hull)-1):
-            grouped["water_outline",(20,152,155,255),0,()].append(outline[[0,i+1,i]])
+            if path == "port_cube/cube/button/button" and n[1] > .99*np.linalg.norm(n):
+                tri=button_face(tri,transforms[path+"/icon"],tint,source,out)
+                grouped[keypath,(255,255,255,255),179,cell].append(tri)
+            else:
+                grouped[keypath,tuple(tint),tex,cell].append(tri)
     for (path,tint,tex,_),triangles in grouped.items():
         vertices={}
         faces=[]
@@ -190,6 +259,36 @@ def quaternion(matrix):
     return Rotation.from_matrix(matrix).as_quat()
 
 
+def write_presentation(f, style, nodes):
+    transforms = {n["path"]: n["transform"] for n in nodes}
+    def frame(value, half):
+        basis = np.array(transforms[value] if isinstance(value, str) else value, dtype=float)
+        basis[:2] *= np.array(half)[:,None]
+        return basis.flatten()
+    gates = []
+    for spec in style.get("portals", []):
+        sphere = "sphere" in spec
+        a,b = spec["sphere" if sphere else "pair"]
+        half = spec.get("half", [1,1])
+        pairs = [(a,b)] if sphere else [(a,b),(b,a)]
+        for src,dst in pairs:
+            gates.append((sphere,spec.get("enabled",True),frame(src,half),frame(dst,half)))
+    sky_color = style.get("sky_color",[166,166,166])
+    fog_color = style.get("fog_color",sky_color)
+    f.write(struct.pack("<i3Bx3BxfffI",style["sky"],*sky_color,*fog_color,style.get("fog_end",0),
+                        0.69,style.get("diffuse_fill",0),len(gates)))
+    for sphere,enabled,src,dst in gates:
+        f.write(struct.pack("<II24f",sphere,enabled,*src,*dst))
+    lights = [n for n in nodes if n["type"] in ("OmniLight3D", "SpotLight3D")]
+    f.write(struct.pack("<I", len(lights)))
+    for n in lights:
+        pose = np.array(n["transform"])
+        axis = -pose[2] / np.linalg.norm(pose[2])
+        intensity = np.array(n["color"]) ** 2.2 * n["energy"]
+        cutoff = np.cos(np.deg2rad(n["angle"])) if "angle" in n else -1.
+        f.write(struct.pack("<11f", *pose[3], *axis, *intensity, n["range"], cutoff))
+
+
 for name in LEVELS:
     items=data[name]
     surfaces=items["surfaces"]
@@ -211,7 +310,7 @@ for name in LEVELS:
             size=np.array(n["box"])*np.linalg.norm(b,axis=0)
             boxes.append((n["transform"][3],size,quaternion(b/np.linalg.norm(b,axis=0))))
     with (out/(name+".sx")).open("wb") as f:
-        f.write(b"SX02"+struct.pack("<IIII",len(meshes),len(boxes),len(nodes),len(collision)))
+        f.write(b"SX03"+struct.pack("<IIII",len(meshes),len(boxes),len(nodes),len(collision)))
         for path,color,tex,vertices,faces in meshes:
             f.write(packed(path)+struct.pack("<4BHHH",*color,tex,len(vertices),len(faces)))
             for p in vertices:f.write(struct.pack("<3f",*p))
@@ -219,11 +318,12 @@ for name in LEVELS:
         for pos,size,quat in boxes:f.write(struct.pack("<10f",*pos,*size,*quat))
         for n in nodes:f.write(packed(n["path"])+struct.pack("<12f",*sum(n["transform"],[])))
         for tri in collision:f.write(struct.pack("<9f",*tri[[0,2,1]].flatten()))
+        write_presentation(f,presentation["rooms"][name],nodes)
     print(name,len(meshes),"mesh batches,",len(boxes),"collision boxes")
 shutil.copyfile(source / "LICENSE",out/"LICENSE.txt")
 
 for id_,path in ((137,"gui/bg0.png"),(138,"icon.png")):
-    Image.open(source/path).convert("RGBA").save(out/f"tex{id_}.png",optimize=True)
+    material_image(path).save(out/f"tex{id_}.png",optimize=True)
 
 for i,p in enumerate(sorted((source/"lvl/env/skybox").glob("*.png"))):
     image = Image.open(p).convert("RGB")

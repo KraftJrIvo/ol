@@ -354,7 +354,7 @@ static bool receive_structure_message(NetSession* net, u64 from, const void* dat
         size <= structure_snapshot_limit)
         net->received_structure_state.assign(payload, size);
     if (header.type == net_packet_structure_action && net->lobby_owner && header.level >= 0 &&
-        header.level < 6 && size <= 512 && net->structure_actions.size() < 256)
+        size <= 512 && net->structure_actions.size() < 256)
         net->structure_actions.push_back({from, header.level, std::string(payload, size)});
     return true;
 }

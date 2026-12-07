@@ -29,6 +29,8 @@ struct PortalImage {
 };
 struct PortalPass {
     int depth=0, zone=0;
+    WorldPos avatar_feet{};
+    float avatar_eye_height=0;
     Vector3 forward{}, right{}, up{}; // ray to NDC (x,y) = forward + x*right + y*up
     Vector4 clip_eye{};
     Vector3 clip_forward{}, clip_right{}, clip_up{};
@@ -214,12 +216,39 @@ void renderer_prepare_portal_shaders(RenderState* renderer) {
         nullptr, nullptr, true);
 }
 
+void renderer_note_portal_arrival(RenderState* renderer, const Dimension* dim, WorldPos exit_center) {
+    renderer->portal_arrival_center=exit_center;
+    renderer->portal_arrival_instance=dim->instance_id;
+}
+
+static ChunkCoord portal_transport_root_chunk(RenderState* renderer, const Dimension* dim, WorldPos feet) {
+    const auto& exit=renderer->portal_arrival_center;
+    if (exit.dimension!=feet.dimension || renderer->portal_arrival_instance!=dim->instance_id ||
+        chunk_distance(exit.chunk,feet.chunk)>1.75f) {
+        renderer->portal_arrival_center={};
+        return feet.chunk;
+    }
+    if (chunk_equal(exit.chunk,feet.chunk)) return feet.chunk;
+    // Local geometry uses the player's own scene. The root of the portal graph
+    // only selects outgoing apertures. Reuse the preview origin across a chunk
+    // boundary only while it selects exactly the same apertures. Incoming rays
+    // still use their original destination-centred geometry and radius.
+    const int reach=std::max(1,dim->render_radius_chunks)+1;
+    for (const auto& portal:dim->portals) {
+        if (!portal.enabled || portal.source.center.dimension!=feet.dimension) continue;
+        const auto chunk=portal.source.center.chunk;
+        if ((chunk_distance(chunk,feet.chunk)<=reach)!=(chunk_distance(chunk,exit.chunk)<=reach))
+            return feet.chunk;
+    }
+    return exit.chunk;
+}
+
 static void update_portal_rendering(RenderState* renderer, const World* world, const Dimension* dim, const CameraView& view) {
     renderer->portal_transport_signature = 0;
     if (dim->portals.empty()) { switch_portal_shaders(renderer,false); return; }
     if (!renderer->portal_cache) renderer->portal_cache = new PortalRenderCache{};
     PortalRenderCache& cache = *renderer->portal_cache;
-    cache.anchor = {view.anchor.dimension, view.anchor.chunk, {}};
+    cache.anchor = {view.anchor.dimension, portal_transport_root_chunk(renderer,dim,view.anchor), {}};
     std::vector<PortalZone> zones{{dim, cache.anchor}};
     cache.entrances.clear();
     // A native preview at the display recursion limit still shades its walls
@@ -382,6 +411,7 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
         const u32 fog=static_cast<u32>(state.size());
         state[points]=portal_indices((fog-points-1)/3,0,0,fog);
         state.push_back({scene->fog_color.r/255.f,scene->fog_color.g/255.f,scene->fog_color.b/255.f,scene->fog_end_m});
+        state.push_back({scene->diffuse_fill,0,0,0});
         // Hash physical inputs only. Buffer offsets, packed zone indices and
         // live player bodies do not describe static diffuse illumination.
         auto& key=zone.scene_key;
@@ -392,6 +422,7 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
         key=radiance_hash_add(key,ColorToInt(scene->sky_top));
         key=radiance_hash_add(key,ColorToInt(scene->sky_bottom));
         key=radiance_hash_float(key,scene->ambient);
+        key=radiance_hash_float(key,scene->diffuse_fill);
         const size_t row = i*descriptor_words;
         state[row] = portal_indices(links,static_cast<u32>(zone.links.size()),range[0],range[1]);
         state[row+1] = portal_word(linear_color(scene->sky_top)*0.55f,std::bit_cast<float>(range[2]));
@@ -686,6 +717,8 @@ static void draw_portal_views(RenderState* renderer,const Dimension* dim,const C
     uniform("RIGHT_SPAN",&pass->right,SHADER_UNIFORM_VEC3); uniform("UP_SPAN",&pass->up,SHADER_UNIFORM_VEC3);
     const float phase=static_cast<float>(std::fmod(GetTime(),1024.0));
     uniform("RIM_TIME",&phase,SHADER_UNIFORM_FLOAT);
+    const int unlit_camera=!renderer->lighting.enabled;
+    uniform("unlitCamera",&unlit_camera,SHADER_UNIFORM_INT);
     uniform("CLIP",&clip,SHADER_UNIFORM_VEC2); uniform("RESOLUTION",&screen,SHADER_UNIFORM_VEC2);
     for (size_t i=0;i<pass->images.size();++i) {
         const PortalImage& image=pass->images[i];
@@ -694,6 +727,8 @@ static void draw_portal_views(RenderState* renderer,const Dimension* dim,const C
         const int depth_only=renderer->pathtrace_comparison_enabled && !native;
         uniform("DEPTH_ONLY",&depth_only,SHADER_UNIFORM_INT);
         uniform("LINK_INDEX",&index,SHADER_UNIFORM_INT);
+        const int iris=zone.links[i].first->distance_animated;
+        uniform("distanceAnimated",&iris,SHADER_UNIFORM_INT);
         uniform("hasImage",&native,SHADER_UNIFORM_INT);
         if (native) {
             if (image.retained) {

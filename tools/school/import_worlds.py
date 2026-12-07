@@ -18,6 +18,7 @@ OUTPUT = Path(__file__).resolve().parents[2] / "res" / "school"
 AREAS = ("ultimatetest1", "hub", "again", "yn", "isle")
 TILE = 1.6
 WALL_HEIGHT = 2.65
+PIXELS_PER_METRE = 16
 # These are individual original RGBA sprites. Stable IDs keep saved sprite paint
 # meaningful and let the renderer project cutouts through portals.
 BILLBOARDS = (
@@ -170,6 +171,23 @@ class Scene:
         self.light_fixture = False
 
     def quad(self, vertices, art, uv=((0,1),(0,0),(1,0),(1,1))):
+        # A quad can cover just a subrectangle of a room-wide floor chart.
+        # Size the complete chart from its UV-to-metre derivative so adjacent
+        # quads still sample one shared atlas rectangle and its padded edges.
+        if not all(isinstance(component,int) for component in art):
+            du = (uv[1][0]-uv[0][0],uv[3][0]-uv[0][0])
+            dv = (uv[1][1]-uv[0][1],uv[3][1]-uv[0][1])
+            det = du[0]*dv[1]-du[1]*dv[0]
+            if abs(det)>1e-9:
+                a = [p-q for p,q in zip(vertices[1],vertices[0])]
+                b = [p-q for p,q in zip(vertices[3],vertices[0])]
+                width = math.hypot(*[(x*dv[1]-y*dv[0])/det for x,y in zip(a,b)])
+                height = math.hypot(*[(y*du[0]-x*du[1])/det for x,y in zip(a,b)])
+                size = tuple(max(1,round(m*PIXELS_PER_METRE)) for m in (width,height))
+                key = ("physical",art,size)
+                if key not in self.art.images:
+                    self.art.images[key]=self.art.images[art].resize(size,Image.Resampling.LANCZOS)
+                art=key
         center = [sum(p[i] for p in vertices)/4 for i in range(3)]
         chunk = tuple(math.floor(v / 12) for v in center)
         self.groups[(self.room, chunk, self.light_fixture)].append((vertices,art,uv))
@@ -187,9 +205,13 @@ class Scene:
     def billboard(self,name,key,x,z,y,tw,orientation=0):
         image=self.art.images[key]
         texture=FIRST_BILLBOARD+BILLBOARDS.index(name)
-        existing=self.sprite_images.setdefault(texture,image)
-        assert existing.size==image.size and existing.tobytes()==image.tobytes(), name
         scale=TILE/tw
+        size=tuple(max(1,round(n*scale*PIXELS_PER_METRE)) for n in image.size)
+        if name=="cola_bottles" and tw==64:
+            texture=FIRST_BILLBOARD+len(BILLBOARDS)
+        material=image.resize(size,Image.Resampling.LANCZOS)
+        existing=self.sprite_images.setdefault(texture,material)
+        assert existing.size==material.size and existing.tobytes()==material.tobytes(), name
         self.sprites.append((texture,image.width,image.height,x,y+image.height*scale/2,z,scale,orientation))
 
     def collider(self,x,z,w,d,y,h):
@@ -222,9 +244,9 @@ class Scene:
                 for vertices, key, uvs in group:
                     x,y,w,h = regions[key]
                     for v,(u,t) in zip(vertices,uvs):
-                        # Half-texel insets keep the last row/column inside the tile.
-                        f.write(struct.pack("<3f2H",*v,round((x+.5+u*(w-1))/size*65535),
-                            round((y+.5+t*(h-1))/size*65535)))
+                        # Both sides of each chart have replicated edge pixels.
+                        f.write(struct.pack("<3f2H",*v,round((x+u*w)/size*65535),
+                            round((y+t*h)/size*65535)))
             for box in self.boxes:
                 f.write(struct.pack("<6f",*box))
             for portal in self.portals:

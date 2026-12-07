@@ -1,3 +1,4 @@
+#include "engine/material_uv.h"
 #include "demo/demo.h"
 #include "demo/menu.h"
 #include "demo/hub.h"
@@ -149,9 +150,13 @@ static bool uses_linked_layout(const char* name) {
            std::strcmp(world, world_cave_name) != 0;
 }
 
+static const char* session_family(const char* name) {
+    const char* world = canonical_world_name(name);
+    return std::strncmp(world, "school-", 7) == 0 ? "school" : world;
+}
+
 static bool same_world_layout(const char* a, const char* b) {
-    return std::strcmp(canonical_world_name(a), canonical_world_name(b)) == 0 ||
-           (uses_linked_layout(a) && uses_linked_layout(b));
+    return std::strcmp(session_family(a), session_family(b)) == 0;
 }
 
 static bool is_landscape_world(const char* name) {
@@ -540,6 +545,8 @@ void demo_load_profile(DemoApp* app) {
             app->profile.lighting.corner_merge = parse_profile_bool(std::strtok(nullptr, " \t\r\n"), app->profile.lighting.corner_merge);
         } else if (std::strcmp(cmd, "fullscreen") == 0) {
             app->profile.fullscreen = parse_profile_bool(std::strtok(nullptr, " \t\r\n"), app->profile.fullscreen);
+        } else if (std::strcmp(cmd, "head_bob") == 0) {
+            app->profile.head_bob = parse_profile_bool(std::strtok(nullptr, " \t\r\n"), app->profile.head_bob);
         } else if (std::strcmp(cmd, "fps_counter") == 0) {
             app->profile.show_fps = parse_profile_bool(std::strtok(nullptr, " \t\r\n"), app->profile.show_fps);
         } else if (std::strcmp(cmd, "begin") == 0) {
@@ -684,6 +691,7 @@ static bool write_profile_snapshot(const DemoProfile& profile) {
     std::fprintf(file, "fov %d\n", profile.fov);
     std::fprintf(file, "scale %d\n", profile.scale_power);
     std::fprintf(file, "fullscreen %d\n", profile.fullscreen ? 1 : 0);
+    std::fprintf(file, "head_bob %d\n", profile.head_bob ? 1 : 0);
     std::fprintf(file, "fps_counter %d\n", profile.show_fps ? 1 : 0);
     std::fprintf(file, "lighting_enabled %d\n", profile.lighting.enabled ? 1 : 0);
     std::fprintf(file, "lighting_probe_extra_levels %d\n", profile.lighting.probe_extra_levels);
@@ -1643,11 +1651,20 @@ static void apply_saved_player_state(Dimension* dim, u32 dimension_id, PlayerEnt
     player_sync_masses_to_pose(dim, player, feet);
 }
 
-static void respawn_player_at_default(DemoApp* app, Dimension* dim, PlayerEntity* player) {
-    if (!app || !dim || !player) return;
+bool demo_respawn_player(DemoApp* app) {
+    auto* dim = app ? world_get_dimension(&app->world, app->dimension_id) : nullptr;
+    auto* player = dim ? local_player(app, dim) : nullptr;
+    if (!player) return false;
 
     WorldPos spawn = default_player_spawn(app, app->dimension_id, dim->chunk_size_m);
     canonicalize(&spawn, dim->chunk_size_m);
+    if (app->landscape_streaming) ensure_landscape_chunks_around(app, dim, spawn);
+    if (!player_find_spawn(dim, player, spawn, &spawn)) return false;
+    player->current_height = player_stand_height_m;
+    player->eye_height = player_stand_eye_m;
+    player->is_crouching = false;
+    player->head_bob = player->bob_weight = player->bob_phase = 0;
+    app->structure_x.dead = false;
     player->velocity = {};
     player->camera_y_offset = 0.0f;
     player->jump_hold_time = 0.0f;
@@ -1657,11 +1674,13 @@ static void respawn_player_at_default(DemoApp* app, Dimension* dim, PlayerEntity
     player->aim_ray_active = false;
     player_sync_masses_to_pose(dim, player, spawn);
     mark_profile_dirty(app);
+    return true;
 }
 
 static void add_local_player_to_generated_world(DemoApp* app, Dimension* dim, bool direct_start) {
     WorldPos local_spawn = default_player_spawn(app, app->dimension_id, dim->chunk_size_m);
     const SavedPlayerState* saved_local = direct_start ? nullptr : find_current_session_player_state(app, local_player_peer_id(app));
+    if (saved_local && saved_local->dimension_id != app->dimension_id) saved_local = nullptr;
     if (saved_local) {
         local_spawn = saved_player_feet_pos(app->dimension_id, *saved_local);
         canonicalize(&local_spawn, dim->chunk_size_m);
@@ -1993,7 +2012,12 @@ void demo_generate_world(DemoApp* app) {
     char normalized[32]{};
     copy_world_name(normalized, sizeof(normalized), app->world_name);
     copy_text(app->world_name, sizeof(app->world_name), normalized);
-    world_init(&app->world);
+    const char* family = session_family(normalized);
+    const bool hub = std::strcmp(family, "hub") == 0;
+    const bool structure = hub || std::strcmp(family, "Structure-X") == 0;
+    const bool school = hub || std::strcmp(family, "school") == 0;
+    // Keep the stable dimension numbers from the first linked-world release.
+    world_init(&app->world, !hub && structure ? 4 : !hub && school ? 10 : 0);
     reset_remote_players(app);
     app->remote_dimension_ids.fill(invalid_id);
     clear_streamed_chunk_records(app);
@@ -2010,40 +2034,48 @@ void demo_generate_world(DemoApp* app) {
     app->next_structure_publish=0;
     app->linked_worlds = uses_linked_layout(normalized);
     if (app->linked_worlds) {
+        if (structure && IsWindowReady()) structure_x_prepare_audio();
         if (IsWindowReady() && app->renderer.white_ready) {
-            if (!app->renderer.content_textures.contains(128)) register_structure_x_textures(&app->renderer);
-            if (!app->renderer.content_textures.contains(32)) register_school_textures(&app->renderer);
-            if (!app->renderer.content_textures.contains(900)) register_hub_signs(&app->renderer);
+            if (structure && !app->renderer.content_textures.contains(128)) register_structure_x_textures(&app->renderer);
+            if (school && !app->renderer.content_textures.contains(32)) register_school_textures(&app->renderer);
+            if (hub && !app->renderer.content_textures.contains(900)) register_hub_signs(&app->renderer);
             // Compile while the session loading screen is visible, even if
             // the restored player starts far from the first visible gateway.
             renderer_prepare_portal_shaders(&app->renderer);
         }
-        app->hub_dimension = world_add_dimension(&app->world,"hub",16,64);
-        generate_playground_world(app);
-        const u32 playground = app->dimension_id;
-        generate_cave_world(app);
-        generate_hills_world(app);
-        Dimension* hills = world_get_dimension(&app->world,app->hills_dimension);
-        ensure_landscape_chunks_around(app,hills,default_player_spawn(app,app->hills_dimension,hills->chunk_size_m));
-        for (int i=0;i<6;++i)
-            app->structure_dimensions[i] = world_add_dimension(&app->world,structure_x_level_name(i),16,64);
-        for (int i=0;i<school_world_count();++i)
-            app->school_dimensions.push_back(world_add_dimension(&app->world,school_world_name(i),16,64));
-        const auto* session = find_session(&app->profile,app->session_name);
-        if (!network_guest(app) && session && same_world_layout(session->world_name,normalized) && !session->structure_progress.empty()) structure_x_load(&app->structure_x,session->structure_progress);
-        for (int i=0;i<6;++i) {
-            app->dimension_id = app->structure_dimensions[i];
-            structure_x_build(app,world_get_dimension(&app->world,app->dimension_id),i);
+        float hills_floor = 0;
+        if (hub) {
+            app->hub_dimension = world_add_dimension(&app->world, "hub", 16, 64);
+            generate_playground_world(app);
+            generate_cave_world(app);
+            generate_hills_world(app);
+            auto* hills = world_get_dimension(&app->world, app->hills_dimension);
+            ensure_landscape_chunks_around(app, hills, default_player_spawn(app, app->hills_dimension, hills->chunk_size_m));
+            hills_floor = landscape_tile_height(4, 12.5f, hills->chunk_size_m);
         }
-        for (int i=0;i<school_world_count();++i) {
-            const auto id = app->school_dimensions[i];
-            build_school_world(world_get_dimension(&app->world,id),id,i);
+        u32 entry = app->hub_dimension;
+        if (structure) {
+            for (int i = 0; i < 6; ++i)
+                app->structure_dimensions[i] = world_add_dimension(&app->world, structure_x_level_name(i), 16, 64);
+            const auto* session = find_session(&app->profile, app->session_name);
+            if (!network_guest(app) && session && same_world_layout(session->world_name, normalized) && !session->structure_progress.empty())
+                structure_x_load(&app->structure_x, session->structure_progress);
+            for (int i = 0; i < 6; ++i) {
+                app->dimension_id = app->structure_dimensions[i];
+                structure_x_build(app, world_get_dimension(&app->world, app->dimension_id), i);
+            }
+            if (!hub) entry = app->structure_dimensions.front();
         }
-        link_school_worlds(&app->world,app->school_dimensions.data());
-        build_portal_hub(app,playground,landscape_tile_height(4,12.5f,hills->chunk_size_m));
-        u32 entry = std::strcmp(normalized,"Structure-X")==0 ? app->structure_dimensions[0] : app->hub_dimension;
-        for (int i=0;i<school_world_count();++i) if (std::strcmp(normalized,school_world_name(i))==0)
-            entry = app->school_dimensions[i];
+        if (school) {
+            for (int i = 0; i < school_world_count(); ++i) {
+                const u32 id = world_add_dimension(&app->world, school_world_name(i), 16, 64);
+                app->school_dimensions.push_back(id);
+                build_school_world(world_get_dimension(&app->world, id), id, i);
+                if (std::strcmp(normalized, school_world_name(i)) == 0) entry = id;
+            }
+            link_school_worlds(&app->world, app->school_dimensions.data());
+        }
+        if (hub) build_portal_hub(app, hills_floor);
         if (const auto* saved = find_current_session_player_state(app,local_player_peer_id(app)))
             if (!direct_start && world_get_dimension(&app->world,saved->dimension_id)) entry = saved->dimension_id;
         for (u32 slot=0;slot<app->world.dimensions.count;++slot) {
@@ -2241,7 +2273,7 @@ bool demo_prepare_host_session(DemoApp* app) {
     if (existing && !same_world_layout(existing->world_name, app->world_name)) {
         // Different single-world layouts reuse dimension zero. Keep their saved objects
         // and player positions keyed separately when a host switches the map.
-        const char* group = uses_linked_layout(app->world_name) ? "hub" : app->world_name;
+        const char* group = session_family(app->world_name);
         char candidate[sizeof(app->session_name)];
         for (u32 index = 1; index <= max_saved_sessions + 1; ++index) {
             const std::string suffix =
@@ -2473,7 +2505,7 @@ static void collect_input(DemoApp* app, PlayerEntity* player) {
     app->input.crouch = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_RIGHT_CONTROL);
 }
 
-static bool ray_intersects_triangle(Ray ray, Vector3 a, Vector3 b, Vector3 c, float max_dist, float* out_t) {
+static bool ray_intersects_triangle(Ray ray, Vector3 a, Vector3 b, Vector3 c, float max_dist, float* out_t, Vector2* barycentric = nullptr) {
     constexpr float eps = 0.00001f;
     const Vector3 e1 = b - a;
     const Vector3 e2 = c - a;
@@ -2491,8 +2523,9 @@ static bool ray_intersects_triangle(Ray ray, Vector3 a, Vector3 b, Vector3 c, fl
     if (v < -eps || u + v > 1.0f + eps) return false;
 
     const float t = inv_det * Vector3DotProduct(e2, q);
-    if (t <= 0.01f || t >= max_dist) return false;
+    if (t <= 1e-5f || t >= max_dist) return false;
     if (out_t) *out_t = t;
+    if (barycentric) *barycentric = {u,v};
     return true;
 }
 
@@ -2536,17 +2569,6 @@ static bool ray_hits_player_cylinder(Ray ray, Vector3 bottom, float height, floa
     if (out_t) *out_t = best_t;
     return true;
 }
-
-struct WorldRayHit {
-    float distance = 0.0f;
-    u32 mesh_id = invalid_id;
-    Vector3 point{};
-    Vector3 normal = {0.0f, 1.0f, 0.0f};
-    Vector3 mesh_origin{};
-    u32 sprite_id = invalid_id;
-    i32 sprite_pixel_x = 0;
-    i32 sprite_pixel_y = 0;
-};
 
 static constexpr float paint_max_ray_dist_m = 10.0f;
 
@@ -2618,8 +2640,11 @@ static SpriteRayQuad make_sprite_ray_quad(const DemoApp* app, const Dimension* d
     return quad;
 }
 
-static WorldRayHit raycast_world(DemoApp* app, Dimension* dim, const PlayerEntity* local, WorldPos ray_start, Vector3 ray_dir, float max_dist) {
-    WorldRayHit hit{};
+static InteractionRay raycast_world(DemoApp* app, Dimension* dim, const PlayerEntity* local, WorldPos ray_start, Vector3 ray_dir, float max_dist,
+                                   InteractionMeshFilter include, void* filter_data, float eye_offset) {
+    InteractionRay hit{};
+    hit.origin = ray_start;
+    hit.direction = ray_dir;
     hit.distance = max_dist;
     if (!dim) return hit;
 
@@ -2630,14 +2655,16 @@ static WorldRayHit raycast_world(DemoApp* app, Dimension* dim, const PlayerEntit
 
     for (u32 slot = 0; slot < dim->meshes.count; ++slot) {
         const MeshInstance* mesh = &dim->meshes.data[slot];
-        if (!mesh->visible) continue;
+        if (!mesh->visible || mesh->ray_only || (include && !include(*mesh, filter_data))) continue;
         const MeshGeometry* geometry = arena_get(&dim->geometries, mesh->geometry);
         if (!geometry) continue;
 
         const Vector3 origin = world_delta_meters(mesh->origin, ray_start, dim->chunk_size_m);
-        if (safe_len(origin) - mesh->bounds_radius > best_t) continue;
+        const float nearest = std::clamp(Vector3DotProduct(origin,ray_dir),0.f,best_t);
+        if (Vector3LengthSqr(origin - ray_dir*nearest) > mesh->bounds_radius*mesh->bounds_radius + 1e-5f)
+            continue;
 
-        Vector3 transformed[max_vertices_per_geometry]{};
+        Vector3 transformed[max_vertices_per_geometry];
         const Matrix basis = matrix_no_translation(mesh->se3);
         for (u32 i = 0; i < geometry->vertex_count; ++i) {
             transformed[i] = Vector3Transform(geometry->vertices[i], basis) + origin;
@@ -2645,8 +2672,17 @@ static WorldRayHit raycast_world(DemoApp* app, Dimension* dim, const PlayerEntit
         for (u32 i = 0; i < geometry->triangle_count; ++i) {
             const Triangle tri = geometry->triangles[i];
             float t = 0.0f;
-            if (ray_intersects_triangle(ray, transformed[tri.a], transformed[tri.b], transformed[tri.c], best_t, &t)) {
+            Vector2 bary{};
+            if (ray_intersects_triangle(ray, transformed[tri.a], transformed[tri.b], transformed[tri.c], best_t, &t, &bary)) {
+                if (geometry->has_uvs && app->renderer.content_textures.contains(mesh->texture_id)) {
+                    const auto& uv = geometry->triangle_uvs[i].uv;
+                    const auto texel = uv[0] + (uv[1]-uv[0])*bary.x + (uv[2]-uv[0])*bary.y;
+                    const Vector2 size = demo_texture_pixel_size(app,mesh->texture_id);
+                    if (!demo_texture_pixel_is_opaque(app,mesh->texture_id,
+                        int((texel.x - std::floor(texel.x))*size.x),int((texel.y - std::floor(texel.y))*size.y))) continue;
+                }
                 best_t = t;
+                hit.hit = true;
                 hit.distance = t;
                 hit.mesh_id = arena_id_at_slot(&dim->meshes, slot);
                 hit.point = ray.direction * t;
@@ -2661,7 +2697,7 @@ static WorldRayHit raycast_world(DemoApp* app, Dimension* dim, const PlayerEntit
         const SpriteInstance* sprite = &dim->sprites.data[slot];
         if (!sprite->visible) continue;
         const Vector3 center = world_delta_meters(sprite->origin, ray_start, dim->chunk_size_m);
-        const SpriteRayQuad quad = make_sprite_ray_quad(app, dim, sprite, center, ray.direction);
+        const SpriteRayQuad quad = make_sprite_ray_quad(app, dim, sprite, center + ray.direction * eye_offset, ray.direction);
         const Vector3 half_right = quad.right * (quad.width * 0.5f);
         const Vector3 half_up = quad.up * (quad.height * 0.5f);
         const Vector3 a = center - half_right - half_up;
@@ -2679,18 +2715,18 @@ static WorldRayHit raycast_world(DemoApp* app, Dimension* dim, const PlayerEntit
         const i32 pixel_y = static_cast<i32>(std::floor(v * pixels.y));
         if (!demo_texture_pixel_is_opaque(app, sprite->texture_id, pixel_x, pixel_y)) continue;
         best_t = t;
+        hit.hit = true;
         hit.distance = t;
         hit.mesh_id = invalid_id;
         hit.sprite_id = arena_id_at_slot(&dim->sprites, slot);
-        hit.sprite_pixel_x = pixel_x;
-        hit.sprite_pixel_y = pixel_y;
+        hit.sprite_pixel_x = sprite->paint_width ? static_cast<i32>(u*sprite->paint_width) : pixel_x;
+        hit.sprite_pixel_y = sprite->paint_height ? static_cast<i32>(v*sprite->paint_height) : pixel_y;
         hit.point = sprite_hit_point;
     }
 
     for (u32 slot = 0; slot < dim->players.count; ++slot) {
-        const u32 player_id = arena_id_at_slot(&dim->players, slot);
         const PlayerEntity* player = &dim->players.data[slot];
-        if (!player->connected || player == local || player_id == app->local_player_id) continue;
+        if (!player->connected || player == local) continue;
 
         const WorldPos feet = player_feet_pos(dim, player);
         const Vector3 bottom = world_delta_meters(feet, ray_start, dim->chunk_size_m);
@@ -2699,23 +2735,41 @@ static WorldRayHit raycast_world(DemoApp* app, Dimension* dim, const PlayerEntit
         float t = 0.0f;
         if (ray_hits_player_cylinder(ray, bottom, height, radius, best_t, &t)) {
             best_t = t;
+            hit.hit = true;
             hit.distance = t;
-            hit.mesh_id = invalid_id;
+            hit.mesh_id = hit.sprite_id = invalid_id;
         }
     }
 
     return hit;
 }
 
-static Vector3 paint_face_tangent(Vector3 normal) {
-    const Vector3 abs_n = {std::fabs(normal.x), std::fabs(normal.y), std::fabs(normal.z)};
-    if (abs_n.y >= abs_n.x && abs_n.y >= abs_n.z) return {1.0f, 0.0f, 0.0f};
-    if (abs_n.x >= abs_n.z) return {0.0f, 0.0f, normal.x >= 0.0f ? 1.0f : -1.0f};
-    return {normal.z >= 0.0f ? -1.0f : 1.0f, 0.0f, 0.0f};
+InteractionRay demo_interaction_ray(DemoApp* app, WorldPos origin, Vector3 direction, float reach,
+                                    const PlayerEntity* observer, InteractionMeshFilter include, void* filter_data) {
+    PortalRaySegment segments[portal_max_crossings + 1]{};
+    const int count = portal_ray_segments(&app->world, origin, direction, reach, segments);
+    if (!observer) {
+        auto* current = world_get_dimension(&app->world, app->dimension_id);
+        if (current) observer = local_player(app, current);
+    }
+    InteractionRay hit{};
+    for (int i = 0; i < count; ++i) {
+        const auto& segment = segments[i];
+        auto* dim = world_get_dimension(&app->world, segment.origin.dimension);
+        hit = raycast_world(app, dim, observer, segment.origin, segment.direction, segment.length, include, filter_data, segment.travelled * segment.scale);
+        hit.crossings = i;
+        hit.first_segment_distance = i == 0 ? hit.distance : segments[0].length;
+        hit.source_distance = segment.travelled + hit.distance / segment.scale;
+        if (hit.hit) break;
+    }
+    return hit;
 }
 
-static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_start, const WorldRayHit& hit, Color color) {
+static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_start, const InteractionRay& hit, Color color) {
     if (!app || !dim || (!id_valid(hit.mesh_id) && !id_valid(hit.sprite_id))) return false;
+    if (app->last_drag_pixel_valid && (app->last_drag_pixel_center.dimension != ray_start.dimension ||
+        app->last_drag_mesh_id != hit.mesh_id || app->last_drag_sprite_id != hit.sprite_id))
+        app->last_drag_pixel_valid = false;
     if (id_valid(hit.sprite_id)) {
         const SpriteInstance* sprite = arena_get(&dim->sprites, hit.sprite_id);
         if (!sprite) return false;
@@ -2739,7 +2793,7 @@ static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_star
             pixel.color = color;
             if (!dimension_paint_pixel(dim, pixel)) continue;
             NetPaintPixel net_pixel{};
-            net_pixel.dimension_id=app->dimension_id;
+            net_pixel.dimension_id = ray_start.dimension;
             net_pixel.chunk = pixel.center.chunk;
             net_pixel.local = pixel.center.local;
             net_pixel.color = color;
@@ -2759,7 +2813,7 @@ static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_star
             painted = dimension_paint_pixel(dim, pixel);
             if (painted) {
                 NetPaintPixel net_pixel{};
-                net_pixel.dimension_id = app->dimension_id;
+                net_pixel.dimension_id = ray_start.dimension;
                 net_pixel.chunk = pixel.center.chunk;
                 net_pixel.local = pixel.center.local;
                 net_pixel.color = color;
@@ -2771,6 +2825,8 @@ static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_star
         }
         if (!painted) return false;
         app->last_drag_pixel_valid = true;
+        app->last_drag_pixel_center = sprite->origin;
+        app->last_drag_mesh_id = invalid_id;
         app->last_drag_sprite_id = hit.sprite_id;
         app->last_drag_sprite_x = hit.sprite_pixel_x;
         app->last_drag_sprite_y = hit.sprite_pixel_y;
@@ -2778,8 +2834,8 @@ static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_star
         return true;
     }
     const float ppm = fmaxf(dim->pixels_per_meter, 1.0f);
-    const Vector3 tangent = paint_face_tangent(hit.normal);
-    const Vector3 bitangent = safe_norm(Vector3CrossProduct(hit.normal, tangent), {0.0f, 0.0f, 1.0f});
+    Vector3 tangent{}, bitangent{};
+    surface_texture_basis(hit.normal, &tangent, &bitangent);
     const Vector3 from_origin = hit.point - hit.mesh_origin;
     const float u = Vector3DotProduct(from_origin, tangent);
     const float v = Vector3DotProduct(from_origin, bitangent);
@@ -2839,7 +2895,7 @@ static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_star
             (clipped_max_v - clipped_min_v) * 0.5f};
         if (!dimension_paint_pixel(dim, pixel)) return false;
         NetPaintPixel net_pixel{};
-        net_pixel.dimension_id=app->dimension_id;
+        net_pixel.dimension_id = ray_start.dimension;
         net_pixel.chunk = pixel.center.chunk;
         net_pixel.local = pixel.center.local;
         net_pixel.normal = pixel.normal;
@@ -2873,6 +2929,7 @@ static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_star
     if (!painted) painted = commit_pixel(pixel_center);
     if (!painted) return false;
     app->last_drag_pixel_valid = true;
+    app->last_drag_mesh_id = hit.mesh_id;
     app->last_drag_sprite_id = invalid_id;
     app->last_drag_pixel_center = pixel_center;
     app->last_drag_pixel_normal = hit.normal;
@@ -2907,7 +2964,7 @@ static void apply_received_paint_pixels(DemoApp* app, Dimension* dim) {
     }
 }
 
-static bool erase_targeted_pixels(DemoApp* app, Dimension* dim, WorldPos ray_start, const WorldRayHit& hit) {
+static bool erase_targeted_pixels(DemoApp* app, Dimension* dim, WorldPos ray_start, const InteractionRay& hit) {
     if (!app || !dim || (!id_valid(hit.mesh_id) && !id_valid(hit.sprite_id))) return false;
     PaintedPixel target{};
     target.center = worldpos_offset(ray_start, hit.point, dim->chunk_size_m);
@@ -2922,7 +2979,7 @@ static bool erase_targeted_pixels(DemoApp* app, Dimension* dim, WorldPos ray_sta
     constexpr float erase_radius_pixels = 2.5f;
     const u32 removed = dimension_erase_pixels(dim, target, erase_radius_pixels);
     NetPaintPixel operation{};
-    operation.dimension_id=app->dimension_id;
+    operation.dimension_id = ray_start.dimension;
     operation.chunk = target.center.chunk;
     operation.local = target.center.local;
     operation.normal = target.normal;
@@ -2943,8 +3000,8 @@ bool demo_erase_at_view(DemoApp* app, const CameraView& view) {
     if (!dim || !player) return false;
     const WorldPos ray_start = worldpos_offset(view.anchor, {0.0f, view.eye_height, 0.0f}, dim->chunk_size_m);
     const Vector3 ray_dir = forward_from_angles(view.yaw, view.pitch);
-    const WorldRayHit hit = raycast_world(app, dim, player, ray_start, ray_dir, paint_max_ray_dist_m);
-    return erase_targeted_pixels(app, dim, ray_start, hit);
+    const InteractionRay hit = demo_interaction_ray(app, ray_start, ray_dir, paint_max_ray_dist_m, player);
+    return erase_targeted_pixels(app, world_get_dimension(&app->world, hit.origin.dimension), hit.origin, hit);
 }
 
 bool demo_paint_at_view(DemoApp* app, const CameraView& view, Color color) {
@@ -2954,8 +3011,8 @@ bool demo_paint_at_view(DemoApp* app, const CameraView& view, Color color) {
     if (!dim || !player) return false;
     const WorldPos ray_start = worldpos_offset(view.anchor, {0.0f, view.eye_height, 0.0f}, dim->chunk_size_m);
     const Vector3 ray_dir = forward_from_angles(view.yaw, view.pitch);
-    const WorldRayHit hit = raycast_world(app, dim, player, ray_start, ray_dir, paint_max_ray_dist_m);
-    return paint_targeted_pixel(app, dim, ray_start, hit, color);
+    const InteractionRay hit = demo_interaction_ray(app, ray_start, ray_dir, paint_max_ray_dist_m, player);
+    return paint_targeted_pixel(app, world_get_dimension(&app->world, hit.origin.dimension), hit.origin, hit, color);
 }
 
 static void update_player_aim_ray(DemoApp* app, Dimension* dim, PlayerEntity* player) {
@@ -2970,13 +3027,13 @@ static void update_player_aim_ray(DemoApp* app, Dimension* dim, PlayerEntity* pl
     const CameraView view = make_player_camera_view(app, dim, player);
     const WorldPos ray_start = worldpos_offset(view.anchor, {0.0f, view.eye_height, 0.0f}, dim->chunk_size_m);
     const Vector3 ray_dir = forward_from_angles(view.yaw, view.pitch);
-    const WorldRayHit hit = raycast_world(app, dim, player, ray_start, ray_dir, paint_max_ray_dist_m);
+    const InteractionRay hit = demo_interaction_ray(app, ray_start, ray_dir, paint_max_ray_dist_m, player);
 
     player->aim_ray_start = ray_start;
-    player->aim_ray_end = worldpos_offset(ray_start, ray_dir * hit.distance, dim->chunk_size_m);
+    player->aim_ray_end = worldpos_offset(ray_start, ray_dir * hit.first_segment_distance, dim->chunk_size_m);
     canonicalize(&player->aim_ray_end, dim->chunk_size_m);
-    if (app->frame_input.mouse_right_down) erase_targeted_pixels(app, dim, ray_start, hit);
-    else paint_targeted_pixel(app, dim, ray_start, hit, player->color);
+    if (app->frame_input.mouse_right_down) erase_targeted_pixels(app, world_get_dimension(&app->world, hit.origin.dimension), hit.origin, hit);
+    else paint_targeted_pixel(app, world_get_dimension(&app->world, hit.origin.dimension), hit.origin, hit, player->color);
 }
 
 static void update_cave_emissive_animation(DemoApp* app, Dimension* dim, float dt) {
@@ -3017,7 +3074,7 @@ void demo_fixed_step(DemoApp* app, float dt) {
         return;
     if (app->net.lobby_owner)
         structure_x_service_remote(app, dt);
-    if (in_structure(app)) {
+    if (id_valid(app->structure_dimensions.front())) {
         structure_x_update(app, dim, dt);
         dim = world_get_dimension(&app->world, app->dimension_id);
         if (structure_x_modal(app))
@@ -3035,7 +3092,11 @@ void demo_fixed_step(DemoApp* app, float dt) {
     input.crouch = app->input.crouch;
     const WorldPos previous = player_eye_pos(dim, player);
     player_controller_step(dim, player, input, dt);
-    physics_step(dim, dt);
+    if (app->world.dimensions.count == 1 && dim->portals.empty())
+        physics_step(dim, dt);
+    else
+        physics_step_world(&app->world, app->dimension_id, dt, structure_x_mass_crossed, app);
+    if (app->structure_x.initialized) structure_x_tick_items(app, dt);
     WorldPos segment_start = previous;
     for (int hop = 0; hop < portal_max_crossings && !dim->portals.empty(); ++hop) {
         const auto end = player_eye_pos(dim, player);
@@ -3050,12 +3111,9 @@ void demo_fixed_step(DemoApp* app, float dt) {
             return portal_map_position(*gate, pos, dim->chunk_size_m, next_dim->chunk_size_m);
         };
         const auto target_eye = map(end);
-        const auto up = safe_norm(portal_map_vector(*gate, {0, 1, 0}));
-        // An upright avatar keeps its physical height on either side of a scaled doorway.
-        // Map its feet to keep floor thresholds aligned, including for a crouched player.
-        const auto feet =
-            up.y > .9999f ? map(player_feet_pos(dim, player))
-                          : worldpos_offset(target_eye, {0, -player->eye_height, 0}, next_dim->chunk_size_m);
+        const auto feet = portal_map_avatar_feet(*gate, player_feet_pos(dim,player), target_eye,
+                                                player->eye_height, dim->chunk_size_m, next_dim->chunk_size_m);
+        const auto exit_center = gate->destination.center;
         const auto forward =
             safe_norm(portal_map_vector(*gate, forward_from_angles(player->yaw, player->pitch)));
         const auto velocity = portal_map_vector(*gate, player->velocity);
@@ -3067,12 +3125,11 @@ void demo_fixed_step(DemoApp* app, float dt) {
                             dim->chunk_size_m));
         const auto remaining = world_delta_meters(target_eye, segment_start, next_dim->chunk_size_m);
         segment_start = worldpos_offset(segment_start, remaining * .001f, next_dim->chunk_size_m);
-        if (in_structure(app))
-            structure_x_cross_held(app, *gate);
         if (!travel_to_position(app, feet, std::atan2(forward.x, -forward.z),
                                 std::asin(clampf(forward.y, -1, 1))))
             break;
         dim = next_dim;
+        renderer_note_portal_arrival(&app->renderer, dim, exit_center);
         player = local_player(app, dim);
         player->velocity = velocity;
         for (u32 id : {player->bottom_mass, player->top_mass}) {
@@ -3098,6 +3155,7 @@ static NetPlayerState make_net_player_state(DemoApp* app, Dimension* dim, const 
     state.pitch = player->pitch;
     state.body_radius = player->body_radius;
     state.current_height = player->current_height;
+    state.view_height_mm = static_cast<u16>(std::clamp(std::lround(demo_camera_eye_height(app,player)*1000.f),0L,3000L));
     state.color = player->color;
     std::snprintf(state.name, sizeof(state.name), "%s", player->name);
     state.aim_ray_active = player->aim_ray_active;
@@ -3199,7 +3257,7 @@ void demo_record_world_state(DemoApp* app) {
         changed = true;
     }
 
-    if (app->linked_worlds && app->structure_x.revision != app->captured_structure_revision) {
+    if (id_valid(app->structure_dimensions.front()) && app->structure_x.revision != app->captured_structure_revision) {
         app->captured_structure_revision = app->structure_x.revision;
         session->structure_progress = structure_x_save(app->structure_x);
         changed = true;
@@ -3451,7 +3509,7 @@ static void sync_remote_players(DemoApp* app, Dimension* dim) {
 
         const SavedPlayerState* saved = find_current_session_player_state(app, state.peer_id);
         WorldPos spawn_feet = feet;
-        if (saved && saved->dimension_id == state.dimension_id && !restore_already_sent(app, state.peer_id)) {
+        if (saved && !state.restore_applied && saved->dimension_id == state.dimension_id && !restore_already_sent(app, state.peer_id)) {
             spawn_feet = saved_player_feet_pos(state.dimension_id, *saved);
             canonicalize(&spawn_feet, dim->chunk_size_m);
         }
@@ -3472,6 +3530,8 @@ static void sync_remote_players(DemoApp* app, Dimension* dim) {
         remote->current_height = state.current_height > 0.0f ? state.current_height : player_stand_height_m;
         remote->eye_height =
             remote->current_height < player_stand_height_m - 0.01f ? player_crouch_eye_m : player_stand_eye_m;
+        remote->camera_y_offset = state.view_height_mm >= 250 && state.view_height_mm <= 2150
+            ? state.view_height_mm*.001f - remote->eye_height : 0.f;
         remote->is_crouching = remote->current_height < player_stand_height_m - 0.01f;
         remote->connected = true;
         remote->local = false;
@@ -3482,7 +3542,7 @@ static void sync_remote_players(DemoApp* app, Dimension* dim) {
         canonicalize(&remote->aim_ray_end, dim->chunk_size_m);
         player_sync_masses_to_pose(dim, remote, feet);
 
-        if (saved && saved->dimension_id == state.dimension_id && !restore_already_sent(app, state.peer_id)) {
+        if (saved && !state.restore_applied && saved->dimension_id == state.dimension_id && !restore_already_sent(app, state.peer_id)) {
             apply_saved_player_state(dim, state.dimension_id, remote, *saved, true);
         }
         send_saved_restore_if_needed(app, state.peer_id);
@@ -3533,10 +3593,14 @@ static void exit_to_first_menu(DemoApp* app) {
     ShowCursor();
 }
 
+float demo_camera_eye_height(const DemoApp* app, const PlayerEntity* player) {
+    return player->eye_height + player->camera_y_offset + (app->profile.head_bob ? player->head_bob : 0.f);
+}
+
 static CameraView make_player_camera_view(DemoApp* app, Dimension* dim, const PlayerEntity* player) {
     CameraView view{};
     view.anchor = player_feet_pos(dim, player);
-    view.eye_height = player->eye_height + player->camera_y_offset;
+    view.eye_height = demo_camera_eye_height(app, player);
     view.yaw = player->yaw;
     view.pitch = player->pitch;
     return view;
@@ -3544,13 +3608,14 @@ static CameraView make_player_camera_view(DemoApp* app, Dimension* dim, const Pl
 
 static void draw_game_scene(DemoApp* app, Dimension* dim, PlayerEntity* player, bool allow_copy_view, bool present_to_screen) {
     CameraView view = make_player_camera_view(app, dim, player);
+    view.show_crosshair = !(in_structure(app) || structure_x_uses_pointer(app));
     if (allow_copy_view && app->frame_input.o_pressed) copy_current_view_to_clipboard(dim, view);
     renderer_ensure_target(&app->renderer);
     if (present_to_screen) {
         renderer_render_dimension_to_target(&app->renderer, dim, view, app->local_player_id, &app->world);
         BeginDrawing();
         renderer_draw_target_to_screen(&app->renderer);
-        if (in_structure(app)) structure_x_draw_hud(app);
+        if (!view.show_crosshair) structure_x_draw_hud(app);
         if (app->profile.show_fps) DrawFPS(10, 10);
         EndDrawing();
     } else {
@@ -3567,7 +3632,8 @@ static void draw_pause(DemoApp* app, Dimension* dim, PlayerEntity* player) {
         dim ? dim->render_radius_chunks : 6,
         visible_window_ready() ? IsWindowFullscreen() : app->profile.fullscreen,
         app->profile.show_fps,
-        app->renderer.lighting
+        app->renderer.lighting,
+        app->profile.head_bob
     });
 }
 
@@ -3682,6 +3748,11 @@ static void update_pause_menu(DemoApp* app, Dimension* dim) {
         }
         if (hit.control == pause_control_fullscreen) {
             toggle_fullscreen_setting(app);
+            return;
+        }
+        if (hit.control == pause_control_head_bob) {
+            app->profile.head_bob = !app->profile.head_bob;
+            mark_profile_dirty(app);
             return;
         }
         if (hit.control == pause_control_fps_counter) {
@@ -3847,7 +3918,7 @@ static bool sync_session_from_network(DemoApp* app) {
 
 static void sync_structure_progress(DemoApp* app) {
     auto& net = app->net;
-    if (!app->linked_worlds || !net.in_lobby)
+    if (!id_valid(app->structure_dimensions.front()) || !net.in_lobby)
         return;
     if (network_guest(app)) {
         if (!net.received_structure_state.empty()) {
@@ -3860,26 +3931,38 @@ static void sync_structure_progress(DemoApp* app) {
         return;
     for (const auto& action : net.structure_actions) {
         const u32 slot = find_remote_slot(app, action.peer);
-        if (!id_valid(slot) || action.level < 0 || action.level >= 6)
-            continue;
-        app->peer_structure_revision[slot] = 0; // Also reconcile a stale or declined request.
-        const auto id = app->remote_dimension_ids[slot];
-        if (id != app->structure_dimensions[action.level])
-            continue;
-        // The normal host snapshot send below satisfies a guest's refresh request.
-        if (action.text == "room_refresh") continue;
+        if (!id_valid(slot) || action.level < 0 || action.level >= int(app->structure_x.rooms.size())) continue;
+        app->peer_structure_revision[slot] = 0;
+        const u32 id = app->remote_dimension_ids[slot];
         auto* dim = world_get_dimension(&app->world, id);
         auto* player = dim ? arena_get(&dim->players, app->remote_player_ids[slot]) : nullptr;
-        if (!player)
+        if (!player || action.text == "room_refresh") continue;
+        const WorldPos origin = worldpos_offset(player_eye_pos(dim,player),{0,player->camera_y_offset,0},dim->chunk_size_m);
+        const Vector3 forward = forward_from_angles(player->yaw, player->pitch);
+        const int source = structure_x_item_location(app,id);
+        if (action.text.starts_with("item_drop/") || action.text.starts_with("item_throw/")) {
+            structure_x_handle_item(app,source,action.text,action.peer,origin,forward);
             continue;
-        const auto eye = world_delta_meters(player_eye_pos(dim, player), {}, dim->chunk_size_m);
-        const auto forward = forward_from_angles(player->yaw, player->pitch);
-        if (action.text.starts_with("item_"))
-            structure_x_handle_item(app, action.level, action.text, action.peer, eye, forward);
-        else if (action.text.starts_with("board "))
-            structure_puzzle_apply_remote(app, action.level, action.text);
-        else if (structure_x_validate_action(app, action.level, action.text, eye, forward))
-            structure_x_activate(app, action.level, action.text);
+        }
+        const auto ray = demo_interaction_ray(app,origin,forward,2.08f,player);
+        const int target = structure_x_item_location(app,ray.origin.dimension);
+        if (action.text.starts_with("item_")) {
+            const int level=action.text.starts_with("item_take/")?source:target;
+            if (level==action.level)
+                structure_x_handle_item(app,level,action.text,action.peer,origin,forward,&ray);
+            continue;
+        }
+        if (target < 0 || target != action.level) continue;
+        if (action.text.starts_with("board ")) {
+            if (structure_puzzle_validate_target(app,target,action.text,ray))
+                structure_puzzle_apply_remote(app,target,action.text);
+        } else if (id_valid(ray.mesh_id)) {
+            const auto& meshes = app->structure_x.rooms[target].meshes;
+            const auto matched = std::find_if(meshes.begin(),meshes.end(),[&](const StructureMeshRef& ref) {
+                return ref.mesh == ray.mesh_id && ref.path == action.text;
+            });
+            if (matched != meshes.end()) structure_x_activate(app,target,action.text);
+        }
     }
     net.structure_actions.clear();
     const double now = GetTime();
@@ -4010,7 +4093,7 @@ static void update_game(DemoApp* app) {
         renderer_toggle_pathtrace_comparison(&app->renderer);
     }
     if (app->frame_input.r_pressed) {
-        respawn_player_at_default(app, dim, player);
+        demo_respawn_player(app);
         app->fixed_accum = 0.0f;
         app->input = {};
     }
@@ -4021,8 +4104,11 @@ static void update_game(DemoApp* app) {
     tick_game_simulation(app, GetFrameTime());
         dim = world_get_dimension(&app->world,app->dimension_id); player = local_player(app,dim);
     demo_update_landscape_streaming(app, dim, player);
-    if (!in_structure(app)) update_player_aim_ray(app, dim, player);
-    else player->aim_ray_active = false;
+    if (!structure_x_uses_pointer(app)) update_player_aim_ray(app, dim, player);
+    else {
+        player->aim_ray_active = false;
+        app->last_drag_pixel_valid = false;
+    }
     if (demo_update_network_state(app)) {
         dim = world_get_dimension(&app->world, app->dimension_id);
         player = local_player(app, dim);

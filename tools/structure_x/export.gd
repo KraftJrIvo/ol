@@ -54,12 +54,19 @@ func emit_node(n: Node, data: Dictionary):
     if n is CollisionShape3D and n.shape is BoxShape3D:
         rec.box = vec(n.shape.size)
         rec.static_collision = n.get_parent() is StaticBody3D
-    if n is Light3D: rec.color = [n.light_color.r,n.light_color.g,n.light_color.b];rec.energy=n.light_energy
+    if n is Light3D:
+        rec.color = [n.light_color.r,n.light_color.g,n.light_color.b]
+        rec.energy = n.light_energy
+        if n is OmniLight3D: rec.range = n.omni_range
+        if n is SpotLight3D: rec.range = n.spot_range; rec.angle = n.spot_angle
     if n is MeshInstance3D and n.mesh is PrimitiveMesh: rec.primitive = n.mesh.get_class()
     if n is Node3D: data.nodes.append(rec)
     var mesh: Mesh
     if n is CSGShape3D and n.is_root_shape(): mesh=n.bake_static_mesh()
-    elif n is MeshInstance3D and n.is_visible_in_tree(): mesh=n.mesh
+    elif n is MeshInstance3D and n.is_visible_in_tree() and n.cast_shadow != GeometryInstance3D.SHADOW_CASTING_SETTING_SHADOWS_ONLY:
+        # Godot's supplementary shadow-map blocker planes are inside the
+        # closed CSG shell. OL already traces both sides of that shell.
+        mesh=n.mesh
     if mesh:
         for s in mesh.get_surface_count():
             var a=mesh.surface_get_arrays(s)

@@ -1,6 +1,7 @@
 #include "demo/school_worlds.h"
 
-#include "resources.h"
+#include "engine/assets.h"
+#include "engine/material_uv.h"
 
 #include <algorithm>
 #include <array>
@@ -8,31 +9,95 @@
 #include <cstdio>
 #include <cstring>
 #include <span>
+#include <sstream>
+#include <unordered_map>
 
 namespace ol {
 namespace {
 
 struct Area {
-    const char* name;
-    const unsigned char* map;
-    size_t map_size;
-    const unsigned char* atlas;
-    int atlas_size;
-    Color sky, horizon;
+    std::string name;
+    std::span<const unsigned char> map, atlas;
+    Vector3 spawn{};
+    float yaw = 0;
+    Color sky{}, horizon{};
+};
+struct Entrance {
+    std::string name;
+    Vector3 center{};
+    Vector2 normal{};
+};
+struct RoomLink {
+    Entrance a,b;
+    float width, height;
+};
+struct LightRecord {
+    std::string area;
+    Vector3 position, intensity;
+    float range;
+};
+struct Catalogue {
+    std::vector<Area> areas;
+    std::vector<RoomLink> links;
+    std::vector<LightRecord> lights;
+    std::unordered_map<u32,std::string> sprites;
+    Vector3 fixture_intensity{};
+    float fixture_range = 0;
+    float ambient = 0;
+    MaterialLayer panel{};
 };
 
-const Area areas[] = {
-    {"school-flat207", res_school_ultimatetest1_olmap, res_school_ultimatetest1_olmap_len - 1,
-        res_school_ultimatetest1_png, static_cast<int>(res_school_ultimatetest1_png_len), {210,198,183,255}, {244,234,218,255}},
-    {"school-hub", res_school_hub_olmap, res_school_hub_olmap_len - 1,
-        res_school_hub_png, static_cast<int>(res_school_hub_png_len), {149,141,171,255}, {205,188,210,255}},
-    {"school-well", res_school_again_olmap, res_school_again_olmap_len - 1,
-        res_school_again_png, static_cast<int>(res_school_again_png_len), {219,215,211,255}, {246,241,235,255}},
-    {"school-white", res_school_yn_olmap, res_school_yn_olmap_len - 1,
-        res_school_yn_png, static_cast<int>(res_school_yn_png_len), {225,225,225,255}, {249,249,249,255}},
-    {"school-isle", res_school_isle_olmap, res_school_isle_olmap_len - 1,
-        res_school_isle_png, static_cast<int>(res_school_isle_png_len), {144,194,212,255}, {239,222,185,255}},
-};
+const Catalogue& catalogue() {
+    static const auto data = [] {
+        Catalogue c;
+        const auto file = embedded_asset("school/areas.olscene");
+        std::istringstream input(std::string(file.begin(),file.end()));
+        std::string line;
+        while (std::getline(input,line)) {
+            std::istringstream row(line);
+            std::string kind;
+            row >> kind;
+            if (kind == "area") {
+                Area a;
+                std::string asset;
+                int r,g,b,x,y,z;
+                if (!(row >> a.name >> asset >> a.spawn.x >> a.spawn.y >> a.spawn.z >> a.yaw >>
+                      r >> g >> b >> x >> y >> z)) continue;
+                a.sky = {u8(r),u8(g),u8(b),255};
+                a.horizon = {u8(x),u8(y),u8(z),255};
+                a.map = embedded_asset("school/"+asset+".olmap");
+                a.atlas = embedded_asset("school/"+asset+".png");
+                c.areas.push_back(std::move(a));
+            } else if (kind == "link") {
+                RoomLink l{};
+                auto end = [&](Entrance& e) {
+                    return bool(row >> e.name >> e.center.x >> e.center.y >> e.center.z >> e.normal.x >> e.normal.y);
+                };
+                if (end(l.a) && end(l.b) && (row >> l.width >> l.height)) c.links.push_back(std::move(l));
+            } else if (kind == "light") {
+                LightRecord l{};
+                if (row >> l.area >> l.position.x >> l.position.y >> l.position.z >>
+                    l.intensity.x >> l.intensity.y >> l.intensity.z >> l.range) c.lights.push_back(l);
+            } else if (kind == "fixture") {
+                row >> c.fixture_intensity.x >> c.fixture_intensity.y >> c.fixture_intensity.z >> c.fixture_range;
+            } else if (kind == "panel") {
+                int r,g,b;
+                if (row >> r >> g >> b >> c.panel.emission) {
+                    c.panel.emission_color = {u8(r),u8(g),u8(b),255};
+                    c.panel.has_emission = true;
+                }
+            } else if (kind == "ambient") {
+                row >> c.ambient;
+            } else if (kind == "sprite") {
+                u32 id;
+                std::string name;
+                if (row >> id >> name) c.sprites.emplace(id,std::move(name));
+            }
+        }
+        return c;
+    }();
+    return data;
+}
 constexpr u32 first_texture = 32;
 
 // Locally embedded files from tools/school/import_worlds.py. Decode fixed-width
@@ -101,42 +166,34 @@ bool read_mesh(Reader& in, Dimension* dim, u32 dimension_id, u32 texture, int ba
     mesh.bounds_radius = Vector3Length(max-min)*.5f;
     mesh.geometry = id;
     mesh.texture_id = texture;
-    if (ceiling_light) {
-        MaterialLayer panel{};
-        panel.has_emission=true;
-        panel.emission_color={255,241,215,255};
-        panel.emission=.55f;
-        material_stack_push(&mesh.materials,panel);
-    }
+    if (ceiling_light)
+        material_stack_push(&mesh.materials,catalogue().panel);
     mesh.draw_edges = false;
     return id_valid(dimension_add_mesh(dim,mesh));
 }
 
 } // namespace
 
-int school_world_count() { return static_cast<int>(std::size(areas)); }
+int school_world_count() { return static_cast<int>(catalogue().areas.size()); }
 
 const char* school_world_name(int index) {
-    return (index >= 0 && index < school_world_count()) ? areas[index].name : "";
+    return (index >= 0 && index < school_world_count()) ? catalogue().areas[index].name.c_str() : "";
 }
 
 Vector3 school_world_spawn(int index) {
-    // The TLW origin is the 2D player marker. On the Isle the drawn roofs
-    // flank that point; enter from the yard to keep both house fronts in view.
-    if (index==4) return {-3.6f,.04f,5.0f};
-    return {0,.04f,0};
+    return index >= 0 && index < school_world_count() ? catalogue().areas[index].spawn : Vector3{};
 }
 
 float school_world_spawn_yaw(int index) {
-    constexpr float yaw[] = {2.55f,-.35f,0,.25f,-.16f};
-    return index >= 0 && index < school_world_count() ? yaw[index] : 0;
+    return index >= 0 && index < school_world_count() ? catalogue().areas[index].yaw : 0;
 }
 
 void register_school_textures(RenderState* renderer) {
     for (int i = 0; i < school_world_count(); ++i) {
-        renderer_register_texture(renderer, first_texture + i, areas[i].atlas, areas[i].atlas_size);
+        const auto atlas = catalogue().areas[i].atlas;
+        if (!atlas.empty()) renderer_register_texture(renderer, first_texture + i, atlas.data(), static_cast<int>(atlas.size()));
     }
-    Reader art{{res_school_sprites_olart,res_school_sprites_olart_len - 1}};
+    Reader art{embedded_asset("school/sprites.olart")};
     if (art.bytes.size()<7 || std::memcmp(art.bytes.data(),"OLSA1",5)) return;
     art.bytes=art.bytes.subspan(5);
     const u32 count=art.integer(2);
@@ -151,16 +208,16 @@ void register_school_textures(RenderState* renderer) {
 
 void build_school_world(Dimension* dim, u32 dimension_id, int index) {
     if (!dim || index < 0 || index >= school_world_count()) return;
-    const Area& area = areas[index];
-    if (area.map_size < 15 || std::memcmp(area.map,"OLSC2",5)) return;
+    const Area& area = catalogue().areas[index];
+    if (area.map.size() < 15 || std::memcmp(area.map.data(),"OLSC2",5)) return;
     dim->portal_meshes_immutable = true;
     dim->center_entry_lighting = true;
     dim->sky_top = area.sky;
     dim->sky_bottom = dim->fog_color = area.horizon;
-    dim->ambient = .50f;
+    dim->ambient = catalogue().ambient;
     dim->render_radius_chunks = 8;
     dim->quality_render_radius_chunks = 4;
-    Reader in{{area.map + 5, area.map_size - 5}};
+    Reader in{area.map.subspan(5)};
     const int meshes = in.integer(2), boxes = in.integer(2), pairs = in.integer(2);
     const int sprites = in.integer(2),lights=in.integer(2);
     for (int i = 0; i < meshes; ++i) {
@@ -184,56 +241,57 @@ void build_school_world(Dimension* dim, u32 dimension_id, int index) {
         dimension_add_portal(dim,{PortalShape::flat,from,to});
         dimension_add_portal(dim,{PortalShape::flat,to,from});
     }
-    constexpr const char* names[]={"mushroom","mushroom_b","mushroom_c","green","green_a","green_small",
-        "flower1","flower2","rock_big","rock_small","blue","yellow","clothes","rod","wooden_chair",
-        "orange_chair","sacs","colabox","slime_idle","candle","ink arch","ink cactus","ink tuft",
-        "ink grass","cola bottles","fence panel","fence gate"};
     for (int n=0;n<sprites;++n) {
         SpriteInstance sprite{};
         sprite.texture_id=in.integer(2);
         const u32 width=in.integer(2),height=in.integer(2);
         sprite.origin=make_world_pos(dimension_id,in.point(),dim->chunk_size_m);
-        const float scale=in.real()*dim->pixels_per_meter;
+        const float metres_per_source_pixel=in.real();
         const u32 orientation=in.integer(1);
-        if (sprite.texture_id<400 || sprite.texture_id>=400+std::size(names) || !width || !height || !(scale>0) || orientation>2) return;
-        sprite.size={scale,scale};
+        const auto art = catalogue().sprites.find(sprite.texture_id);
+        if (art == catalogue().sprites.end() || !width || !height || !(metres_per_source_pixel>0) || orientation>2) return;
+        sprite.paint_width=static_cast<u16>(width);
+        sprite.paint_height=static_cast<u16>(height);
+        const float w=width*metres_per_source_pixel,h=height*metres_per_source_pixel;
+        sprite.size={w*dim->pixels_per_meter/std::max(1.f,std::round(w*grid_texels_per_meter)),
+                     h*dim->pixels_per_meter/std::max(1.f,std::round(h*grid_texels_per_meter))};
         sprite.billboard=orientation==0 ? billboard_vertical : billboard_none;
         if (orientation==2) sprite.se3=MatrixRotateY(PI*.5f);
-        std::snprintf(sprite.name,sizeof(sprite.name),"%s",names[sprite.texture_id-400]);
+        std::snprintf(sprite.name,sizeof(sprite.name),"%s",art->second.c_str());
         dimension_add_sprite(dim,sprite);
     }
     for (int n=0;n<lights;++n) {
         PunctualLight fixture{};
         fixture.position=make_world_pos(dimension_id,in.point(),dim->chunk_size_m);
-        fixture.intensity={6.5f,5.9f,5.f};
-        fixture.range=11.f;
+        fixture.intensity=catalogue().fixture_intensity;
+        fixture.range=catalogue().fixture_range;
         dim->punctual_lights.push_back(fixture);
     }
-    if (index==4) {
-        PunctualLight daylight{};
-        daylight.position=make_world_pos(dimension_id,{-4,16,14},dim->chunk_size_m);
-        daylight.intensity={542,495,405};
-        daylight.range=72;
-        dim->punctual_lights.push_back(daylight);
+    for (const auto& l : catalogue().lights) {
+        if (l.area != area.name) continue;
+        PunctualLight light{};
+        light.position=make_world_pos(dimension_id,l.position,dim->chunk_size_m);
+        light.intensity=l.intensity;
+        light.range=l.range;
+        dim->punctual_lights.push_back(light);
     }
 }
 
-// The two hatches with source scripts in hub/objects target the apartment's
-// default spawn and garden tile (3,3). The other four are decorative hatches.
-void link_school_worlds(World* world, const u32 ids[5]) {
-    auto* flat = world_get_dimension(world,ids[0]);
-    auto* hub = world_get_dimension(world,ids[1]);
-    if (!flat || !hub) return;
-    struct HatchLink { Vector3 hatch, arrival; Vector2 facing; };
-    const HatchLink links[] = {
-        {{-8.0f,1.12f,-27.2f}, {0,1.12f,-1.6f}, {0,1}},
-        {{-6.4f,1.12f,-30.4f}, {-22.4f,1.12f,-24.0f}, {0,1}},
+void link_school_worlds(World* world, const u32* ids) {
+    const auto resolve = [&](const Entrance& e) {
+        for (int i = 0; i < school_world_count(); ++i)
+            if (e.name == school_world_name(i)) return ids[i];
+        return invalid_id;
     };
-    for (const HatchLink& link : links) {
-        const auto from = door(ids[1],hub->chunk_size_m,link.hatch,{0,1},1.32f,2.24f);
-        const auto to = door(ids[0],flat->chunk_size_m,link.arrival,link.facing,1.32f,2.24f);
-        dimension_add_portal(hub,{PortalShape::flat,from,to});
-        dimension_add_portal(flat,{PortalShape::flat,to,from});
+    for (const auto& l : catalogue().links) {
+        const u32 source = resolve(l.a), destination = resolve(l.b);
+        auto* a = world_get_dimension(world,source);
+        auto* b = world_get_dimension(world,destination);
+        if (!a || !b) continue;
+        const auto from = door(source,a->chunk_size_m,l.a.center,l.a.normal,l.width,l.height);
+        const auto to = door(destination,b->chunk_size_m,l.b.center,l.b.normal,l.width,l.height);
+        dimension_add_portal(a,{PortalShape::flat,from,to});
+        dimension_add_portal(b,{PortalShape::flat,to,from});
     }
 }
 
