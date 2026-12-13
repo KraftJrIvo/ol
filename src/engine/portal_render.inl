@@ -430,12 +430,16 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
         zone.links_key=radiance_hash_add(1469598103934665603ull,zone.links.size());
         for (auto [link,dest] : zone.links) {
             zone.links_key=radiance_hash_add(zone.links_key,static_cast<u32>(link->shape));
+            zone.links_key=radiance_hash_add(zone.links_key,link->periodic);
             zone.links_key=portal_frame_key(portal_frame_key(zone.links_key,link->source),link->destination);
             state.push_back(portal_word(world_delta_meters(link->source.center,zone.anchor,scene->chunk_size_m),
                             link->shape == PortalShape::sphere ? 1.0f : 0.0f));
             state.push_back(portal_word(world_delta_meters(link->destination.center,zones[dest].anchor,zones[dest].dim->chunk_size_m),
                             static_cast<float>(dest)));
             append_portal_basis(state,MatrixInvert(link->source.basis));
+            // The basis uses xyz only. Mark periodic boundaries separately
+            // from ordinary flat cuts without changing the link stride.
+            state[state.size()-3].w=link->periodic?1.f:0.f;
             append_portal_basis(state,portal_linear_transform(*link));
             append_portal_basis(state,link->source.basis);
         }
@@ -637,6 +641,16 @@ static PortalImage portal_screen_bounds(const Portal& portal,const Dimension& di
     const bool sphere=portal.shape==PortalShape::sphere;
     float radius=1.f;
     PortalImage image{};
+    if (portal.periodic) {
+        // At the boundary a projected quad is edge-on to the eye and has
+        // no finite screen bounds. The aperture test clips inward rays.
+        const auto local=Vector3Transform(center,MatrixInvert(portal.source.basis));
+        if (std::abs(local.z)<.0001f && std::abs(local.x)<=1.00001f && std::abs(local.y)<=1.00001f) {
+            image.low={-1,-1};
+            image.high={1,1};
+            return image;
+        }
+    }
     if (sphere) {
         const Vector3 local=Vector3Transform(center,MatrixInvert(portal.source.basis));
         if (Vector3LengthSqr(local)<=1) return {};

@@ -250,8 +250,8 @@ class Scene:
         self.solid(x-half-t,z-depth/2,width+2*(inset+t),depth,
                    y+height+inset,t,wood,wood,collision=False)
 
-    def portal(self,a,normal_a,b,normal_b,width,height=DOOR_HEIGHT,cuts=(0,0)):
-        self.portals.append((*a,*normal_a,*b,*normal_b,width,height,*cuts))
+    def portal(self,a,normal_a,b,normal_b,width,height=DOOR_HEIGHT,cuts=(0,0),periodic=False):
+        self.portals.append((*a,*normal_a,*b,*normal_b,width,height,*cuts,periodic))
 
     def write(self, folder):
         groups = [(key[-1],v[i:i+24]) for key,v in self.groups.items() for i in range(0,len(v),24)]
@@ -259,8 +259,9 @@ class Scene:
         regions, size = self.art.pack(used, folder.with_suffix(".png"))
         assert len(groups) <= 256 and len(self.boxes) <= 1024, (len(groups),len(self.boxes))
         with folder.with_suffix(".olmap").open("wb") as f:
-            has_cuts = any(p[-2] or p[-1] for p in self.portals)
-            f.write(b"OLSC3" if has_cuts else b"OLSC2")
+            has_periods = any(p[-1] for p in self.portals)
+            has_cuts = any(p[-3] or p[-2] for p in self.portals)
+            f.write(b"OLSC4" if has_periods else b"OLSC3" if has_cuts else b"OLSC2")
             f.write(struct.pack("<5H",len(groups),len(self.boxes),len(self.portals),len(self.sprites),len(self.lights)))
             for lamp,group in groups:
                 f.write(struct.pack("BB",len(group),lamp))
@@ -273,7 +274,10 @@ class Scene:
             for box in self.boxes:
                 f.write(struct.pack("<6f",*box))
             for portal in self.portals:
-                f.write(struct.pack("<14f",*portal) if has_cuts else struct.pack("<12f",*portal[:12]))
+                if has_periods:
+                    f.write(struct.pack("<14fB",*portal))
+                else:
+                    f.write(struct.pack("<14f",*portal[:14]) if has_cuts else struct.pack("<12f",*portal[:12]))
             for sprite in self.sprites:
                 f.write(struct.pack("<3H4fB",*sprite))
             for position in self.lights:
@@ -630,6 +634,9 @@ def build(folder, destination, sprite_images):
     sz = first["z"] + i//first["width"] + .5
     art = Art(folder,palette)
     s = Scene(art,(sx,sz),sprite_images)
+    looping = folder/"looping"
+    entries = looping.read_text(encoding="utf8").splitlines()[1:] if looping.exists() else []
+    periods = dict(zip(entries[::2],entries[1::2]))
     apertures = {}
     for r in rooms:
         s.room = r["name"]
@@ -714,6 +721,10 @@ def build(folder, destination, sprite_images):
         paper = Image.new("RGBA",floor_image.size,(*backing,255))
         paper.alpha_composite(floor_image)
         art.images[floor_key]=paper
+        # Wrap cells have no exterior. Back the gaps between authored islands
+        # with the map's paper colour and keep a continuous collision floor.
+        if periods.get(r["name"]):
+            floor_tiles={(x,z) for z in range(height) for x in range(width)}
         for x,z,w,d in rectangles(floor_tiles):
             a,b=world_pos(x,z)
             s.top(a,b,w*TILE,d*TILE,base,floor_key,(x/width,z/height,(x+w)/width,(z+d)/height))
@@ -846,30 +857,20 @@ def build(folder, destination, sprite_images):
     if area=="hub":
         dream_landing(s,landing_mouths,landing_edge)
     for r in rooms:
-        looping = folder/"looping"
-        entries = looping.read_text(encoding="utf8").splitlines()[1:] if looping.exists() else []
-        axes = dict(zip(entries[::2],entries[1::2])).get(r["name"],"")
+        axes=periods.get(r["name"],"")
         if not axes: continue
-        w,h=r["width"],r["height"]
-        y=(r["level"]-first["level"])*5+1.12
-        def edge_walk(x,z):
-            i=z*w+x
-            return r["logic"][i][0] not in (-1,2) and r["wall"][i]==EMPTY
-        for axis,n in (("x",h),("y",w)):
-            if axis not in axes: continue
-            runs=[]
-            for v in range(n):
-                good=(edge_walk(0,v) and edge_walk(w-1,v)) if axis=="x" else (edge_walk(v,0) and edge_walk(v,h-1))
-                if good:
-                    if runs and runs[-1][1]==v: runs[-1][1]+=1
-                    else: runs.append([v,v+1])
-            for lo,hi in runs:
-                center=(lo+hi)/2
-                ox,oz=(r["x"]-sx)*TILE,(r["z"]-sz)*TILE
-                if axis=="x":
-                    s.portal((ox+.07,y,oz+center*TILE),(1,0),(ox+w*TILE-.07,y,oz+center*TILE),(-1,0),(hi-lo)*TILE,3.2)
-                else:
-                    s.portal((ox+center*TILE,y,oz+.07),(0,1),(ox+center*TILE,y,oz+h*TILE-.07),(0,-1),(hi-lo)*TILE,3.2)
+        # TLW repeats a full cell, including the scenery beyond low walls.
+        # Align opposite planes exactly with the floor so the translation
+        # preserves the tile pitch. The walls still define the walking paths.
+        w,d=r["width"]*TILE,r["height"]*TILE
+        x,z=(r["x"]-sx)*TILE,(r["z"]-sz)*TILE
+        base=(r["level"]-first["level"])*5.0
+        # Include tall billboards, airborne observers and a small floor overlap.
+        y=base+3.
+        if "x" in axes:
+            s.portal((x,y,z+d/2),(1,0),(x+w,y,z+d/2),(-1,0),d,6.4,periodic=True)
+        if "y" in axes:
+            s.portal((x+w/2,y,z),(0,1),(x+w/2,y,z+d),(0,-1),w,6.4,periodic=True)
     s.write(destination / area)
 
 

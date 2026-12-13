@@ -226,7 +226,8 @@ void build_school_world(Dimension* dim, u32 dimension_id, int index) {
     if (!dim || index < 0 || index >= school_world_count()) return;
     const Area& area = catalogue().areas[index];
     if (area.map.size() < 15) return;
-    const bool has_recesses = std::memcmp(area.map.data(),"OLSC3",5) == 0;
+    const bool has_pair_flags = std::memcmp(area.map.data(),"OLSC4",5) == 0;
+    const bool has_recesses = has_pair_flags || std::memcmp(area.map.data(),"OLSC3",5) == 0;
     if (!has_recesses && std::memcmp(area.map.data(),"OLSC2",5)) return;
     dim->portal_meshes_immutable = true;
     dim->center_entry_lighting = true;
@@ -242,7 +243,7 @@ void build_school_world(Dimension* dim, u32 dimension_id, int index) {
     for (int i = 0; i < meshes; ++i) {
         if (!read_mesh(in,dim,dimension_id,first_texture + index,i)) return;
     }
-    const size_t pair_bytes = has_recesses ? 56 : 48;
+    const size_t pair_bytes = has_pair_flags ? 57 : has_recesses ? 56 : 48;
     if (in.bytes.size() != static_cast<size_t>(boxes)*24 + pairs*pair_bytes + static_cast<size_t>(sprites)*23 + static_cast<size_t>(lights)*12) return;
     for (int i = 0; i < boxes; ++i) {
         BoxCollider box{};
@@ -258,8 +259,11 @@ void build_school_world(Dimension* dim, u32 dimension_id, int index) {
         const float w = in.real(), h = in.real();
         const auto from = door(dim,dimension_id,a,na,w,h,has_recesses ? in.real() : 0);
         const auto to = door(dim,dimension_id,b,nb,w,h,has_recesses ? in.real() : 0);
-        dimension_add_portal(dim,{PortalShape::flat,from,to});
-        dimension_add_portal(dim,{PortalShape::flat,to,from});
+        Portal pair{PortalShape::flat,from,to};
+        pair.periodic = has_pair_flags && (in.integer(1) & 1);
+        dimension_add_portal(dim,pair);
+        std::swap(pair.source,pair.destination);
+        dimension_add_portal(dim,pair);
     }
     for (int n=0;n<sprites;++n) {
         SpriteInstance sprite{};

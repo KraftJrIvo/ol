@@ -1,6 +1,7 @@
 #include "engine/portal.h"
 #include "engine/world.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace ol {
@@ -56,6 +57,8 @@ static bool frame_valid(const PortalFrame& frame) {
 }
 
 bool portal_valid(const Portal& portal) {
+    if (portal.periodic && (portal.shape != PortalShape::flat ||
+                            portal.source.center.dimension != portal.destination.center.dimension)) return false;
     return frame_valid(portal.source) && frame_valid(portal.destination);
 }
 
@@ -67,6 +70,7 @@ u32 dimension_add_portal(Dimension* dim, const Portal& portal) {
 }
 
 Matrix portal_linear_transform(const Portal& portal) {
+    if (portal.periodic) return MatrixIdentity();
     Matrix map = MatrixInvert(portal.source.basis);
     if (portal.shape == PortalShape::flat) map = MatrixMultiply(map, MatrixScale(-1, 1, -1));
     return MatrixMultiply(map, portal.destination.basis);
@@ -77,6 +81,10 @@ Vector3 portal_map_vector(const Portal& portal, Vector3 vector) {
 }
 
 WorldPos portal_map_position(const Portal& portal, WorldPos point, float source_chunk_size, float destination_chunk_size) {
+    if (portal.periodic) {
+        const Vector3 offset = world_delta_meters(portal.destination.center, portal.source.center, source_chunk_size);
+        return worldpos_offset(point, offset, source_chunk_size);
+    }
     const Vector3 delta = world_delta_meters(point, portal.source.center, source_chunk_size);
     return worldpos_offset(portal.destination.center, portal_map_vector(portal, delta), destination_chunk_size);
 }
@@ -105,7 +113,15 @@ static const Portal* first_crossing(const Dimension* dim, WorldPos before, World
         if (portal.shape == PortalShape::flat) {
             if (std::abs(direction.z) < 1e-8f) continue;
             t = -origin.z / direction.z;
-            if (std::abs(origin.x+t*direction.x) > 1 || std::abs(origin.y+t*direction.y) > 1) continue;
+            // Periodic frames face into the cell. A diagonal exit can start
+            // the next segment exactly on the other seam, within a few ULPs
+            // of its corner. Accept only outward movement at that boundary.
+            const float margin = portal.periodic ? 1e-5f : 0.f;
+            if (portal.periodic) {
+                if (direction.z >= 0 || origin.z < -margin) continue;
+                t = std::max(0.f, t);
+            }
+            if (std::abs(origin.x+t*direction.x) > 1+margin || std::abs(origin.y+t*direction.y) > 1+margin) continue;
         } else {
             // Enter the sphere only. The mapped traveller starts on or inside
             // the exit shell and can leave it without an immediate return.
@@ -124,7 +140,7 @@ static const Portal* first_crossing(const Dimension* dim, WorldPos before, World
                 if (open < 1.f && !inside_iris(origin, direction, a, b, open)) continue;
             }
         }
-        if (t > 0 && t <= best && (!nearest || t < best)) {
+        if ((t > 0 || (portal.periodic && t == 0)) && t <= best && (!nearest || t < best)) {
             nearest = &portal;
             best = t;
         }
@@ -158,6 +174,12 @@ int portal_ray_segments(const World* world, WorldPos origin, Vector3 direction, 
         viewer = portal_map_position(*gate, viewer, dim->chunk_size_m, next->chunk_size_m);
         origin = portal_map_position(*gate, intersection, dim->chunk_size_m, next->chunk_size_m);
         travelled += length / scale;
+        // A wrap has unit scale and an inward-facing exit. Do not step
+        // past another coincident boundary at a corner.
+        if (gate->periodic) {
+            if (travelled >= reach) break;
+            continue;
+        }
         const Vector3 mapped = portal_map_vector(*gate, direction);
         const float stretch = Vector3Length(mapped);
         if (stretch < 1e-8f) break;

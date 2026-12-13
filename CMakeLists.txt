@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(OL VERSION 0.2.3 DESCRIPTION "small chunked 3d multiplayer engine prototype" LANGUAGES CXX C)
+project(OL VERSION 0.2.4 DESCRIPTION "small chunked 3d multiplayer engine prototype" LANGUAGES CXX C)
 
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 include(cmake/EmbedResources.cmake)

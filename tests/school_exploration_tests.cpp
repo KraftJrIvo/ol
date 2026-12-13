@@ -119,11 +119,47 @@ int main() {
         if (dim->portals.size()!=expected[area]) return 1;
         for (const Portal& portal:dim->portals) {
             const auto* dest=world_get_dimension(world.get(),portal.destination.center.dimension);
-            if (!dest || !portal_valid(portal) || !floor_support(dest,portal.destination.center,-1.12f)) return 1;
+            const bool repeats=area==2 || area==3;
+            if (!dest || !portal_valid(portal) || portal.periodic!=repeats) return 1;
+            const auto center=world_delta_meters(portal.destination.center,{},dim->chunk_size_m);
+            if (!floor_support(dest,portal.destination.center,repeats ? -center.y : -1.12f)) return 1;
+            if (repeats) {
+                // The full 15- or 16-tile edge is visible above low walls,
+                // including the 4.8 m tall arch and cactus in the next copy.
+                const auto& m=portal.destination.basis;
+                const float period=area==2 ? 24.f : 25.6f;
+                const auto span=world_delta_meters(portal.destination.center,portal.source.center,16);
+                if (dest!=dim || std::abs(Vector3Length(span)-period)>.001f ||
+                    std::abs(2.f*Vector3Length({m.m0,m.m1,m.m2})-period)>.001f ||
+                    center.y+m.m5<4.8f || center.y-m.m5>0.f) return 1;
+            }
             const WorldPos mapped=portal_map_position(portal,portal.source.center,16,16);
             if (Vector3Length(world_delta_meters(mapped,portal.destination.center,16))>.001f) return 1;
         }
     }
+    // A corner belongs to both boundaries. Neither a paint ray nor an
+    // unconstrained object may lose the second wrap to a separation offset.
+    auto* white=world_get_dimension(world.get(),ids[3]);
+    const auto pos=[&](float x,float z){return make_world_pos(ids[3],{x,1,z},16);};
+    const auto start=pos(15.1f,7.1f);
+    PortalRaySegment segments[portal_max_crossings+1];
+    const int n=portal_ray_segments(world.get(),start,{1,0,1},1,segments);
+    if (n!=3 || Vector3Length(world_delta_meters(segments[2].origin,pos(-10.4f,-18.4f),16))>.001f ||
+        std::abs(segments[2].travelled+segments[2].length-1)>.001f) return 1;
+    PointMass body{};
+    body.pos=start;
+    body.radius=.05f;
+    const float dt=1.f/60;
+    const float substep=dt/white->physics.substeps;
+    physics_set_mass_velocity(&body,{12,0,12},16,substep);
+    const auto object=physics_add_point_mass(&white->physics,body);
+    physics_step_world(world.get(),ids[3],dt,nullptr,nullptr);
+    const auto* landed=arena_get(&white->physics.masses,object);
+    if (!landed) return 1;
+    const auto error=world_delta_meters(landed->pos,pos(-10.3f,-18.3f),16);
+    const auto speed=physics_mass_velocity(landed,16,substep);
+    if (std::abs(error.x)>.001f || std::abs(error.z)>.001f ||
+        std::abs(speed.x-12)>.01f || std::abs(speed.z-12)>.01f) return 1;
     std::puts("School exploration: five authored areas, seventeen rooms and all doorway destinations verified.");
     return 0;
 }

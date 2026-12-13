@@ -427,6 +427,80 @@ void walk_school_doors(DemoApp* app) {
     }
 }
 
+void walk_school_loops(DemoApp* app) {
+    // Use the authored tile extents, independently of the imported portal
+    // transforms. A wrap must preserve the entire step, including overshoot.
+    const auto cross = [&](u32 id, Vector3 edge, Vector3 opposite, bool jump = false) {
+        const auto direction = safe_norm(edge - opposite);
+        const float yaw = std::atan2(direction.x, -direction.z);
+        const std::string label = std::string(world_get_dimension(&app->world, id)->name) +
+            (jump ? " jump" : " walk") + " at " + std::to_string(edge.x) + ", " + std::to_string(edge.z);
+        app->input = {};
+        const auto start = edge - direction * (jump ? 3.05f : 1.4f) + Vector3{0, .02f, 0};
+        check(demo_travel_to(app, id, start, yaw, -.12f), label + " approach");
+        step(app, 10);
+        check(local(app)->on_ground, label + " starts on floor");
+        app->input.move = {0, 1};
+        step(app, 8);  // Reach walking speed before takeoff or crossing.
+        app->input.jump_pressed = app->input.jump_held = jump;
+        int wraps = 0;
+        for (int frame = 0; frame < (jump ? 50 : 14); ++frame) {
+            const Vector3 before = meters(feet(app));
+            const float vy = local(app)->velocity.y;
+            step(app, 1);
+            check(app->dimension_id == id, label + " stays in the room");
+            const auto* player = local(app);
+            const auto after = meters(feet(app));
+            const Vector3 velocity{player->velocity.x, 0, player->velocity.z};
+            check(Vector3Distance(velocity, direction * player_walk_speed_mps) < .01f &&
+                      Vector3Distance(flat_forward_from_yaw(player->yaw), direction) < .001f &&
+                      std::abs(player->pitch + .12f) < .001f,
+                  label + " preserves momentum and view");
+            if (!jump)
+                check(player->on_ground && std::abs(after.y) < .01f, label + " continuous ground contact");
+            const Vector3 offset = Vector3{after.x - before.x, 0, after.z - before.z} - velocity * (1.f / 60);
+            if (Vector3Length(offset) < .002f) continue;
+            check(Vector3Distance(offset, opposite - edge) < .002f, label + " translates by full period");
+            // A rendered frame can fall on either side of this simulation
+            // tick. The interpolated camera must never sweep across the map.
+            app->previous_feet = make_world_pos(id,before,16);
+            app->fixed_accum = .5f / 60;
+            const auto eye = meters(demo_player_view(app,current(app),player).anchor);
+            const auto middle = (before+after-offset)*.5f;
+            check(std::min(Vector3Distance(eye,middle),Vector3Distance(eye,middle+offset))<.002f,
+                  label + " smooth camera interpolation");
+            app->previous_feet = {};
+            app->fixed_accum = 0;
+            ++wraps;
+            if (jump) {
+                // The old doorway ended at 2.72 m, below the eye at the apex.
+                check(!player->on_ground && after.y + player->eye_height > 2.72f &&
+                          std::abs(player->velocity.y - (vy + current(app)->physics.gravity.y / 60)) < .01f,
+                      label + " clears the old lintel without interrupting the jump");
+            }
+        }
+        check(wraps == 1 && local(app)->on_ground && std::abs(meters(feet(app)).y) < .01f,
+              label + " wraps once and lands on the opposite floor");
+        app->input = {};
+    };
+    const auto well = app->school_dimensions[2], white = app->school_dimensions[3];
+    for (const auto id : {well, white}) {
+        const float x = id == well ? 1.6f : -6.4f;
+        const float z = id == well ? -8.f : 4.f;
+        const Vector3 west{-10.4f, 0, z}, east{id == well ? 13.6f : 15.2f, 0, z};
+        const Vector3 north{x, 0, id == well ? -20.f : -18.4f}, south{x, 0, id == well ? 4.f : 7.2f};
+        cross(id, west, east);
+        cross(id, east, west);
+        cross(id, north, south);
+        cross(id, south, north);
+        cross(id, north, south, true);
+    }
+    // Both axes cross at the same instant. A single-axis wrap loses the
+    // other edge and walks off the floor on the following tick.
+    cross(white, {15.2f, 0, 7.2f}, {-10.4f, 0, -18.4f});
+    cross(white, {-10.4f, 0, -18.4f}, {15.2f, 0, 7.2f});
+}
+
 void choose_worlds(DemoApp* app) {
     const auto previous = feet(app);
     demo_select_world(app, "hub");
@@ -454,6 +528,7 @@ void choose_worlds(DemoApp* app) {
         for (const auto& gate : app->world.dimensions.data[i].portals)
             check(gate.destination.center.dimension >= 10, "School only has its own connections");
     walk_school_doors(app);
+    walk_school_loops(app);
     check(demo_travel_to(app, app->school_dimensions[2], {.875f, .01f, -.5f}, .1f, .2f), "travel inside School");
     demo_record_world_state(app);
     demo_save_profile(app);

@@ -3175,6 +3175,22 @@ void demo_fixed_step(DemoApp* app, float dt) {
         const auto map = [&](WorldPos pos) {
             return portal_map_position(*gate, pos, dim->chunk_size_m, next_dim->chunk_size_m);
         };
+        if (gate->periodic) {
+            // The same floor continues across this seam. Preserve the
+            // controller, including jump progress, ground contact and bob.
+            // Translating the whole sweep also retains a simultaneous exit
+            // through the perpendicular edge at a corner.
+            segment_start = map(segment_start);
+            for (u32 id : {player->bottom_mass, player->top_mass}) {
+                auto* mass = arena_get(&dim->physics.masses, id);
+                mass->pos = map(mass->pos);
+                mass->prev = map(mass->prev);
+            }
+            if (player->jump_start_feet.dimension == app->dimension_id)
+                player->jump_start_feet = map(player->jump_start_feet);
+            mark_profile_dirty(app);
+            continue;
+        }
         const auto target_eye = map(end);
         const auto feet = portal_map_avatar_feet(*gate, player_feet_pos(dim,player), target_eye,
                                                 player->eye_height, dim->chunk_size_m, next_dim->chunk_size_m);
@@ -3676,8 +3692,20 @@ CameraView demo_player_view(const DemoApp* app, const Dimension* dim, const Play
     // sweep across a teleport or a respawn. The brush uses this same view.
     if (!app->paused && app->previous_feet.dimension == view.anchor.dimension) {
         const float blend = clampf(app->fixed_accum / simulation_step, 0, 1);
-        const Vector3 delta = world_delta_meters(view.anchor, app->previous_feet, dim->chunk_size_m);
-        view.anchor = worldpos_offset(app->previous_feet, delta * blend, dim->chunk_size_m);
+        Vector3 delta = world_delta_meters(view.anchor, app->previous_feet, dim->chunk_size_m);
+        WorldPos start = app->previous_feet;
+        // Interpolate along the short step, then change cells at the
+        // instant the eye reaches each edge. A diagonal can cross both.
+        for (const auto& gate : dim->portals) {
+            if (!gate.periodic || !gate.enabled) continue;
+            const auto period = world_delta_meters(gate.destination.center, gate.source.center, dim->chunk_size_m);
+            if (Vector3DotProduct(delta, period) <= .5f * Vector3LengthSqr(period)) continue;
+            delta = delta - period;
+            const auto from_edge = world_delta_meters(start, gate.source.center, dim->chunk_size_m);
+            if (Vector3DotProduct(from_edge + delta * blend, period) <= 0)
+                start = portal_map_position(gate, start, dim->chunk_size_m, dim->chunk_size_m);
+        }
+        view.anchor = worldpos_offset(start, delta * blend, dim->chunk_size_m);
         view.eye_height = lerp_float(app->previous_eye_height, view.eye_height, blend);
     }
     view.yaw = player->yaw;

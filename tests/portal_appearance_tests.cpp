@@ -276,6 +276,46 @@ int run_portal_appearance_tests() {
     ok &= id_valid(nearby) && hub_light() != original;
     ok &= dimension_remove_mesh(hills, nearby);
   }
+  // Match views across each cell boundary. Look past the Well's old
+  // one-tile opening, above the desert's former lintel, and exactly
+  // along a corner where two orthogonal wraps must both be visible.
+  struct LoopView { int area; Vector3 before, after, direction; bool corner = false; };
+  const LoopView loops[] = {
+      {2,{3.2f,1.45f,-19.999f},{3.2f,1.45f,3.999f},{0,0,-1}},
+      {3,{8.8f,3.2f,-18.399f},{8.8f,3.2f,7.199f},{0,0,-1}},
+      {3,{15.2f,1.45f,-18.4f},{-10.4f,1.45f,7.2f},forward_from_angles(PI*.25f,-.035f),true}
+  };
+  for (const auto& loop : loops) {
+    const auto id = app->school_dimensions[loop.area];
+    auto* room = world_get_dimension(&app->world,id);
+    const auto at = [&](Vector3 eye) {
+      return capture(&app->renderer,&app->world,room,make_world_pos(id,eye,room->chunk_size_m),
+                     loop.direction,invalid_id,16);
+    };
+    for (bool lit : {false,true}) {
+      app->renderer.lighting.enabled = lit;
+      Image before = at(loop.before), after = at(loop.after);
+      double delta = 0, ground = 0;
+      int count = 0, dark = 0, ground_count = 0;
+      for (int y=before.height/3; y<before.height*5/6; ++y)
+        for (int x=before.width/4; x<before.width*3/4; ++x) {
+          const Color a=GetImageColor(before,x,y), b=GetImageColor(after,x,y);
+          const double error = (std::abs(a.r-b.r)+std::abs(a.g-b.g)+std::abs(a.b-b.b))/3.;
+          delta += error;
+          if (y>=before.height*7/12) { ground += error; ++ground_count; }
+          dark += a.r<90 && a.g<90 && a.b<90;
+          ++count;
+        }
+      std::printf("%s %s wrap, lighting %d, mean channel error %.3f, ground %.3f, dark pixels %d\n",
+                  room->name,loop.corner?"corner":"edge",lit,delta/count,ground/ground_count,dark);
+      // The exact corner consumes two of the three views before reaching
+      // the first tile, so distant silhouettes can change. Its foreground
+      // has zero parallax and should match more closely than a walking step.
+      ok &= dark > 30 && (loop.corner ? delta/count < 8 && ground/ground_count < 1.5 : delta/count < 6);
+      UnloadImage(before);
+      UnloadImage(after);
+    }
+  }
   auto *tunnel = world_get_dimension(&app->world,app->structure_dimensions[1]);
   ok &= structure_x_activate(app.get(),1,"button_for_space_cut/button");
   for (bool lit : {true,false}) {

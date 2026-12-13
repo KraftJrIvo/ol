@@ -41,6 +41,8 @@ mat3 portalBasis(int index) {
     return mat3(ps[index].xyz,ps[index+1].xyz,ps[index+2].xyz);
 }
 
+bool periodicBoundary(int link) { return ps[link+2].w!=0.0; }
+
 // The ray parameter is in the incident world's metres, even after a
 // nonuniform inverse transform. A sphere's exit root is never a crossing.
 float apertureDistance(int link,vec3 origin,vec3 direction) {
@@ -49,6 +51,14 @@ float apertureDistance(int link,vec3 origin,vec3 direction) {
     if (ps[link].w == 0.0) {
         if (abs(d.z)<1e-8) return PORTAL_FAR;
         float t = -o.z/d.z;
+        // At a cell corner the offset from the first wrap can put us a
+        // fraction of a millimetre past the second, perpendicular boundary.
+        if (periodicBoundary(link)) {
+            if (d.z>=0.0) return PORTAL_FAR;
+            if (t>=-PORTAL_EPS*1.01 && all(lessThanEqual(abs(o.xy+t*d.xy),vec2(1.00001))))
+                return max(0.00001,t);
+            return PORTAL_FAR;
+        }
         if (t>0.00001 && all(lessThanEqual(abs(o.xy+t*d.xy),vec2(1)))) return t;
     } else {
         float a=dot(d,d), b=dot(o,d), c=dot(o,o)-1.0, disc=b*b-a*c;
@@ -257,6 +267,12 @@ vec3 portalSky(int zone,vec3 d,bool background) {
     }
     if(d.y<=0 && !background) return vec3(0);
     vec3 top=ps[zone*5+1].rgb,bottom=ps[zone*5+2].rgb;
+    if(background) {
+        // Match the native sky's display-space gradient across a crop.
+        float h=clamp(d.y*1.45,0.0,1.0);
+        vec3 a=pow(bottom/0.55,vec3(1.0/2.2)), b=pow(top/0.55,vec3(1.0/2.2));
+        return 0.55*pow(mix(a,b,h*(2.0-h)),vec3(2.2));
+    }
     return mix(bottom,top,sqrt(clamp(d.y,0.0,1.0)));
 }
 
@@ -417,7 +433,15 @@ vec3 portalTrace(int firstLink,float entry,vec3 origin,vec3 direction,float samp
     for(int event=0;event<8;++event) {
         if(link>=0) {
             if(cameraRay) addPortalFog(zone,entry);
-            if(hops>=hopBudget) return accumulated;
+            if(hops>=hopBudget) {
+                // The last copy meets the horizon. Indirect rays still
+                // terminate at the transport budget, without adding energy.
+                if(cameraRay && periodicBoundary(link)) {
+                    sky=true;
+                    return portalSky(zone,direction,true);
+                }
+                return accumulated;
+            }
             traverseAperture(link,entry,zone,origin,direction);
             ++hops;
             if (!validPortalZone(zone)) return accumulated;

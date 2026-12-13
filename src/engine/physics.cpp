@@ -455,6 +455,16 @@ void physics_step_world(World* world, u32 active, float dt, MassPortalCallback o
             const auto map = [&](WorldPos p) {
                 return portal_map_position(*gate, p, dim->chunk_size_m, next->chunk_size_m);
             };
+            if (gate->periodic) {
+                // Translate the Verlet pair without resetting ground contact
+                // or changing the substep velocity. Keep the complete sweep
+                // so an exact corner can cross the perpendicular edge too.
+                start = map(start);
+                body->pos = map(body->pos);
+                body->prev = map(body->prev);
+                if (on_cross) on_cross(*gate, id, id, context);
+                continue;
+            }
             const auto hit = worldpos_offset(
                 start, world_delta_meters(body->pos, start, dim->chunk_size_m) * fraction, dim->chunk_size_m);
             PointMass mapped = *body;

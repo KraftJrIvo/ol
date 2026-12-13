@@ -8524,7 +8524,11 @@ static void render_portal_pass(RenderState* renderer,Dimension* dim,const Camera
             const Matrix basis=MatrixMultiply(link.source.basis,exit_inverse);
             const float extent=link.shape==PortalShape::sphere?Vector3Length({basis.m2,basis.m6,basis.m10}):
                 std::abs(basis.m2)+std::abs(basis.m6);
-            if (std::copysign(1.f,pass.clip_eye.z)*c.z>=extent-0.00001f) { image={}; continue; }
+            // A periodic exit always faces into the next cell. At the exact
+            // seam the virtual eye can round to +0 and flip this half-space,
+            // hiding the perpendicular wrap at a corner.
+            const float eye_side=entry->periodic ? -1.f : std::copysign(1.f,pass.clip_eye.z);
+            if (eye_side*c.z>=extent-0.00001f) { image={}; continue; }
         }
         if (!pass.depth) {
             image.key=portal_frame_key(dim->instance_id,link.source);
@@ -8612,7 +8616,7 @@ static void render_portal_pass(RenderState* renderer,Dimension* dim,const Camera
                 const auto mapped=portal_map_position(*link,eye,dim->chunk_size_m,destination->chunk_size_m);
                 const Matrix inverse=MatrixInvert(link->destination.basis);
                 child.clip_eye=portal_word(Vector3Transform(world_delta_meters(mapped,link->destination.center,destination->chunk_size_m),inverse),
-                                          link->shape==PortalShape::sphere?2.f:1.f);
+                                          link->periodic?3.f:link->shape==PortalShape::sphere?2.f:1.f);
                 child.clip_forward=Vector3Transform(child.forward,inverse);
                 child.clip_right=Vector3Transform(child.right,inverse);
                 child.clip_up=Vector3Transform(child.up,inverse);

@@ -27,6 +27,9 @@ struct Portal {
     // An animation can constrain the automatic iris during creation or
     // hold it open for a passing object, independent of viewing distance.
     float iris_min = 0.f, iris_max = 1.f;
+    // A full cell boundary translates to its opposite edge in the same
+    // dimension. The outward axis of each frame points into the cell.
+    bool periodic = false;
 };
 
 constexpr int portal_max_crossings = 3;
