@@ -235,6 +235,14 @@ bool run_portcube_control_test() {
         const bool open = gate < dim->portals.size() && dim->portals[gate].enabled;
         if (open != (frame >= 36))
             return false;
+        if (open) {
+            const float aperture = portal_iris_openness(dim->portals[gate], 5.f);
+            if ((frame == 36 && aperture > .001f) ||
+                (frame == 45 && std::abs(aperture - .5f) > .001f) ||
+                (frame >= 54 && frame <= 89 && aperture < .999f) ||
+                (frame >= 107 && aperture > .001f))
+                return false;
+        }
         const bool forming = arena_has(&dim->meshes, state.rooms[0].forming_portal);
         if (forming != (frame >= 18 && frame < 36))
             return false;

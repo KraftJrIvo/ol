@@ -1,6 +1,7 @@
 """Bake the concourse stonework and glazed station windows at their physical dimensions."""
 from pathlib import Path
 import argparse
+import shlex
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -40,6 +41,23 @@ def concourse():
     color[inside & (delta < 0)] = (79, 102, 103)
     color[inside & (delta >= 0)] = (169, 125, 75)
     metal = np.zeros(r.shape, dtype=bool)
+    # Brass-edged stone strips point at the actual gateways. Read the direction
+    # and enamel from the same route records as the station builder.
+    for line in (OUTPUT / "arrivals.olscene").read_text().splitlines():
+        route = shlex.split(line, comments=True)
+        if not route:
+            continue
+        bearing = np.deg2rad(float(route[3]))
+        along = x * np.sin(bearing) - z * np.cos(bearing)
+        across = np.abs(x * np.cos(bearing) + z * np.sin(bearing))
+        span = (along > 3.03) & (along < 13.64)
+        enamel = np.array(route[5:8], dtype=np.float32)
+        color[span & (across < .106)] = enamel * .69
+        metal |= span & (np.abs(across - .125) < .027)
+        # The small diamonds remain legible where the paths cross the ring.
+        diamond = across + np.abs(along - 9.77)
+        color[diamond < .34] = enamel * .64
+        metal |= (diamond < .13) | (np.abs(diamond - .35) < .046)
     for radius in (.18, 2.41, 2.72, 3.03, 9.27, 10.27, 14.83):
         metal |= np.abs(r - radius) < .033
     metal |= (r > 2.47) & (r < 2.64) & (np.cos(angle * 48) > .84)

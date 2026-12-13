@@ -7,9 +7,17 @@
 
 using namespace ol;
 
+static bool preview_ready(const RenderState& renderer, const Dimension& room) {
+  for (const auto& parked : renderer.inactive_dimensions)
+    if (parked.dimension_instance == room.instance_id && !parked.alternate_view)
+      return !parked.resources.warming_destination_surfaces;
+  return false;
+}
+
 static Image capture(RenderState *renderer, World *world, Dimension *dim,
                      WorldPos eye, Vector3 direction, u32 player,
-                     int frames = 16, float height = 1.45f) {
+                     int frames = 16, float height = 1.45f,
+                     const Dimension* settle_preview = nullptr) {
   // Keep the same upright eye/feet convention as the first-person controller.
   const CameraView view = {
       worldpos_offset(eye, {0, -height, 0}, dim->chunk_size_m), height,
@@ -17,6 +25,16 @@ static Image capture(RenderState *renderer, World *world, Dimension *dim,
       std::asin(clampf(direction.y, -1, 1))};
   for (int i = 0; i < frames; ++i)
     renderer_render_dimension_to_target(renderer, dim, view, player, world);
+  if (settle_preview) {
+    // At least one new face is admitted per frame even when the wall-clock
+    // budget is exhausted. The corridor alone has over 750 candidate faces.
+    size_t remaining = 0;
+    for (const auto& parked : renderer->inactive_dimensions)
+      if (parked.dimension_instance == settle_preview->instance_id && !parked.alternate_view)
+        remaining = parked.resources.lighting_surfaces.size() + 1;
+    for (size_t i = 0; i < remaining && !preview_ready(*renderer, *settle_preview); ++i)
+      renderer_render_dimension_to_target(renderer, dim, view, player, world);
+  }
   Image image = LoadImageFromTexture(renderer->target.texture);
   ImageFlipVertical(&image);
   return image;
@@ -120,9 +138,20 @@ int run_portal_appearance_tests() {
     Image beforeImage = capture(&app->renderer, &app->world, hub, source,
                                 -toward, app->local_player_id);
     ok &= app->renderer.debug_portal_native_views > 0;
+    const bool ready = preview_ready(app->renderer, *room);
     Image arrivalImage =
         capture(&app->renderer, &app->world, room, after,
                 safe_norm(portal_map_vector(*gate, -toward)), invalid_id, 1);
+    // Keep the first crossing at frame 16 even on software drivers. The
+    // separate settled comparison needs both sides of the cut fully lit,
+    // since the renderer budgets new lightmaps by elapsed time each frame.
+    Color *approach = LoadImageColors(beforeImage);
+    if (!ready) {
+      UnloadImage(beforeImage);
+      beforeImage = capture(&app->renderer, &app->world, hub, source,
+                            -toward, app->local_player_id, 1, 1.45f, room);
+      ok &= preview_ready(app->renderer, *room);
+    }
     Image afterImage =
         capture(&app->renderer, &app->world, room, after,
                 safe_norm(portal_map_vector(*gate, -toward)), invalid_id);
@@ -163,14 +192,16 @@ int run_portal_appearance_tests() {
         const int dr = std::abs(a.r - b.r), dg = std::abs(a.g - b.g),
                   db = std::abs(a.b - b.b);
         const Color first = arrival[y * arrivalImage.width + x];
-        arrival_error += (std::abs(a.r - first.r) + std::abs(a.g - first.g) +
-                          std::abs(a.b - first.b)) /
+        const Color last = approach[y * beforeImage.width + x];
+        arrival_error += (std::abs(last.r - first.r) + std::abs(last.g - first.g) +
+                          std::abs(last.b - first.b)) /
                          3.;
         differences.push_back(std::max({dr, dg, db}));
         error += (dr + dg + db) / 3.;
         signal += std::max({b.r, b.g, b.b});
       }
     UnloadImageColors(arrival);
+    UnloadImageColors(approach);
     UnloadImage(arrivalImage);
     UnloadImageColors(before);
     UnloadImageColors(direct);
@@ -200,6 +231,51 @@ int run_portal_appearance_tests() {
   };
   ok &= check_grid({2.85f,1.45f,.1f}, {}) && check_grid({2.85f,1.45f,-.85f}, {}) &&
         check_grid({22.4f,1.45f,-50.4f}, {1,0,-4});
+
+  // These two cuts on the 003 staircase used to pull a distant column into
+  // the lighting volume and allocate dozens of lightmaps in a single frame.
+  auto *steps = world_get_dimension(&app->world, app->structure_dimensions[3]);
+  const auto step_frame = [&](Vector3 feet) {
+    const auto pos = make_world_pos(app->structure_dimensions[3], feet, steps->chunk_size_m);
+    renderer_render_dimension_to_target(&app->renderer, steps, {pos,1.45f,-PI/2,0}, invalid_id, &app->world);
+    return app->renderer.radiance_scene_signature;
+  };
+  for (auto landing : {Vector3{16,-6,0}, Vector3{3.29f,0,0}}) {
+    const Vector3 delta = landing.y < 0 ? Vector3{.08f,0,0} : Vector3{0,-.08f,0};
+    step_frame(landing + delta);
+    const auto before = step_frame(landing + delta);
+    const auto after = step_frame(landing - delta);
+    ok &= before && after == before && chunk_equal(app->renderer.radiance_anchor_chunk, {}) &&
+          app->renderer.debug_radiance_surface_allocations <= 8;
+  }
+
+  // Terrain streaming outside the gate's radius must leave Hub lighting
+  // intact. A new mesh at the exit must still invalidate that same field.
+  auto *hills = world_get_dimension(&app->world, app->hills_dimension);
+  const auto gate = std::find_if(hub->portals.begin(), hub->portals.end(), [&](const Portal &p) {
+    return p.destination.center.dimension == app->hills_dimension;
+  });
+  if (gate == hub->portals.end() || !hills || !hills->meshes.count) {
+    ok = false;
+  } else {
+    const auto hub_light = [&] {
+      const auto pos = make_world_pos(app->hub_dimension, {0,0,2}, hub->chunk_size_m);
+      renderer_render_dimension_to_target(&app->renderer, hub, {pos,1.45f,0,0}, app->local_player_id, &app->world);
+      return app->renderer.portal_transport_signature;
+    };
+    hub_light();
+    const auto original = hub_light();
+    MeshInstance mesh = hills->meshes.data[0];
+    mesh.origin = gate->destination.center;
+    mesh.origin.chunk.x += hills->render_radius_chunks + 3;
+    const u32 distant = dimension_add_mesh(hills, mesh);
+    ok &= id_valid(distant) && original && hub_light() == original;
+    ok &= dimension_remove_mesh(hills, distant) && hub_light() == original;
+    mesh.origin = gate->destination.center;
+    const u32 nearby = dimension_add_mesh(hills, mesh);
+    ok &= id_valid(nearby) && hub_light() != original;
+    ok &= dimension_remove_mesh(hills, nearby);
+  }
   auto *tunnel = world_get_dimension(&app->world,app->structure_dimensions[1]);
   ok &= structure_x_activate(app.get(),1,"button_for_space_cut/button");
   for (bool lit : {true,false}) {

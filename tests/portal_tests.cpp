@@ -76,6 +76,24 @@ int main() {
     src->portals[id].shape=PortalShape::sphere;
     ok&=check(portal_first_crossing(src,source({0,0,3}),source({0,0,-3}),&t) && std::abs(t-1.f/3)<1e-5f,"sphere entry with both segment ends outside");
     ok&=check(!portal_first_crossing(src,source({0,0,0}),source({0,0,3})),"sphere exit cannot immediately return");
+    src->portals[id].distance_animated=true;
+    const auto& iris=src->portals[id];
+    ok&=check(std::abs(portal_iris_openness(iris,3.75f)-.5f)<1e-5f &&
+              portal_iris_openness(iris,2.5f)==1 && portal_iris_light(iris,2.5f)==.75f &&
+              portal_iris_light(iris,1.5f)==1 && portal_iris_light(iris,5.f)==0,
+              "sphere reaches its full radius before full brightness and clears before entry");
+    Portal held=iris;
+    held.iris_min=held.iris_max=.6f;
+    ok&=check(portal_iris_light(held,5.f)==.6f && portal_iris_openness(held,1.5f)==.6f,
+              "animation constrains both brightness and radius while the gate is held");
+    auto enters_iris=[&](float x,float distance) {
+        return portal_ray_segments(world.get(),source({x,0,distance}),{0,0,-1},8,segments)==2;
+    };
+    ok&=check(enters_iris(0,5) && !enters_iris(.65f,5) &&
+              enters_iris(.65f,3) && !enters_iris(1.25f,3) && enters_iris(1.25f,1.3f),
+              "picking tracks the growing silhouette of a stretched iris");
+    ok&=check(portal_first_crossing(src,source({.65f,0,5}),source({.65f,0,-1})),
+              "body motion uses the physical shell independently of the visual iris");
     src->portals[id]=portal;
     const u32 emitter=add_box(dst,exit({40,0,-4}),{8,8,0.4f},{255,0,0,255},true);
 
@@ -236,6 +254,14 @@ int main() {
     ok&=check(renderer->debug_portal_cached_views==0,"translation rejects cached doorway parallax");
     for(int i=0;i<8;++i) gallery_frame();
     ok&=check(renderer->debug_portal_cached_views>=1,"new eye position acquires fresh native crops");
+    const auto transport = renderer->portal_transport_signature;
+    ++gallery->paint_revision;
+    gallery_frame();
+    ok&=check(renderer->debug_portal_cached_views==0 && transport &&
+              renderer->portal_transport_signature==transport,
+              "painting invalidates retained color without rebuilding lighting transport");
+    for(int i=0;i<8;++i) gallery_frame();
+    ok&=check(renderer->debug_portal_cached_views>=1,"reacquires native crops after painting");
     gallery->fog_color={0,0,255,255}; gallery->fog_end_m=1;
     gallery_frame();
     ok&=check(renderer->debug_portal_cached_views==0,"changing destination fog invalidates displayed snapshots");

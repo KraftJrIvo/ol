@@ -16,10 +16,10 @@ namespace ol {
 namespace {
 
 struct Area {
-    std::string name;
+    std::string name, title;
     std::span<const unsigned char> map, atlas;
     Vector3 spawn{};
-    float yaw = 0;
+    float yaw = 0, diffuse_fill = 0;
     Color sky{}, horizon{};
 };
 struct Entrance {
@@ -30,6 +30,7 @@ struct Entrance {
 struct RoomLink {
     Entrance a,b;
     float width, height;
+    float recess_a = 0, recess_b = 0;
 };
 struct LightRecord {
     std::string area;
@@ -65,6 +66,9 @@ const Catalogue& catalogue() {
                       r >> g >> b >> x >> y >> z)) continue;
                 a.sky = {u8(r),u8(g),u8(b),255};
                 a.horizon = {u8(x),u8(y),u8(z),255};
+                if (row >> a.diffuse_fill) std::getline(row >> std::ws,a.title);
+                if (a.title.ends_with('\r')) a.title.pop_back();
+                if (a.title.empty()) a.title = a.name;
                 a.map = embedded_asset("school/"+asset+".olmap");
                 a.atlas = embedded_asset("school/"+asset+".png");
                 c.areas.push_back(std::move(a));
@@ -73,7 +77,10 @@ const Catalogue& catalogue() {
                 auto end = [&](Entrance& e) {
                     return bool(row >> e.name >> e.center.x >> e.center.y >> e.center.z >> e.normal.x >> e.normal.y);
                 };
-                if (end(l.a) && end(l.b) && (row >> l.width >> l.height)) c.links.push_back(std::move(l));
+                if (end(l.a) && end(l.b) && (row >> l.width >> l.height)) {
+                    row >> l.recess_a >> l.recess_b;
+                    c.links.push_back(std::move(l));
+                }
             } else if (kind == "light") {
                 LightRecord l{};
                 if (row >> l.area >> l.position.x >> l.position.y >> l.position.z >>
@@ -114,9 +121,14 @@ struct Reader {
     Vector3 point() { return {real(),real(),real()}; }
 };
 
-PortalFrame door(u32 id, float chunk_size, Vector3 position, Vector2 normal, float width, float height) {
+PortalFrame door(Dimension* dim, u32 id, Vector3 position, Vector2 normal, float width, float height, float recess) {
     PortalFrame result{};
-    result.center = make_world_pos(id,position,chunk_size);
+    result.center = make_world_pos(id,position,dim->chunk_size_m);
+    if (recess > 0) {
+        const Vector3 cut = normal.x != 0 ? Vector3{recess,height*.5f,width*.5f}
+                                         : Vector3{width*.5f,height*.5f,recess};
+        dimension_cut_wall(dim,result.center,cut);
+    }
     result.basis.m0 = normal.y * width * .5f;
     result.basis.m2 = -normal.x * width * .5f;
     result.basis.m5 = height * .5f;
@@ -180,6 +192,10 @@ const char* school_world_name(int index) {
     return (index >= 0 && index < school_world_count()) ? catalogue().areas[index].name.c_str() : "";
 }
 
+const char* school_world_title(int index) {
+    return (index >= 0 && index < school_world_count()) ? catalogue().areas[index].title.c_str() : "";
+}
+
 Vector3 school_world_spawn(int index) {
     return index >= 0 && index < school_world_count() ? catalogue().areas[index].spawn : Vector3{};
 }
@@ -209,12 +225,15 @@ void register_school_textures(RenderState* renderer) {
 void build_school_world(Dimension* dim, u32 dimension_id, int index) {
     if (!dim || index < 0 || index >= school_world_count()) return;
     const Area& area = catalogue().areas[index];
-    if (area.map.size() < 15 || std::memcmp(area.map.data(),"OLSC2",5)) return;
+    if (area.map.size() < 15) return;
+    const bool has_recesses = std::memcmp(area.map.data(),"OLSC3",5) == 0;
+    if (!has_recesses && std::memcmp(area.map.data(),"OLSC2",5)) return;
     dim->portal_meshes_immutable = true;
     dim->center_entry_lighting = true;
     dim->sky_top = area.sky;
     dim->sky_bottom = dim->fog_color = area.horizon;
     dim->ambient = catalogue().ambient;
+    dim->diffuse_fill = area.diffuse_fill;
     dim->render_radius_chunks = 8;
     dim->quality_render_radius_chunks = 4;
     Reader in{area.map.subspan(5)};
@@ -223,7 +242,8 @@ void build_school_world(Dimension* dim, u32 dimension_id, int index) {
     for (int i = 0; i < meshes; ++i) {
         if (!read_mesh(in,dim,dimension_id,first_texture + index,i)) return;
     }
-    if (in.bytes.size() != static_cast<size_t>(boxes)*24 + static_cast<size_t>(pairs)*48 + static_cast<size_t>(sprites)*23 + static_cast<size_t>(lights)*12) return;
+    const size_t pair_bytes = has_recesses ? 56 : 48;
+    if (in.bytes.size() != static_cast<size_t>(boxes)*24 + pairs*pair_bytes + static_cast<size_t>(sprites)*23 + static_cast<size_t>(lights)*12) return;
     for (int i = 0; i < boxes; ++i) {
         BoxCollider box{};
         box.pos = make_world_pos(dimension_id,in.point(),dim->chunk_size_m);
@@ -236,8 +256,8 @@ void build_school_world(Dimension* dim, u32 dimension_id, int index) {
         const Vector3 b = in.point();
         const Vector2 nb{in.real(),in.real()};
         const float w = in.real(), h = in.real();
-        const auto from = door(dimension_id,dim->chunk_size_m,a,na,w,h);
-        const auto to = door(dimension_id,dim->chunk_size_m,b,nb,w,h);
+        const auto from = door(dim,dimension_id,a,na,w,h,has_recesses ? in.real() : 0);
+        const auto to = door(dim,dimension_id,b,nb,w,h,has_recesses ? in.real() : 0);
         dimension_add_portal(dim,{PortalShape::flat,from,to});
         dimension_add_portal(dim,{PortalShape::flat,to,from});
     }
@@ -288,8 +308,8 @@ void link_school_worlds(World* world, const u32* ids) {
         auto* a = world_get_dimension(world,source);
         auto* b = world_get_dimension(world,destination);
         if (!a || !b) continue;
-        const auto from = door(source,a->chunk_size_m,l.a.center,l.a.normal,l.width,l.height);
-        const auto to = door(destination,b->chunk_size_m,l.b.center,l.b.normal,l.width,l.height);
+        const auto from = door(a,source,l.a.center,l.a.normal,l.width,l.height,l.recess_a);
+        const auto to = door(b,destination,l.b.center,l.b.normal,l.width,l.height,l.recess_b);
         dimension_add_portal(a,{PortalShape::flat,from,to});
         dimension_add_portal(b,{PortalShape::flat,to,from});
     }

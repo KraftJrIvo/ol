@@ -78,11 +78,12 @@ struct Route {
                     hub_textures.insert(face.texture.texture.id);
             }
         }
-        u64 parked_bytes = 0;
+        u64 parked_bytes = r.retired_lightmap_bytes;
         for (const auto &entry : r.inactive_dimensions)
             parked_bytes += entry.gpu_bytes;
         peak_parked_bytes = std::max(peak_parked_bytes, parked_bytes);
         cache_within_budget &= r.inactive_dimensions.size() <= max_inactive_render_dimensions &&
+                               r.retired_lightmaps.size() <= max_retired_lightmaps &&
                                parked_bytes <= inactive_render_gpu_budget;
         const char *phase = boundary           ? "cross"
                             : changing_heading ? "turn"

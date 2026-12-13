@@ -1,7 +1,7 @@
 # Incomplete Prompt Backlog
 
-These are the aspects from the initial prompt that are present only as scaffolding,
-partial behavior, or first-pass demo code.
+See the [playthrough and audit](audit.md) for measured results and coverage.
+The items below still have limitations or need further implementation.
 
 ## Rendering
 
@@ -14,7 +14,7 @@ partial behavior, or first-pass demo code.
 - Material stacking beyond color, emission, and reflectivity resolution. Stack
   texture/shader/normal overrides are not yet resolved.
 - A chunk/TLAS lighting accelerator and general BVH refit path. Exact transformed
-  non-emissive triangles currently use a cached static BVH, players use a separate
+  non-emissive triangles currently use a cached static BVH, players and movable props use a separate
   BVH that updates when their geometry or material changes, and moving emissive meshes
   use a compact non-occluding triangle/CDF buffer without rebuilding the static
   region. The static scene still has a guarded triangle cap.
@@ -33,9 +33,8 @@ partial behavior, or first-pass demo code.
   been identified as a possible future bandwidth and batching improvement.
 - Reflected and indirect rays sample the hit mesh's base texture and material tint.
   Resolving painted pixels on those secondary hits still needs a GPU paint atlas.
-- Real LOD generation/selection. A mesh can reference one LOD mesh, but there is no
-  tool/import pipeline, streaming policy, or per-material LOD behavior.
-- Custom shader sprite paths are not complete.
+- Hills uses authored near and far house geometry and streaming. Automatic LOD
+  generation for imported meshes and per-material policies remain open.
 - Interactive, general-purpose mesh import. The included build tools convert Structure-X scenes and School maps.
 
 ## World And Editing
@@ -53,26 +52,26 @@ partial behavior, or first-pass demo code.
 
 - Full capsule/cylinder link collision. Link collision currently samples a few
   spheres along the link, which is a practical approximation.
-- Oriented box collision. Box records have rotation fields, but current support is
-  minimal and not validated.
+- Rotated colliders have regression coverage. Complex moving contacts and
+  continuous collision detection still need broader testing.
 - Box linking by corners/center. Not implemented.
 - Collision groups are present but need gameplay-level group definitions and tests.
 - Sleeping/islands and stable broadphase updates for large worlds. Current CPU hash
   is simple and rebuilt every solver pass.
 - Compute shader physics. Deliberately deferred for authoritative simulation.
-- Better first-person character controller tuning. Basic walking/sprinting/crouching
-  works, but slopes, steps, head clearance, and camera smoothing need passes.
+- The controller handles stairs, crouching, head clearance and interpolated
+  camera motion. Test more combinations of steps, moving props and sloping ground.
 
 ## Multiplayer
 
-- Authoritative server tick loop. The design is documented, but current network code
-  is mostly a lobby/packet shell.
+Steam lobbies exchange dimension-relative poses, paint and host-owned
+Structure-X actions. Full movement authority remains a design goal.
+
+- Authoritative server simulation of client movement from input packets.
 - Client input prediction and replay.
 - Server snapshots and interpolation for remote players.
 - Physics reconciliation after correction.
 - Session persistence across host disconnect/reconnect.
-- Steam lobby callbacks and member tracking integrated with the new authoritative
-  model.
 - Networked interactive editing operations and conflict/permission rules.
 
 ## Memory And Assets

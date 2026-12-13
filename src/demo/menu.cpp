@@ -1,4 +1,8 @@
 #include "demo/menu.h"
+#include "engine/assets.h"
+#include "demo/school_worlds.h"
+
+#include <algorithm>
 
 #include <cmath>
 #include <cstdio>
@@ -7,7 +11,13 @@
 namespace ol {
 namespace {
 
-constexpr float menu_base_w = 900.0f;
+constexpr Color ivory{255, 247, 221, 255};
+constexpr Color brass{245, 189, 104, 255};
+constexpr Color sage{154, 207, 186, 255};
+constexpr Color ink{16, 32, 35, 255};
+constexpr Color panel{22, 43, 45, 255};
+constexpr Color line{86, 118, 113, 255};
+constexpr float menu_base_w = 760.0f;
 constexpr float menu_base_h = 640.0f;
 constexpr float pause_base_w = 1100.0f;
 constexpr float pause_base_h = 730.0f;
@@ -59,7 +69,7 @@ struct PauseLayout {
 
 static float ui_scale(float screen_w, float screen_h, float base_w, float base_h) {
     float s = fminf(screen_w / base_w, screen_h / base_h);
-    return clampf(s, 0.55f, 1.35f);
+    return fminf(s, 2.5f);
 }
 
 static Rectangle scaled_rect(Vector2 origin, float scale, Rectangle r) {
@@ -80,27 +90,24 @@ static MenuLayout make_menu_layout() {
     const float screen_h = static_cast<float>(GetScreenHeight());
     MenuLayout layout{};
     layout.scale = ui_scale(screen_w, screen_h, menu_base_w, menu_base_h);
-    layout.origin = {
-        (screen_w - menu_base_w * layout.scale) * 0.5f,
-        (screen_h - menu_base_h * layout.scale) * 0.5f
+    layout.origin = {screen_w * .078f, (screen_h - menu_base_h * layout.scale) * .5f};
+    auto rect = [&](float x, float y, float w, float h) {
+        return scaled_rect(layout.origin, layout.scale, {x, y, w, h});
     };
-
-    layout.color_center = scaled_point(layout.origin, layout.scale, {300.0f, 146.0f});
-    layout.color_radius = 24.0f * layout.scale;
-    layout.player = scaled_rect(layout.origin, layout.scale, {350.0f, 118.0f, 230.0f, 56.0f});
-    layout.session = scaled_rect(layout.origin, layout.scale, {180.0f, 280.0f, 230.0f, 56.0f});
-    layout.session_arrow = scaled_rect(layout.origin, layout.scale, {418.0f, 280.0f, 46.0f, 56.0f});
-    layout.session_list = scaled_rect(layout.origin, layout.scale, {180.0f, 342.0f, 284.0f, 232.0f});
-    layout.world = scaled_rect(layout.origin, layout.scale, {180.0f, 352.0f, 230.0f, 56.0f});
-    layout.world_arrow = scaled_rect(layout.origin, layout.scale, {418.0f, 352.0f, 46.0f, 56.0f});
-    layout.world_list = scaled_rect(layout.origin, layout.scale, {180.0f, 414.0f, 284.0f, 182.0f});
-    layout.host = scaled_rect(layout.origin, layout.scale, {180.0f, 424.0f, 230.0f, 56.0f});
-    layout.join = scaled_rect(layout.origin, layout.scale, {545.0f, 365.0f, 235.0f, 56.0f});
-    layout.picker_panel = scaled_rect(layout.origin, layout.scale, {245.0f, 190.0f, 400.0f, 150.0f});
-    layout.color_slider[0] = scaled_rect(layout.origin, layout.scale, {330.0f, 225.0f, 235.0f, 8.0f});
-    layout.color_slider[1] = scaled_rect(layout.origin, layout.scale, {330.0f, 265.0f, 235.0f, 8.0f});
-    layout.color_slider[2] = scaled_rect(layout.origin, layout.scale, {330.0f, 305.0f, 235.0f, 8.0f});
-    layout.status_pos = scaled_point(layout.origin, layout.scale, {180.0f, 586.0f});
+    layout.color_center = scaled_point(layout.origin, layout.scale, {302, 193});
+    layout.color_radius = 17 * layout.scale;
+    layout.player = rect(0, 167, 264, 52);
+    layout.session = rect(0, 260, 264, 52);
+    layout.session_arrow = rect(274, 260, 54, 52);
+    layout.session_list = rect(0, 317, 328, 220);
+    layout.world = rect(0, 353, 264, 52);
+    layout.world_arrow = rect(274, 353, 54, 52);
+    layout.world_list = rect(0, 410, 464, 220);
+    layout.host = rect(0, 438, 328, 56);
+    layout.join = rect(0, 506, 328, 48);
+    layout.picker_panel = rect(0, 225, 328, 187);
+    for (int i = 0; i < 3; ++i) layout.color_slider[i] = rect(21, 270 + 55 * i, 286, 7);
+    layout.status_pos = scaled_point(layout.origin, layout.scale, {0, 574});
     return layout;
 }
 
@@ -173,35 +180,29 @@ static void draw_centered_text(RenderState* renderer, const char* text, Rectangl
     draw_ui_text(renderer, text, {rect.x + (rect.width - m.x) * 0.5f, rect.y + (rect.height - m.y) * 0.5f - 1.0f}, size, color);
 }
 
-static void draw_button(RenderState* renderer, Rectangle rect, const char* label, bool hot) {
-    const Color fill = hot ? Color{18, 22, 27, 255} : BLACK;
-    DrawRectangleRounded(rect, 0.18f, 10, fill);
-    DrawRectangleRoundedLinesEx(rect, 0.18f, 10, 3.0f, WHITE);
-    draw_centered_text(renderer, label, rect, rect.height * 0.52f, WHITE);
+static void draw_button(RenderState* renderer, Rectangle rect, const char* label, bool hot, bool primary = false) {
+    const Color fill = primary ? (hot ? ivory : brass) : (hot ? Color{47, 76, 74, 255} : panel);
+    DrawRectangleRounded(rect, .14f, 6, fill);
+    if (!primary) DrawRectangleRoundedLinesEx(rect, .14f, 6, 1.5f, hot ? sage : line);
+    draw_centered_text(renderer, label, rect, rect.height * .50f, primary ? ink : ivory);
 }
 
 static void draw_toggle_button(RenderState* renderer, Rectangle rect, const char* label, bool enabled, bool hot) {
-    const Color fill = hot ? Color{18, 22, 27, 255} : BLACK;
-    const Color border = enabled ? Color{103, 218, 151, 255} : WHITE;
-    DrawRectangleRounded(rect, 0.18f, 10, fill);
-    DrawRectangleRoundedLinesEx(rect, 0.18f, 10, 3.0f, border);
-
+    const Color accent{115, 216, 170, 255};
+    DrawRectangleRounded(rect, .14f, 6, enabled ? Color{28, 74, 61, 255} : panel);
+    DrawRectangleRoundedLinesEx(rect, .14f, 6, 1.5f, hot ? ivory : (enabled ? accent : line));
     char text[64]{};
     std::snprintf(text, sizeof(text), "%s %s", label, enabled ? "on" : "off");
-    draw_centered_text(renderer, text, rect, rect.height * 0.42f, WHITE);
+    draw_centered_text(renderer, text, rect, rect.height * .43f, enabled ? accent : ivory);
 }
 
 static void draw_arrow_button(Rectangle rect, bool open, bool hot) {
-    DrawRectangleRounded(rect, 0.18f, 10, hot ? Color{18, 22, 27, 255} : BLACK);
-    DrawRectangleRoundedLinesEx(rect, 0.18f, 10, 3.0f, WHITE);
-    const float cx = rect.x + rect.width * 0.5f;
-    const float cy = rect.y + rect.height * 0.5f;
-    const float s = rect.height * 0.16f;
-    if (open) {
-        DrawTriangle({cx - s, cy + s}, {cx, cy - s}, {cx + s, cy + s}, WHITE);
-    } else {
-        DrawTriangle({cx - s, cy - s}, {cx, cy + s}, {cx + s, cy - s}, WHITE);
-    }
+    DrawRectangleRounded(rect, .14f, 6, hot ? Color{47, 76, 74, 255} : panel);
+    DrawRectangleRoundedLinesEx(rect, .14f, 6, 1.5f, open || hot ? brass : line);
+    const float x = rect.x + rect.width * .5f, y = rect.y + rect.height * .5f;
+    const float w = rect.height * .15f, h = w * (open ? -.35f : .35f);
+    DrawLineEx({x-w,y-h}, {x,y+h}, w*.32f, ivory);
+    DrawLineEx({x,y+h}, {x+w,y-h}, w*.32f, ivory);
 }
 
 static void append_caret(char* dst, size_t cap, const char* src, bool active) {
@@ -216,30 +217,31 @@ static void append_caret(char* dst, size_t cap, const char* src, bool active) {
 }
 
 static void draw_text_field(RenderState* renderer, Rectangle rect, const char* value, const char* placeholder, bool active, bool hot) {
-    DrawRectangleRounded(rect, 0.18f, 10, BLACK);
-    const Color border = active ? Color{255, 255, 255, 255} : (hot ? Color{220, 225, 232, 255} : Color{185, 190, 198, 255});
-    DrawRectangleRoundedLinesEx(rect, 0.18f, 10, active ? 3.5f : 3.0f, border);
-
+    DrawRectangleRounded(rect, .14f, 6, hot || active ? Color{30, 54, 56, 255} : panel);
+    DrawRectangleRoundedLinesEx(rect, .14f, 6, active ? 2.f : 1.5f, active ? brass : (hot ? sage : line));
     char text[80]{};
     const bool has_value = value && value[0];
-    append_caret(text, sizeof(text), has_value ? value : placeholder, active);
-    const Color color = has_value || active ? WHITE : Color{135, 142, 152, 255};
-    const float size = fit_text_size(renderer, text, rect.height * 0.53f, rect.width - 32.0f);
-    const Vector2 m = measure_ui_text(renderer, text, size);
-    draw_ui_text(renderer, text, {rect.x + 18.0f, rect.y + (rect.height - m.y) * 0.5f - 1.0f}, size, color);
+    append_caret(text, sizeof(text), has_value || active ? value : placeholder, active);
+    const float pad = rect.height * .29f;
+    const float size = fit_text_size(renderer, text, rect.height * .53f, rect.width - 2 * pad);
+    const auto m = measure_ui_text(renderer, text, size);
+    const float x = rect.x + fminf(pad, rect.width - pad - m.x);
+    BeginScissorMode(int(rect.x + pad * .5f), int(rect.y), int(rect.width - pad), int(rect.height));
+    draw_ui_text(renderer, text, {x, rect.y + (rect.height - m.y) * .5f}, size, has_value || active ? ivory : sage);
+    EndScissorMode();
 }
 
-static void draw_dropdown_value(RenderState* renderer, Rectangle rect, const char* value, const char* placeholder, bool hot) {
-    DrawRectangleRounded(rect, 0.18f, 10, BLACK);
-    const Color border = hot ? Color{220, 225, 232, 255} : Color{185, 190, 198, 255};
-    DrawRectangleRoundedLinesEx(rect, 0.18f, 10, 3.0f, border);
-
-    const bool has_value = value && value[0];
-    const char* text = has_value ? value : placeholder;
-    const Color color = has_value ? WHITE : Color{135, 142, 152, 255};
-    const float size = fit_text_size(renderer, text, rect.height * 0.53f, rect.width - 32.0f);
-    const Vector2 m = measure_ui_text(renderer, text, size);
-    draw_ui_text(renderer, text, {rect.x + 18.0f, rect.y + (rect.height - m.y) * 0.5f - 1.0f}, size, color);
+static const char* world_label(const char* name) {
+    if (!name || !*name) return "Choose a world";
+    if (std::strcmp(name, "hub") == 0) return "Hub";
+    if (std::strcmp(name, "playground") == 0) return "Playground";
+    if (std::strcmp(name, "hills") == 0) return "Hills";
+    if (std::strcmp(name, "cave") == 0) return "Cave";
+    if (std::strncmp(name, "school-", 7) == 0) {
+        for (int i = 0; i < school_world_count(); ++i)
+            if (std::strcmp(name, school_world_name(i)) == 0) return school_world_title(i);
+    }
+    return name;
 }
 
 static void draw_slider(RenderState* renderer, Rectangle track, const char* label, int value, int min_value, int max_value, Color accent) {
@@ -320,8 +322,8 @@ static const char* slider_label(u32 control) {
 }
 
 static void draw_color_picker(RenderState* renderer, const MenuLayout& layout, Color color) {
-    DrawRectangleRounded(layout.picker_panel, 0.08f, 8, Color{7, 8, 10, 245});
-    DrawRectangleRoundedLinesEx(layout.picker_panel, 0.08f, 8, 2.0f, Color{235, 238, 244, 255});
+    DrawRectangleRounded(layout.picker_panel, 0.08f, 8, ink);
+    DrawRectangleRoundedLinesEx(layout.picker_panel, 0.08f, 8, 2.0f, line);
 
     const u32 controls[3] = {menu_control_color_r, menu_control_color_g, menu_control_color_b};
     for (int i = 0; i < 3; ++i) {
@@ -330,9 +332,6 @@ static void draw_color_picker(RenderState* renderer, const MenuLayout& layout, C
         const int value = color_component(color, control);
         draw_slider(renderer, track, slider_label(control), value, 0, 255, slider_accent(control));
 
-        char value_text[8]{};
-        std::snprintf(value_text, sizeof(value_text), "%d", value);
-        draw_ui_text(renderer, value_text, {track.x + track.width + 22.0f * layout.scale, track.y - 13.0f * layout.scale}, 22.0f * layout.scale, WHITE);
     }
 }
 
@@ -350,12 +349,11 @@ static Rectangle session_row_rect(const MenuLayout& layout, int visible_index) {
 static Rectangle world_row_rect(const MenuLayout& layout, int visible_index) {
     const float pad = 6.0f * layout.scale;
     const float row_h = 42.0f * layout.scale;
-    return {
-        layout.world_list.x + pad,
-        layout.world_list.y + pad + static_cast<float>(visible_index) * row_h,
-        layout.world_list.width - pad * 2.0f,
-        row_h - 4.0f * layout.scale
-    };
+    const float column_width = (layout.world_list.width - pad) * .5f;
+    constexpr int rows = max_visible_world_rows / 2;
+    return {layout.world_list.x + pad + (visible_index / rows) * column_width,
+            layout.world_list.y + pad + (visible_index % rows) * row_h,
+            column_width - pad, row_h - 4 * layout.scale};
 }
 
 static Rectangle session_delete_rect(Rectangle row, float scale) {
@@ -366,8 +364,8 @@ static Rectangle session_delete_rect(Rectangle row, float scale) {
 static void draw_session_dropdown(const MenuScreen& menu, const MenuLayout& layout) {
     if (!menu.sessions_open) return;
 
-    DrawRectangleRounded(layout.session_list, 0.06f, 8, Color{5, 6, 8, 246});
-    DrawRectangleRoundedLinesEx(layout.session_list, 0.06f, 8, 2.0f, WHITE);
+    DrawRectangleRounded(layout.session_list, 0.06f, 8, ink);
+    DrawRectangleRoundedLinesEx(layout.session_list, 0.06f, 8, 1.5f, line);
 
     const int scroll = menu.session_scroll < 0 ? 0 : menu.session_scroll;
     const u32 visible = menu.session_count > static_cast<u32>(scroll)
@@ -384,7 +382,7 @@ static void draw_session_dropdown(const MenuScreen& menu, const MenuLayout& layo
         const int session_index = scroll + static_cast<int>(i);
         Rectangle row = session_row_rect(layout, static_cast<int>(i));
         const bool hot = point_in_rect(mouse, row);
-        DrawRectangleRounded(row, 0.08f, 6, hot ? Color{24, 28, 34, 255} : Color{10, 12, 15, 255});
+        DrawRectangleRounded(row, 0.08f, 6, hot ? Color{45, 77, 75, 255} : panel);
 
         Rectangle del = session_delete_rect(row, layout.scale);
         const bool deleting = session_index == menu.deleting_session_index;
@@ -418,23 +416,24 @@ static void draw_session_dropdown(const MenuScreen& menu, const MenuLayout& layo
 static void draw_world_dropdown(const MenuScreen& menu, const MenuLayout& layout) {
     if (!menu.worlds_open) return;
 
-    DrawRectangleRounded(layout.world_list, 0.06f, 8, Color{5, 6, 8, 246});
-    DrawRectangleRoundedLinesEx(layout.world_list, 0.06f, 8, 2.0f, WHITE);
+    DrawRectangleRounded(layout.world_list, 0.06f, 8, ink);
+    DrawRectangleRoundedLinesEx(layout.world_list, 0.06f, 8, 1.5f, line);
 
-    const u32 visible = static_cast<u32>(fminf(
-        static_cast<float>(max_visible_world_rows),
-        static_cast<float>(menu.world_count - menu.world_scroll)));
+    const u32 scroll = std::min(menu.world_count, static_cast<u32>(std::max(menu.world_scroll, 0)));
+    const u32 visible = std::min(max_visible_world_rows, menu.world_count - scroll);
     const Vector2 mouse = GetMousePosition();
     for (u32 i = 0; i < visible; ++i) {
         Rectangle row = world_row_rect(layout, static_cast<int>(i));
         const bool hot = point_in_rect(mouse, row);
-        DrawRectangleRounded(row, 0.08f, 6, hot ? Color{24, 28, 34, 255} : Color{10, 12, 15, 255});
+        DrawRectangleRounded(row, 0.08f, 6, hot ? Color{45, 77, 75, 255} : panel);
 
-        const int index = menu.world_scroll + static_cast<int>(i);
-        const char* name = (menu.world_names && menu.world_names[index]) ? menu.world_names[index] : "";
+        const u32 index = scroll + i;
+        const char* key = menu.world_names ? menu.world_names[index] : nullptr;
+        const char* name = world_label(key);
+        const bool selected = key && menu.world_name && std::strcmp(key, menu.world_name) == 0;
         const float size = fit_text_size(menu.renderer, name, 22.0f * layout.scale, row.width - 24.0f * layout.scale);
         const Vector2 m = measure_ui_text(menu.renderer, name, size);
-        draw_ui_text(menu.renderer, name, {row.x + 12.0f * layout.scale, row.y + (row.height - m.y) * 0.5f - 1.0f}, size, WHITE);
+        draw_ui_text(menu.renderer, name, {row.x + 12.0f * layout.scale, row.y + (row.height - m.y) * 0.5f - 1.0f}, size, selected ? brass : ivory);
     }
     if (menu.world_count > max_visible_world_rows) {
         const float height = layout.world_list.height - 16 * layout.scale;
@@ -447,7 +446,8 @@ static void draw_world_dropdown(const MenuScreen& menu, const MenuLayout& layout
 }
 
 static Rectangle slider_hit_rect(Rectangle track) {
-    return {track.x - 14.0f, track.y - 18.0f, track.width + 28.0f, track.height + 36.0f};
+    const float unit = track.height / 8.f;
+    return {track.x - 14 * unit, track.y - 18 * unit, track.width + 28 * unit, track.height + 36 * unit};
 }
 
 static int value_from_slider(Rectangle track, Vector2 mouse, int min_value, int max_value, bool discrete) {
@@ -460,31 +460,62 @@ static int value_from_slider(Rectangle track, Vector2 mouse, int min_value, int 
 
 } // namespace
 
+Texture2D demo_load_menu_backdrop() {
+    const auto data = embedded_asset("menu_hub.png");
+    if (data.empty()) return {};
+    Image image = LoadImageFromMemory(".png", data.data(), static_cast<int>(data.size()));
+    if (!IsImageValid(image)) return {};
+    const Texture2D texture = LoadTextureFromImage(image);
+    UnloadImage(image);
+    if (IsTextureValid(texture)) SetTextureFilter(texture, TEXTURE_FILTER_BILINEAR);
+    return texture;
+}
+
 void demo_draw_menu_contents(const MenuScreen& menu) {
-    ClearBackground(BLACK);
+    ClearBackground(ink);
     const MenuLayout layout = make_menu_layout();
     const Vector2 mouse = GetMousePosition();
-
-    draw_text_field(menu.renderer, layout.player, menu.player_name, "player", menu.active_field == menu_input_player, point_in_rect(mouse, layout.player));
-    draw_text_field(menu.renderer, layout.session, menu.session_name, "session", menu.active_field == menu_input_session, point_in_rect(mouse, layout.session));
+    const float unit = layout.scale;
+    const float width = float(GetScreenWidth()), height = float(GetScreenHeight());
+    if (IsTextureValid(menu.backdrop)) {
+        // Keep the arch in frame when the window changes aspect ratio.
+        const float cover = fmaxf(width / menu.backdrop.width, height / menu.backdrop.height);
+        const float w = menu.backdrop.width * cover, h = menu.backdrop.height * cover;
+        DrawTextureEx(menu.backdrop, {(width - w) * .66f, (height - h) * .5f}, 0, cover, WHITE);
+        const int solid = int(layout.world_arrow.x + layout.world_arrow.width + 15 * unit);
+        DrawRectangle(0, 0, solid, int(height), {11, 29, 33, 246});
+        DrawRectangleGradientH(solid, 0, int(width * .26f), int(height), {11, 29, 33, 246}, {11, 29, 33, 0});
+    }
+    // The title echoes the nested arches in the concourse.
+    auto at = [&](float x, float y) { return scaled_point(layout.origin, unit, {x, y}); };
+    const auto center = at(39, 78);
+    DrawRing(center, 28 * unit, 38 * unit, 0, 360, 80, ivory);
+    DrawRing(center, 18 * unit, 23 * unit, 0, 360, 64, brass);
+    DrawRectanglePro({center.x, center.y, 10 * unit, 10 * unit}, {5 * unit, 5 * unit}, 45, brass);
+    DrawRectangleRec(scaled_rect(layout.origin, unit, {91, 42, 11, 72}), ivory);
+    DrawRectangleRec(scaled_rect(layout.origin, unit, {102, 103, 43, 11}), ivory);
+    draw_ui_text(menu.renderer, "PLAYER", at(0, 141), 19 * unit, sage);
+    draw_ui_text(menu.renderer, "SESSION", at(0, 234), 19 * unit, sage);
+    draw_ui_text(menu.renderer, "WORLD", at(0, 327), 19 * unit, sage);
+    draw_text_field(menu.renderer, layout.player, menu.player_name, "Your name", menu.active_field == menu_input_player, point_in_rect(mouse, layout.player));
+    draw_text_field(menu.renderer, layout.session, menu.session_name, "Session name", menu.active_field == menu_input_session, point_in_rect(mouse, layout.session));
     draw_arrow_button(layout.session_arrow, menu.sessions_open, point_in_rect(mouse, layout.session_arrow));
-    draw_dropdown_value(menu.renderer, layout.world, menu.world_name, "world", point_in_rect(mouse, layout.world));
+    draw_text_field(menu.renderer, layout.world, world_label(menu.world_name), "", false, point_in_rect(mouse, layout.world));
     draw_arrow_button(layout.world_arrow, menu.worlds_open, point_in_rect(mouse, layout.world_arrow));
-    draw_button(menu.renderer, layout.host, "host", point_in_rect(mouse, layout.host));
-    draw_button(menu.renderer, layout.join, "join from CB", point_in_rect(mouse, layout.join));
-
+    draw_button(menu.renderer, layout.host, "Host session", point_in_rect(mouse, layout.host), true);
+    if (menu.steam_available)
+        draw_button(menu.renderer, layout.join, "Join from clipboard", point_in_rect(mouse, layout.join));
     DrawCircleV(layout.color_center, layout.color_radius, menu.player_color);
-    DrawCircleLinesV(layout.color_center, layout.color_radius + 1.0f, WHITE);
-    DrawCircleLinesV(layout.color_center, layout.color_radius + 2.0f, WHITE);
-
-    if (menu.color_picker_open) {
-        draw_color_picker(menu.renderer, layout, menu.player_color);
-    }
-
+    DrawRing(layout.color_center, 20 * unit, 22 * unit, 0, 360, 48,
+             menu.color_picker_open || point_in_circle(mouse, layout.color_center, layout.color_radius + 5) ? brass : ivory);
     if (menu.status && menu.status[0]) {
-        draw_ui_text(menu.renderer, menu.status, layout.status_pos, 22.0f * layout.scale, Color{158, 176, 198, 255});
+        const bool local = std::strcmp(menu.status, "Offline build; Steamworks disabled") == 0;
+        const char* status = local ? "Local play" : menu.status;
+        const Vector2 position = menu.steam_available ? layout.status_pos : at(0, 514);
+        const float size = fit_text_size(menu.renderer, status, 20 * unit, layout.host.width);
+        draw_ui_text(menu.renderer, status, position, size, sage);
     }
-
+    if (menu.color_picker_open) draw_color_picker(menu.renderer, layout, menu.player_color);
     draw_session_dropdown(menu, layout);
     draw_world_dropdown(menu, layout);
 }
@@ -501,6 +532,7 @@ MenuHit demo_menu_hit_test(bool color_picker_open, bool sessions_open, bool worl
         if (point_in_rect(mouse, slider_hit_rect(layout.color_slider[0]))) return {menu_control_color_r};
         if (point_in_rect(mouse, slider_hit_rect(layout.color_slider[1]))) return {menu_control_color_g};
         if (point_in_rect(mouse, slider_hit_rect(layout.color_slider[2]))) return {menu_control_color_b};
+        if (point_in_rect(mouse, layout.picker_panel)) return {};
     }
     if (worlds_open && point_in_rect(mouse, layout.world_list)) {
         const u32 visible = static_cast<u32>(fminf(
@@ -553,18 +585,18 @@ static void draw_pause_controls(const PauseScreen& pause) {
         "DISPLAY",
         scaled_point(layout.origin, layout.scale, {70.0f, 25.0f}),
         24.0f * layout.scale,
-        Color{170, 187, 207, 255});
+        sage);
     draw_ui_text(
         pause.renderer,
         "RADIANCE CASCADES",
         scaled_point(layout.origin, layout.scale, {630.0f, 25.0f}),
         24.0f * layout.scale,
-        Color{190, 174, 224, 255});
+        sage);
 
-    draw_slider(pause.renderer, layout.fov_slider, "fov", pause.fov, 60, 120, Color{86, 167, 255, 255});
+    draw_slider(pause.renderer, layout.fov_slider, "Field of view", pause.fov, 60, 120, Color{86, 167, 255, 255});
 
     char scale_label[32]{};
-    std::snprintf(scale_label, sizeof(scale_label), "scale 1/%d", 1 << pause.scale_power);
+    std::snprintf(scale_label, sizeof(scale_label), "Render scale  1/%d", 1 << pause.scale_power);
     draw_ui_text(pause.renderer, scale_label, {layout.scale_slider.x, layout.scale_slider.y - 34.0f * layout.scale}, 24.0f * layout.scale, WHITE);
     DrawRectangleRounded(layout.scale_slider, 0.8f, 8, Color{76, 82, 92, 255});
     const float t = static_cast<float>(pause.scale_power) / 4.0f;
@@ -576,7 +608,7 @@ static void draw_pause_controls(const PauseScreen& pause) {
     draw_slider(
         pause.renderer,
         layout.render_radius_slider,
-        "render radius",
+        "Render radius",
         pause.render_radius,
         pause_render_radius_min,
         pause_render_radius_max,
@@ -586,28 +618,28 @@ static void draw_pause_controls(const PauseScreen& pause) {
     const int probe_index = static_cast<int>(clampf(static_cast<float>(pause.lighting.probe_extra_levels), 0.0f, 2.0f));
     std::snprintf(probe_value, sizeof(probe_value), "%d^3", 8 << probe_index);
     draw_choice_slider(
-        pause.renderer, layout.lighting_probe_slider, "finest probes", probe_value,
+        pause.renderer, layout.lighting_probe_slider, "Finest probes", probe_value,
         probe_index, 3, Color{174, 112, 231, 255});
 
     char iteration_value[16]{};
     const int iterations = static_cast<int>(clampf(static_cast<float>(pause.lighting.cascade_iterations), 1.0f, 3.0f));
     std::snprintf(iteration_value, sizeof(iteration_value), "%d", iterations);
     draw_choice_slider(
-        pause.renderer, layout.lighting_iterations_slider, "cascade passes", iteration_value,
+        pause.renderer, layout.lighting_iterations_slider, "Cascade passes", iteration_value,
         iterations - 1, 3, Color{154, 122, 230, 255});
 
     char indirect_value[16]{};
     const int indirect_index = closest_option_index(pause.lighting.indirect_samples, indirect_sample_options);
     std::snprintf(indirect_value, sizeof(indirect_value), "%d", indirect_sample_options[indirect_index]);
     draw_choice_slider(
-        pause.renderer, layout.lighting_indirect_slider, "indirect rays", indirect_value,
+        pause.renderer, layout.lighting_indirect_slider, "Indirect rays", indirect_value,
         indirect_index, 5, Color{116, 153, 236, 255});
 
     char shadow_value[16]{};
     const int shadow_index = closest_option_index(pause.lighting.shadow_samples, shadow_sample_options);
     std::snprintf(shadow_value, sizeof(shadow_value), "%d", shadow_sample_options[shadow_index]);
     draw_choice_slider(
-        pause.renderer, layout.lighting_shadow_slider, "shadow rays", shadow_value,
+        pause.renderer, layout.lighting_shadow_slider, "Shadow rays", shadow_value,
         shadow_index, 5, Color{89, 180, 230, 255});
 
     char temporal_value[16]{};
@@ -615,7 +647,7 @@ static void draw_pause_controls(const PauseScreen& pause) {
     if (temporal_frame_options[temporal_index] == 0) std::snprintf(temporal_value, sizeof(temporal_value), "off");
     else std::snprintf(temporal_value, sizeof(temporal_value), "%d", temporal_frame_options[temporal_index]);
     draw_choice_slider(
-        pause.renderer, layout.lighting_temporal_slider, "temporal frames", temporal_value,
+        pause.renderer, layout.lighting_temporal_slider, "Temporal frames", temporal_value,
         temporal_index, 5, Color{89, 199, 195, 255});
 
     char lighting_radius_value[16]{};
@@ -625,24 +657,24 @@ static void draw_pause_controls(const PauseScreen& pause) {
         static_cast<float>(pause_lighting_radius_max)));
     std::snprintf(lighting_radius_value, sizeof(lighting_radius_value), "%d", lighting_radius);
     draw_choice_slider(
-        pause.renderer, layout.lighting_radius_slider, "lighting radius", lighting_radius_value,
+        pause.renderer, layout.lighting_radius_slider, "Lighting radius", lighting_radius_value,
         lighting_radius - pause_lighting_radius_min,
         pause_lighting_radius_max - pause_lighting_radius_min + 1,
         Color{103, 218, 151, 255});
 
     const Vector2 mouse = GetMousePosition();
-    draw_toggle_button(pause.renderer, layout.fullscreen_button, "fullscreen", pause.fullscreen, point_in_rect(mouse, layout.fullscreen_button));
-    draw_toggle_button(pause.renderer, layout.head_bob_button, "head bob", pause.head_bob, point_in_rect(mouse, layout.head_bob_button));
-    draw_toggle_button(pause.renderer, layout.fps_counter_button, "fps", pause.show_fps, point_in_rect(mouse, layout.fps_counter_button));
-    draw_toggle_button(pause.renderer, layout.lighting_enabled_button, "light", pause.lighting.enabled, point_in_rect(mouse, layout.lighting_enabled_button));
-    draw_toggle_button(pause.renderer, layout.lighting_jitter_button, "jitter", pause.lighting.jitter, point_in_rect(mouse, layout.lighting_jitter_button));
-    draw_toggle_button(pause.renderer, layout.lighting_corner_button, "corners", pause.lighting.corner_merge, point_in_rect(mouse, layout.lighting_corner_button));
-    draw_button(pause.renderer, layout.continue_button, "continue", point_in_rect(mouse, layout.continue_button));
-    draw_button(pause.renderer, layout.first_menu_button, "leave", point_in_rect(mouse, layout.first_menu_button));
+    draw_toggle_button(pause.renderer, layout.fullscreen_button, "Fullscreen", pause.fullscreen, point_in_rect(mouse, layout.fullscreen_button));
+    draw_toggle_button(pause.renderer, layout.head_bob_button, "Head bob", pause.head_bob, point_in_rect(mouse, layout.head_bob_button));
+    draw_toggle_button(pause.renderer, layout.fps_counter_button, "FPS", pause.show_fps, point_in_rect(mouse, layout.fps_counter_button));
+    draw_toggle_button(pause.renderer, layout.lighting_enabled_button, "Light", pause.lighting.enabled, point_in_rect(mouse, layout.lighting_enabled_button));
+    draw_toggle_button(pause.renderer, layout.lighting_jitter_button, "Jitter", pause.lighting.jitter, point_in_rect(mouse, layout.lighting_jitter_button));
+    draw_toggle_button(pause.renderer, layout.lighting_corner_button, "Corners", pause.lighting.corner_merge, point_in_rect(mouse, layout.lighting_corner_button));
+    draw_button(pause.renderer, layout.continue_button, "Resume", point_in_rect(mouse, layout.continue_button), true);
+    draw_button(pause.renderer, layout.first_menu_button, "Leave session", point_in_rect(mouse, layout.first_menu_button));
 }
 
 void demo_draw_pause_contents(const PauseScreen& pause) {
-    ClearBackground(BLACK);
+    ClearBackground(ink);
     draw_pause_controls(pause);
 }
 
@@ -655,7 +687,7 @@ void demo_draw_pause_screen(const PauseScreen& pause) {
 void demo_draw_pause_overlay_screen(const PauseScreen& pause) {
     BeginDrawing();
     renderer_draw_target_to_screen(pause.renderer);
-    DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{0, 0, 0, 148});
+    DrawRectangle(0, 0, GetScreenWidth(), GetScreenHeight(), Color{8, 25, 28, 211});
     draw_pause_controls(pause);
     if (pause.show_fps) DrawFPS(10, 10);
     EndDrawing();

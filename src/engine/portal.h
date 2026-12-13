@@ -24,9 +24,16 @@ struct Portal {
     // Camera-facing iris for portals which unfold as the viewer approaches.
     // Its full physical aperture is visible before the crossing threshold.
     bool distance_animated = false;
+    // An animation can constrain the automatic iris during creation or
+    // hold it open for a passing object, independent of viewing distance.
+    float iris_min = 0.f, iris_max = 1.f;
 };
 
 constexpr int portal_max_crossings = 3;
+// The aperture reaches its full radius before the transmitted view reaches
+// full brightness. Both can be held open by a scene animation.
+float portal_iris_openness(const Portal& portal, float local_distance);
+float portal_iris_light(const Portal& portal, float local_distance);
 bool portal_valid(const Portal& portal);
 u32 dimension_add_portal(Dimension* dim, const Portal& portal);
 Matrix portal_linear_transform(const Portal& portal);

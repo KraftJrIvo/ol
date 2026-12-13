@@ -8,7 +8,7 @@ Download the Windows x64 standalone ZIP from [Releases](https://github.com/kraft
 
 On a Linux x86_64 desktop with glibc 2.35 or newer and an OpenGL 4.3 driver, download the standalone `linux-x86_64.tar.gz` archive from the same release. Extract it to a writable folder, open a terminal in the extracted directory and run `./ol`. For Steam lobbies, use the `linux-x86_64-steam.tar.gz` archive and start the Steam client before launching OL. To verify either download, compare its `sha256sum` with the entry in `SHA256SUMS-linux-x86_64.txt`.
 
-Enter a session name and click **host** to explore locally. A fresh profile starts with **hub** selected. Choose **Structure-X** in the world dropdown to begin directly in the starting corridor. A direct Structure-X or School session loads its own rooms and connections. Hub return gates appear only when the session begins in the Hub. Returning to a named session restores its saved position. The executable includes the maps, sounds and textures.
+Enter a session name and click **Host session** to explore locally. A fresh profile starts with **hub** selected. Choose **Structure-X** in the world dropdown to begin directly in the starting corridor. A direct Structure-X or School session loads its own rooms and connections. Hub return gates appear only when the session begins in the Hub. Returning to a named session restores its saved position. The executable includes the maps, sounds and textures.
 
 | Hub district | Destinations |
 | --- | --- |
@@ -88,11 +88,11 @@ cmake -S . -B build -DOL_USE_STEAMWORKS=ON -DSTEAMWORKS_SDK_DIR=C:\sdk\steamwork
 
 - First menu: edit the player and session fields directly
 - First menu: click the color circle for RGB sliders
-- First menu: click the session arrow for previous sessions
+- First menu: click the session arrow for previous sessions. The profile holds 24. At capacity, remove a session explicitly to make room
 - First menu: hold a session row `X` for 3 seconds to delete that saved session
-- First menu: use `host` or `join from CB`
+- First menu: use **Host session** or, with Steam available, **Join from clipboard**
 - Player name, player color, pause settings, last session, and per-session player poses are saved in `ol_state.txt`
-- First menu: `Esc` exits the app
+- First menu: `Esc` closes the open picker or exits the app
 - `WASD`: move
 - `Mouse`: look
 - `Shift`: sprint
@@ -118,6 +118,9 @@ Individual tests:
 build\ol_tests.exe --physics
 build\ol_tests.exe --visual
 build\ol_tests.exe --menu
+build\ol_tests.exe --interaction-audit
+build\ol_tests.exe --world-tour
+build\ol_tests.exe --interaction-timing
 build\ol_tests.exe --portal-appearance
 build\ol_tests.exe --portal-crossing-benchmark --smooth-turn
 build\ol_tests.exe --lighting-roundtrip
@@ -137,6 +140,13 @@ build\ol_tests.exe --cave-motion-benchmark-hd
 ```
 
 With Visual Studio generators the Release executable is under `build\Release\`.
+
+The [project audit](docs/audit.md) describes coverage and outstanding issues. The [follow-up comparison](docs/audit-followup.md) reports the latest Hills, Structure-X and School timings.
+The headless `--interaction-audit` uses aimed input and fixed steps to exercise Structure-X.
+The opt-in `--world-tour` runs a rendered walk through the connected worlds, including
+the lit grab and painting tests. `--interaction-timing` runs just that last part.
+Both write a fresh `test-output/world-tour/frames.csv` and screenshots relative to
+the working directory. Use separate working directories to compare two runs.
 
 The visual smoke tests use a hidden raylib window and write scene, cave-lighting,
 menu, and pause captures under `build\test-output\`. The exhaustive lighting tests

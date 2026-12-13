@@ -51,6 +51,21 @@ Visible doorways and spherical openings render a cropped view of the receiving r
 
 A Hub session owns the concourse, three original OL maps, six Structure-X rooms and five School areas. Direct sessions load only the requested family, retaining the same dimension IDs for saved objects. Wall-mounted apertures cut the static mesh and collision geometry when the connection is installed. Drawing, erasing and interaction share a ray traversal that compares foreground triangles with the next aperture and scales the remaining reach into each receiving dimension. Unconstrained moving point masses can transfer independently of the player. Legacy single-map sessions keep their dimension layout. Player and paint records include a dimension ID. Structure-X progress includes the PortCube's room and digits, open passages, inventory and puzzle undo state. Online sessions route shared Structure-X actions to the host and restore its state for joining clients.
 
+Portal lighting resources follow the dimension instance and the destination probe
+grid. This lets two doorways into different parts of one room retain independent
+lightmaps. A crossing can reuse the matching grid immediately. The mapped camera
+can be far behind that landing, so only the player's camera predicts subsequent
+chunk crossings. Nested and small previews spend their lighting budget on visible
+surfaces. Larger previews also prepare a limited number of offscreen surfaces.
+
+For terrain registered as immutable, the portal renderer tracks the latest mesh
+revision and occupied chunk count inside each exit's render radius. Streaming
+outside that region leaves the ray scene and diffuse field intact. Changes within
+it rebuild the exit's ray geometry. Changes confined to the distant terrain
+refresh indirect light progressively, like motion of remote emitters. Changes
+within the quality radius invalidate the incident field immediately. Mutable
+rooms compare static materials and transforms separately from moving props.
+
 ## Mesh Edges
 
 The renderer draws mesh faces in 3D, queues explicit mesh edges, clips each edge
@@ -178,6 +193,14 @@ crosses a seam while terrain can stream through the finite window. Adjacent
 chunks share the atlas. The default eight base probes give 8 m spacing for
 16 m chunks. The outer region uses cascade coverage and presentation fades.
 
+Rooms with `center_entry_lighting` share the origin grid while all three camera
+chunk coordinates are in [−1, 1]. The four-chunk volume leaves at least half a
+chunk of coverage on either side. Outside this central region the probe grid
+follows the player. When a link opens, visible diffuse surfaces in these rooms
+refresh in order of projected size. A pending surface can display its previous
+lighting only while its paint and coverage still match. The old signature stays
+in place until its lighting has been recomputed.
+
 The static lighting BVH groups exact transformed triangles using an eight-bin
 surface-area heuristic on all three axes. Both the active scene and the staged
 neighbor use this builder. Degenerate or deep nodes use a median split.
@@ -242,8 +265,9 @@ visible result match a fresh/full resolve and avoids both a whole-face seam bake
 route-dependent coarse-cell samples.
 
 Every flat face allocates a level-zero lighting grid at the dimension's exact
-`pixels_per_meter`. A cold scene or paint change initializes the complete L0 face;
-the adjacent-anchor repair described above is the bounded exception.
+`pixels_per_meter`. Cold surfaces use the raster material until their first
+lighting pass. A doorway or adjacent anchor can resolve just the contributing
+rectangle of a large face. Coverage checks prevent sampling uninitialized strips.
 For live emitter animation, visible regions whose world texels are large on screen
 still trace one shadow result per L0 world texel; progressively smaller projected
 texels resolve directly into L1, L2, or L3, so one traced mip texel covers a 2x2,
@@ -395,7 +419,7 @@ network reconciliation harder.
 
 ## Multiplayer Physics Sync
 
-The design is authoritative server with fixed ticks.
+The target design uses an authoritative server with fixed ticks. The Steamworks section below describes what currently runs.
 
 - Clients send compact input commands: tick, sequence, movement bits, yaw/pitch.
 - The host/server owns the world, runs fixed physics, and persists sessions.

@@ -299,6 +299,9 @@ void instantiate(Dimension *dim, StructureMeshRef &ref, int level, const DemoApp
     m.color = ref.tint;
     m.texture_id = ref.texture;
     m.ray_only = ref.ray_only;
+    // Autoplay tracks change the pose every tick. Keep their actual triangles
+    // in the moving shadow set so the room's static lightmaps stay reusable.
+    m.dynamic = ref.prop_id >= 0 || (ref.track && ref.clip->autoplay);
     m.draw_edges = false;
     m.bounds_radius = ref.bounds_radius;
     ref.mesh = dimension_add_mesh(dim, m);
@@ -444,6 +447,9 @@ void structure_x_build(DemoApp *app, Dimension *dim, int level) {
     }
     const auto &asset = room_asset(level);
     sx.rooms[level] = {};
+    // Entrances straddle the world axes. Reuse one lighting anchor on both
+    // sides of these seams while leaving distant exploration free to reanchor.
+    dim->center_entry_lighting = true;
     set_room_environment(dim, level);
     for (const auto &part : asset.parts)
         if (part.path != rooms()[level].water_surface)
@@ -987,8 +993,6 @@ void draw_inventory(const DemoApp *app) {
     rlSetTexture(0);
 }
 void update_inventory(DemoApp *app, int level, Ray ray, bool click) {
-    if (!IsWindowReady())
-        return;
     auto &s = app->structure_x;
     std::vector<int> stored;
     for (int n = 0; n < 6; ++n)
@@ -998,14 +1002,17 @@ void update_inventory(DemoApp *app, int level, Ray ray, bool click) {
         return;
     auto selected = std::find(stored.begin(), stored.end(), s.inventory_selection);
     int row = selected == stored.end() ? 0 : static_cast<int>(selected - stored.begin());
-    if (IsKeyPressed(KEY_UP))
+    if (app->actions.up)
         row = (row + static_cast<int>(stored.size()) - 1) % int(stored.size());
-    if (IsKeyPressed(KEY_DOWN))
+    if (app->actions.down)
         row = (row + 1) % int(stored.size());
-    bool take = IsKeyPressed(KEY_ENTER);
-    Rectangle area = inventory_rect();
-    Vector2 cursor = GetMousePosition();
-    if (click) {
+    bool take = app->actions.enter;
+    // Keyboard actions belong to the fixed step. Only pointer picking and drag
+    // coordinates depend on the window.
+    const bool window = IsWindowReady();
+    const Rectangle area = window ? inventory_rect() : Rectangle{};
+    const Vector2 cursor = window ? GetMousePosition() : Vector2{};
+    if (window && click) {
         float nearest = area.width * .07f;
         for (int k = 0; k < int(stored.size()); ++k) {
             float distance = Vector2Distance(inventory_point(s, stored[k], area), cursor);
@@ -1020,7 +1027,7 @@ void update_inventory(DemoApp *app, int level, Ray ray, bool click) {
             s.last_clicked = s.inventory_drag;
             s.last_click_time = s.elapsed;
         }
-    } else if (!IsMouseButtonDown(MOUSE_BUTTON_LEFT))
+    } else if (!window || !IsMouseButtonDown(MOUSE_BUTTON_LEFT))
         s.inventory_drag = -1;
     if (s.inventory_drag >= 0 && !take) {
         ++s.revision;
@@ -1064,7 +1071,9 @@ void show_forming_portal(DemoApp* app) {
         if(auto* g=arena_get(&dim->geometries,room.forming_geometry))g->lod_geometry=room.forming_geometry;
     }
     const float appearance=std::clamp((s.warp_time-device().create)/(device().open-device().create),0.f,1.f);
-    const float diameter=.15f*appearance;
+    // Ease in at creation and settle at the dormant iris diameter before
+    // handing the silhouette over to the live portal.
+    const float diameter=.16f*appearance*appearance*(3.f-2.f*appearance);
     auto* mesh=arena_get(&dim->meshes,room.forming_portal);
     if(!mesh) {
         MeshInstance seed{};seed.geometry=room.forming_geometry;seed.color=BLACK;seed.lit=seed.draw_edges=false;
@@ -1072,6 +1081,18 @@ void show_forming_portal(DemoApp* app) {
         room.forming_portal=dimension_add_mesh(dim,seed);mesh=arena_get(&dim->meshes,room.forming_portal);
     }
     if(mesh) {mesh->se3=MatrixScale(diameter,diameter,diameter);mesh->bounds_radius=diameter*.5f;}
+}
+static void animate_warp_iris(Portal& gate, float time) {
+    // Use the creation interval for the two eased transitions. The aperture
+    // stays open while the cube is in flight, then follows the viewer again.
+    const auto& clip = device();
+    const float duration = std::max(.001f, clip.open - clip.create);
+    const auto ease = [&](float start) {
+        const float t = std::clamp((time - start) / duration, 0.f, 1.f);
+        return t*t*(3.f - 2.f*t);
+    };
+    gate.iris_max = ease(clip.open);
+    gate.iris_min = gate.iris_max * (1.f - ease(clip.land));
 }
 void install_warp(DemoApp *app) {
     auto &s = app->structure_x;
@@ -1087,6 +1108,7 @@ void install_warp(DemoApp *app) {
     Portal gate{};
     gate.shape = PortalShape::sphere;
     gate.distance_animated = true;
+    animate_warp_iris(gate, s.warp_time);
     const Vector3 source{s.warp_position.x, device().portal_height, s.warp_position.z};
     gate.source.center = wp(app, s.warp_from, source);
     gate.destination.center = wp(app, s.warp_to, device().destinations[s.warp_to]);
@@ -1108,6 +1130,11 @@ void update_warp(DemoApp *app, int level, Vector3 feet, float dt) {
         install_warp(app);
         play("portal_open2");
         ++s.revision;
+    } else if (!s.warp_entered && prev >= device().open && prev < s.warp_time) {
+        auto* source = world_get_dimension(&app->world, app->structure_dimensions[s.warp_from]);
+        const auto gate = s.rooms[s.warp_from].cube_portal;
+        if (source && gate < source->portals.size())
+            animate_warp_iris(source->portals[gate], s.warp_time);
     }
     // Godot's Area3D transfers the body on a fixed physics frame during descent.
     constexpr float tick_roundoff = 1e-5f;
@@ -1182,13 +1209,15 @@ void structure_x_update(DemoApp *app, Dimension *dim, float dt) {
     if (!player)
         return;
     auto &s = app->structure_x;
-    const bool window = IsWindowReady();
+    const bool window = IsWindowReady() && !app->paused;
     const bool use = window && IsKeyDown(KEY_E);
-    const bool left = app->frame_input.mouse_left_down || (window && IsMouseButtonDown(MOUSE_BUTTON_LEFT));
-    const bool grab = app->frame_input.mouse_right_down || (window && IsMouseButtonDown(MOUSE_BUTTON_RIGHT));
+    const bool left = !app->paused && app->frame_input.mouse_left_down;
+    const bool grab = !app->paused && app->frame_input.mouse_right_down;
     const bool tab = window && (IsKeyDown(KEY_TAB) || IsKeyDown(KEY_I));
-    const bool pickup = use && !s.use_was_down, click = left && !s.primary_was_down;
-    const bool open_inv = tab && !s.inventory_was_down, grabbed = grab && !s.grab_was_down;
+    const bool pickup = app->actions.use || (use && !s.use_was_down);
+    const bool click = app->actions.primary || (left && !s.primary_was_down);
+    const bool open_inv = app->actions.inventory || (tab && !s.inventory_was_down);
+    const bool grabbed = app->actions.grab || (grab && !s.grab_was_down);
     s.use_was_down = use;
     s.primary_was_down = left;
     s.inventory_was_down = tab;
@@ -1205,7 +1234,7 @@ void structure_x_update(DemoApp *app, Dimension *dim, float dt) {
     if (level >= 0) {
         if (feet.y < -50) s.dead = true;
         if (s.dead) {
-            if (pickup || click || (window && IsKeyPressed(KEY_ENTER)))
+            if (pickup || click || app->actions.enter)
                 demo_respawn_player(app);
             return;
         }
@@ -1213,7 +1242,7 @@ void structure_x_update(DemoApp *app, Dimension *dim, float dt) {
         update_warp(app, level, feet, dt);
         sync_room(app, level);
     }
-    if (level >= 0 && (open_inv || (s.inventory && app->frame_input.escape_pressed)))
+    if (level >= 0 && (open_inv || (s.inventory && app->actions.cancel)))
         inventory_open(app, !s.inventory);
     if (s.inventory) {
         s.previous_level = level;
@@ -1250,7 +1279,7 @@ void structure_x_update(DemoApp *app, Dimension *dim, float dt) {
     if (s.held >= 0) {
         s.pointer = StructureXState::Pointer::grab;
         if (window)
-            s.grab_distance = std::clamp(s.grab_distance + GetMouseWheelMove() * .12f, 1.f, 2.f);
+            s.grab_distance = std::clamp(s.grab_distance + app->actions.wheel * .12f, 1.f, 2.f);
         structure_x_move_held(app, dim, level, ray, !grab || click, click);
     } else if (item >= 0) {
         s.pointer = StructureXState::Pointer::hand;

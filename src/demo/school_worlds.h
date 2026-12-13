@@ -6,6 +6,7 @@ namespace ol {
 
 int school_world_count();
 const char* school_world_name(int index);
+const char* school_world_title(int index);
 Vector3 school_world_spawn(int index);
 float school_world_spawn_yaw(int index);
 void register_school_textures(RenderState* renderer);

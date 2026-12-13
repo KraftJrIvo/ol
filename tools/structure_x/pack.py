@@ -30,15 +30,30 @@ inventory_images = {"res://gui/bg0.png": 137, "res://icon.png": 138}
 textures = {}
 noise_textures = {}
 ppm = presentation["pixels_per_metre"]
+palettes = presentation.get("material_palettes", {})
 
 
-def material_image(resource):
+def material_image(resource, *, opaque=False):
     path = resource.removeprefix("res://")
     image = Image.open(source / path).convert("RGBA")
+    if opaque:
+        image.putalpha(255)
     repeat = presentation["material_repeat_metres"].get(path)
     if repeat:
         size = tuple(max(1, round(m * ppm)) for m in repeat)
         image = image.resize(size, Image.Resampling.LANCZOS)
+    palette = palettes.get(path, {})
+    if "tones" in palette:
+        # Map the source luminance to the authored ramp once, keeping the
+        # source tile's variations, transparency and physical texel density.
+        stops = np.array(palette["tones"])
+        luminance = np.array(image.convert("L"))
+        rgb = np.stack([np.interp(luminance, stops[:,0], c) for c in stops[:,1:].T], axis=-1)
+        for start, height, *color in palette.get("bands", []):
+            rgb[start:start+height] = color
+        graded = Image.fromarray(np.rint(rgb).astype(np.uint8))
+        graded.putalpha(image.getchannel("A"))
+        image = graded
     return image
 
 
@@ -171,6 +186,8 @@ def mesh_parts(tag, surfaces, nodes):
         # logic can switch each authored segment. Other static surfaces share a batch.
         mat=surface["material"]
         tint=np.clip(np.array(mat["color"])*255,0,255).astype(int).tolist()+[255]
+        palette = palettes.get(mat["tex"].removeprefix("res://"), {})
+        tint[:3] = palette.get("tints", {}).get(bytes(tint[:3]).hex(), tint[:3])
         tex=texture(mat["tex"])
         if "noise" in mat:
             tex=noise_texture(mat)
@@ -192,6 +209,11 @@ def mesh_parts(tag, surfaces, nodes):
             xyz = tris[:, :, :3].reshape(-1,3)
             extent = xyz.max(axis=0) - xyz.min(axis=0)
             circumference = np.pi * (extent[0] + extent[2]) * 0.5
+            turns = circumference / repeat[0]
+            # Finish a whole pattern at the wrap seam. Some images contain
+            # several pairs of repeating checks across one texture.
+            if periods := palette.get("angular_periods"):
+                turns = max(1, round(turns * periods)) / periods
         if path == "port_cube/cube/spring":
             tris = spring_faces(source, transforms[path])
         if mat.get("triplanar"):
@@ -224,7 +246,7 @@ def mesh_parts(tag, surfaces, nodes):
                 else:
                     # Godot's cylinder atlas dedicates half the texture height
                     # to the side. Convert its angular UV to physical metres.
-                    tri[:,3:] *= [circumference / repeat[0], 2 * extent[1] / repeat[1]]
+                    tri[:,3:] *= [turns, 2 * extent[1] / repeat[1]]
             else:
                 tri[:,3:]*=mat.get("uv_scale",[1,1])[:2]
                 tri[:,3:]+=mat.get("uv_offset",[0,0])[:2]
@@ -322,8 +344,11 @@ for name in LEVELS:
     print(name,len(meshes),"mesh batches,",len(boxes),"collision boxes")
 shutil.copyfile(source / "LICENSE",out/"LICENSE.txt")
 
-for id_,path in ((137,"gui/bg0.png"),(138,"icon.png")):
-    material_image(path).save(out/f"tex{id_}.png",optimize=True)
+# Ball and Cube use default.gdshader, which only reads albedo RGB. Discard
+# alpha before resampling so the solid prop faces remain visible and pickable.
+# Other materials using the same source image retain their cutouts.
+for path,id_ in inventory_images.items():
+    material_image(path, opaque=True).save(out/f"tex{id_}.png",optimize=True)
 
 for i,p in enumerate(sorted((source/"lvl/env/skybox").glob("*.png"))):
     image = Image.open(p).convert("RGB")

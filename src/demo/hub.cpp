@@ -163,8 +163,9 @@ Vector3 offset(Vector3 origin, float yaw, Vector3 local) {
     return origin + Vector3Transform(local, MatrixRotateY(yaw));
 }
 void gateway(const Station& s, Vector3 pos, float yaw, Vector3 half, int label, Color accent, PortalShape shape,
-             bool large) {
+             bool large, bool canopy = false) {
     constexpr Color stone{85, 99, 100, 255};
+    constexpr float sign_aspect = 9.f / 48.f;
     const float t = large ? station_jamb : .07f;
     const auto local = [&](Vector3 p) { return offset(pos, yaw, p); };
     if (shape == PortalShape::flat) {
@@ -180,17 +181,25 @@ void gateway(const Station& s, Vector3 pos, float yaw, Vector3 half, int label, 
         const float y = large ? half.y + beam * .5f : half.y - beam * .5f;
         const float z = large ? 0 : t * 1.6f;
         s.part("door head", local({0, y, z}), {2 * half.x + (large ? 2 * t : 0), beam, t * 1.6f}, yaw, stone);
-        const float width = large ? std::min(2.12f, half.x * 1.90f) : .86f;
+        const float width = large ? std::min(2.08f, 2 * (half.x + t) - .04f) : .84f;
         s.part(signs[label], local({0, y, z + t * .8f + .003f}),
-               {width, width * 88 / 512, 1}, yaw, WHITE, false, first_sign + label, true);
+               {width, width * sign_aspect, 1}, yaw, WHITE, false, first_sign + label, true);
+    } else if (canopy) {
+        // A street bay has glazed windows on both sides. Hang its plate from
+        // the canopy instead of placing a marker post through the windowsill.
+        const float y = 3.27f - half.y;
+        s.part("enamel suspension", local({0, y + .20f, .16f}), {.12f, .06f, .08f}, yaw, accent);
+        s.part("orb marker enamel", local({0, y, .16f}), {1.82f, .34f, .08f}, yaw, stone);
+        s.part(signs[label], local({0, y, .203f}), {1.76f, 1.76f * sign_aspect, 1}, yaw, WHITE,
+               false, first_sign + label, true);
     } else {
         // Mount sphere signs beside the aperture. Its silhouette and the route
         // through the center stay clear from either direction.
-        const float x = half.x + (large ? .59f : .47f);
+        const float width = large ? 1.50f : .81f, height = width * sign_aspect;
+        const float x = half.x + width * .5f + .1f;
         const float floor = -half.y;
         const float stand = large ? 1.43f : 1.12f;
         s.part("orb marker post", local({x, floor + stand * .5f, .1f}), {.09f, stand, .09f}, yaw, stone);
-        const float width = large ? 1.04f : .81f, height = width * 88 / 512;
         s.part("orb marker enamel", local({x, floor + stand + height * .5f, .1f}), {width, height, .08f}, yaw,
                stone);
         s.part(signs[label], local({x, floor + stand + height * .5f, .143f}), {width, height, 1}, yaw, WHITE,
@@ -314,7 +323,7 @@ void build_portal_hub(DemoApp* app, float hills_floor) {
         const float theta = gate.angle * DEG2RAD, yaw = -theta;
         const Vector3 half = gate.half;
         const Vector3 position{14 * std::sin(theta), half.y, -14 * std::cos(theta)};
-        gateway(hub, position, yaw, half, gate.sign, gate.accent, gate.shape, true);
+        gateway(hub, position, yaw, half, gate.sign, gate.accent, gate.shape, true, gate.district == "street");
         const Station dest = station(destination);
         Vector3 arrival = gate.arrival;
         const float out_yaw = gate.yaw * DEG2RAD;
@@ -338,7 +347,7 @@ void build_portal_hub(DemoApp* app, float hills_floor) {
     }
     build_districts(hub);
     // Signs sit between approaches, leaving all nine straight walking routes clear.
-    constexpr float district_angles[] = {-68, 29, 111};
+    constexpr float district_angles[] = {-68, 29, 59};
     for (int i = 0; i < 3; ++i) {
         const float a = district_angles[i] * DEG2RAD;
         const Vector3 point{9.72f * std::sin(a), 0, -9.72f * std::cos(a)};

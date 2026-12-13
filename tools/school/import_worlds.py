@@ -18,6 +18,17 @@ OUTPUT = Path(__file__).resolve().parents[2] / "res" / "school"
 AREAS = ("ultimatetest1", "hub", "again", "yn", "isle")
 TILE = 1.6
 WALL_HEIGHT = 2.65
+DOOR_HEIGHT = 2.24
+FLAT_DOOR_WIDTH = 1.32
+# Room and object IDs from the TLW scripts. The tile offset towards the wall
+# is independent of the direction the player faces when they emerge.
+DOORS = {
+    ("ultimatetest1", "corridor2", 1): (-.5, 1, FLAT_DOOR_WIDTH),
+    ("ultimatetest1", "corridor2", 3): (-.5, 1, FLAT_DOOR_WIDTH),
+    ("ultimatetest1", "toilet", 2): (.5, -1, FLAT_DOOR_WIDTH),
+    ("ultimatetest1", "bathroom", 4): (.5, -1, FLAT_DOOR_WIDTH),
+    ("hub", "room", 0): (.5, 1, 1.35),
+}
 PIXELS_PER_METRE = 16
 # These are individual original RGBA sprites. Stable IDs keep saved sprite paint
 # meaningful and let the renderer project cutouts through portals.
@@ -217,19 +228,30 @@ class Scene:
     def collider(self,x,z,w,d,y,h):
         self.boxes.append((x+w/2,y+h/2,z+d/2,w/2,h/2,d/2))
 
-    def solid(self,x,z,w,d,y,h,top,side,front=None,collision=True):
+    def solid(self,x,z,w,d,y,h,top,side,front=None,collision=True,facing="south"):
         self.top(x,z,w,d,y+h,top)
-        self.side((x,z),(x+w,z),y,h,side)
+        self.side((x,z),(x+w,z),y,h,front if front and facing=="north" else side)
         self.side((x+w,z),(x+w,z+d),y,h,side)
         # The artwork faces south. Reverse U with the points so it reads as authored.
         self.quad(((x,y,z+d),(x+w,y,z+d),(x+w,y+h,z+d),(x,y+h,z+d)),
-            front or side, ((0,1),(1,1),(1,0),(0,0)))
-        self.side((x,z+d),(x,z),y,h,side)
+            front if front and facing=="south" else side, ((0,1),(1,1),(1,0),(0,0)))
+        self.side((x,z+d),(x,z),y,h,front if front and facing=="west" else side)
         if collision:
             self.collider(x,z,w,d,y,h)
 
-    def portal(self,a,normal_a,b,normal_b,width,height=2.24):
-        self.portals.append((*a,*normal_a,*b,*normal_b,width,height))
+    def casing(self,x,z,y,width,height,trim=False):
+        # The inside of the moulding follows the portal opening exactly.
+        wood = self.art.color((162,111,67) if trim else (92,61,47))
+        t,depth = (.04,.19) if trim else (.10,.14)
+        inset = .10 if trim else 0
+        half = width/2 + inset
+        for side in (-half-t,half):
+            self.solid(x+side,z-depth/2,t,depth,y,height+inset,wood,wood,collision=False)
+        self.solid(x-half-t,z-depth/2,width+2*(inset+t),depth,
+                   y+height+inset,t,wood,wood,collision=False)
+
+    def portal(self,a,normal_a,b,normal_b,width,height=DOOR_HEIGHT,cuts=(0,0)):
+        self.portals.append((*a,*normal_a,*b,*normal_b,width,height,*cuts))
 
     def write(self, folder):
         groups = [(key[-1],v[i:i+24]) for key,v in self.groups.items() for i in range(0,len(v),24)]
@@ -237,7 +259,8 @@ class Scene:
         regions, size = self.art.pack(used, folder.with_suffix(".png"))
         assert len(groups) <= 256 and len(self.boxes) <= 1024, (len(groups),len(self.boxes))
         with folder.with_suffix(".olmap").open("wb") as f:
-            f.write(b"OLSC2")
+            has_cuts = any(p[-2] or p[-1] for p in self.portals)
+            f.write(b"OLSC3" if has_cuts else b"OLSC2")
             f.write(struct.pack("<5H",len(groups),len(self.boxes),len(self.portals),len(self.sprites),len(self.lights)))
             for lamp,group in groups:
                 f.write(struct.pack("BB",len(group),lamp))
@@ -250,7 +273,7 @@ class Scene:
             for box in self.boxes:
                 f.write(struct.pack("<6f",*box))
             for portal in self.portals:
-                f.write(struct.pack("<12f",*portal))
+                f.write(struct.pack("<14f",*portal) if has_cuts else struct.pack("<12f",*portal[:12]))
             for sprite in self.sprites:
                 f.write(struct.pack("<3H4fB",*sprite))
             for position in self.lights:
@@ -291,6 +314,76 @@ def interior_wall(art,key,default):
     return result
 
 
+def isle_house(s, name, face, x, z, y, tw, size):
+    # The 2D drawings combine a view of the roof and the elevation below it.
+    # Keep the painted door and cracks on the front. Build the two roof
+    # slopes with outward normals so the sky cannot show through the eaves.
+    art=s.art
+    width,height=size
+    cut=105 if name=="home0" else 65
+    w,d,h=width*TILE/tw,cut*TILE/tw*1.5,(height-cut)*TILE/tw*.56
+    roof=image_region(art,face,"roof",(7,2,width-7,cut))
+    facade=image_region(art,face,"facade",(5,cut,width-5,height-2))
+    side=image_region(art,face,"side",(9,cut+4,max(15,width//4),height-9))
+    s.solid(x-w/2,z-d,w,d,y,h,roof,side,facade)
+    timber=art.color((89,53,33))
+    clay=art.color((157,70,40))
+    left,right=x-w/2-.24,x+w/2+.24
+    front,back=z+.32,z-d-.32
+    mid=(front+back)*.5
+    eave=y+h+.15
+    crest=eave+(.84 if name=="home0" else 1.08)
+    s.solid(left,back,right-left,front-back,y+h,.15,timber,timber,collision=False)
+    s.ceiling(left,back,right-left,front-back,y+h,timber)
+    s.quad(((left,eave,front),(right,eave,front),(right,crest,mid),(left,crest,mid)),
+           roof,((0,1),(1,1),(1,0),(0,0)))
+    s.quad(((right,eave,back),(left,eave,back),(left,crest,mid),(right,crest,mid)),
+           roof,((0,1),(1,1),(1,0),(0,0)))
+    for edge,a,b in ((left,back,front),(right,front,back)):
+        s.quad(((edge,eave,mid),(edge,eave,b),(edge,crest,mid),(edge,eave,a)),clay)
+    # Blue panes, red tile and wood follow the cottage in the Isle backdrop.
+    # Bake the narrow backing, muntins and glints at the same density as OL
+    # paint. One chart per bay keeps their detail out of the lighting pass.
+    pane=("isle window",)
+    if pane not in art.images:
+        im=Image.new("RGBA",(19,17),(72,42,30,255))
+        for i in (2,10):
+            for j in (2,9):
+                im.paste((101,157,170,255),(i,j,i+7,j+6))
+                im.paste((147,197,191,255),(i,j+3,i+7,j+6))
+                im.paste((215,226,188,255),(i+1,j+1,i+2,j+4))
+        art.images[pane]=im
+    for sign in (-1,1):
+        cx=x+sign*w*.32
+        sill=y+1.04
+        s.solid(cx-.594,z,1.188,.08,sill,1.0625,timber,timber,pane,collision=False)
+        s.solid(cx-.71,z,1.42,.22,sill-.12,.12,clay,clay,collision=False)
+        s.ceiling(cx-.71,z,1.42,.22,sill-.12,timber)
+    # The sprite's black opening has no interior on this map. Inset a pair
+    # of closed shutters behind the posts so it reads as a solid frontage.
+    shutters=("isle shutters",)
+    if shutters not in art.images:
+        im=Image.new("RGBA",(25,35),(49,28,23,255))
+        for i in range(6):
+            u=1+i*4
+            im.paste((111+7*(i%3),59+4*(i%3),34,255),(u,1,u+3,34))
+            im.paste((158,90,48,255),(u,1,u+1,34))
+        for u in (1,13):
+            for v in (5,27):
+                im.paste((67,37,26,255),(u,v,u+11,v+3))
+                im.paste((165,100,58,255),(u,v,u+11,v+1))
+                for i in (1,9): im.putpixel((u+i,v+1),(202,152,77,255))
+        for u in (9,14):
+            im.paste((195,128,55,255),(u,17,u+2,20))
+            im.putpixel((u,17),(238,201,125,255))
+        art.images[shutters]=im
+    s.solid(x-.77,z,1.54,.06,y,2.16,timber,timber,shutters,collision=False)
+    for sign in (-1,1):
+        s.solid(x+sign*.84-.07,z,.14,.18,y,2.16,timber,timber,collision=False)
+    s.solid(x-1.11,z,2.22,.67,y+2.16,.16,clay,clay,collision=False)
+    s.ceiling(x-1.11,z,2.22,.67,y+2.16,timber)
+
+
 def add_prop(s, name, key, x, z, y, tw, footprint):
     # Widths are derived from the original sprite in tile units. Furniture,
     # buildings and plants receive their own volume and material-facing side.
@@ -310,6 +403,18 @@ def add_prop(s, name, key, x, z, y, tw, footprint):
         for row in range(3):
             s.billboard("cola_bottles",bottles,x,z-.36-.58*row,y+1.01,drawn_tw,1)
         return
+    if name in ("wooden_chair", "orange_chair", "yellow", "clothes", "rod", "sacs"):
+        # A top-down cell includes both the footprint and the full upright
+        # silhouette. Fit that silhouette below the ceiling at human scale.
+        limits = {"wooden_chair": 1.05, "orange_chair": 1.26, "yellow": 1.05,
+                  "clothes": 2.30, "rod": 2.30, "sacs": 1.38}
+        mounted = name in ("clothes", "rod")
+        if mounted:
+            # These two drawings hang on the side wall of their source cell.
+            # Keep the plane a small distance off the wallpaper at any yaw.
+            x += (1 if name=="clothes" else -1) * (TILE/2-.018)
+        s.billboard(name,key,x,z,y,max(tw,image.height*TILE/limits[name]),2 if mounted else 0)
+        return
     if name in BILLBOARDS:
         s.billboard(name,key,x,z,y,tw)
         return
@@ -317,6 +422,9 @@ def add_prop(s, name, key, x, z, y, tw, footprint):
     wood = art.color((117,83,60))
     dark = art.color((70,65,62))
     if name in ("well", "well2"):
+        if footprint:
+            left, back, w, d = footprint
+            x, z = left+w/2, back+d/2
         stone=image_region(art,face,"well masonry",(12,32,50,47))
         rim=image_region(art,face,"well rim",(16,4,30,10))
         inner=art.color((51,64,65))
@@ -330,49 +438,60 @@ def add_prop(s, name, key, x, z, y, tw, footprint):
             s.side(t,u,y,.9,inner)
             s.quad(((u[0],y+.9,u[1]),(t[0],y+.9,t[1]),(w[0],y+.9,w[1]),(v[0],y+.9,v[1])),rim)
         s.top(x-.88,z-.88,1.76,1.76,y+.07,inner)
+        # Three strips approximate the round masonry without a square ledge
+        # poking out of it or leaving the player inside a non-walkable rim.
+        for dz, w, d in ((0, 2.60, 1.20), (-.92, 1.88, .64), (.92, 1.88, .64)):
+            s.collider(x-w/2,z+dz-d/2,w,d,y,.90)
     elif "bed" in name:
-        w,d=width,2.6
+        w,d=1.76,2.18
         if footprint:
-            left,back,w,d=footprint
-            x,z=left+w/2,back+d
+            left, back, _, depth = footprint
+            x,z=left+.12+w/2,back+(depth+d)/2
         cloth=image_region(art,face,"quilt",(2,4,image.width-3,image.height-12))
         s.solid(x-w/2,z-d,w,d,y,.27,wood,wood)
         s.solid(x-w/2,z-d,w,d,y+.27,.23,cloth,art.color((164,137,122)))
         s.solid(x-w/2-.04,z-d-.07,w+.08,.10,y,.71,wood,wood)
-    elif "table" in name:
-        w,d=min(width,3.25),.90
+    elif name=="bookshelf":
+        # The source is drawn from above. Only the small elevation at the
+        # top of the sprite contains books. Repeat the shelves down the case.
+        shelves = ("bookcase",key)
+        row = art.images[face].crop((6,10,30,45))
+        art.images[shelves] = Image.new("RGBA",(row.width,row.height*2))
+        for i in range(2):
+            art.images[shelves].paste(row,(0,i*row.height))
         if footprint:
-            left,back,w,d=footprint
-            x,z=left+w/2,back+d
+            left, back, w, d = footprint
+            x, z = left+w-.44,back+d/2
+        s.solid(x,z-.62,.39,1.24,y,1.93,wood,wood,shelves,facing="west")
+        s.solid(x-.025,z-.65,.44,1.30,y+1.93,.07,dark,dark,collision=False)
+    elif name in ("tv", "tv2"):
+        panel = image_region(art,face,"tv cabinet",(32,8,95,89))
+        if footprint:
+            left, back, _, _ = footprint
+            x,z = left+.04,back+.04
+        s.solid(x,z,1.49,.48,y,1.75,wood,wood,panel)
+    elif "table" in name:
+        laptop = name=="laptop_table"
+        w,d=(.78,1.58) if laptop else (2.18,.88)
+        if laptop and footprint:
+            left, back, width, depth=footprint
+            x,z=left+width-w/2-.045,back+(depth+d)/2
         s.solid(x-w/2,z-d,w,d,y+.77,.11,wood,wood)
         for a in (-1,1):
             for b in (-1,1):
                 s.solid(x+a*(w/2-.11)-.05,z-d/2+b*(d/2-.10)-.05,.10,.10,y,.77,wood,wood)
-        screen=image_region(art,face,"desktop display",(0,0,image.width,max(1,image.height//2)))
-        s.solid(x-w*.27,z-d+.12,w*.54,.11,y+.88,.55,dark,dark,screen)
+        if laptop:
+            screen=image_region(art,face,"laptop display",(8,41,21,59))
+            s.solid(x+.15,z-d/2-.25,.055,.50,y+.88,.35,dark,dark,screen,facing="west")
+        else:
+            screen=image_region(art,face,"desktop display",(19,14,55,34))
+            s.solid(x-.43,z-.20,.86,.09,y+.88,.50,dark,dark,screen,facing="north")
     elif "chair" in name:
         seat = art.color((186,112,72) if "orange" in name else (138,103,73))
         s.solid(x-.31,z-.54,.62,.56,y,.47,seat,wood)
         s.solid(x-.31,z-.54,.62,.11,y+.47,.46,seat,seat)
     elif name in ("home0","home1"):
-        w = image.width*TILE/tw
-        roof_cut = 105 if name=="home0" else 65
-        d = roof_cut*TILE/tw*1.5
-        h = (image.height-roof_cut)*TILE/tw*.56
-        roof=image_region(art,face,"roof",(7,2,image.width-7,roof_cut))
-        facade=image_region(art,face,"facade",(5,roof_cut,image.width-5,image.height-2))
-        side=image_region(art,face,"side",(9,roof_cut+4,max(15,image.width//4),image.height-9))
-        s.solid(x-w/2,z-d,w,d,y,h,roof,side,facade)
-        eave=art.color((105,73,33))
-        left,right=x-w/2-.10,x+w/2+.10
-        front,back=z+.10,z-d-.10
-        mid=(front+back)*.5
-        crest=y+h+(.48 if name=="home0" else .96)
-        s.solid(left,back,right-left,front-back,y+h,.11,roof,eave,collision=False)
-        s.quad(((left,y+h+.11,front),(left,crest,mid),(right,crest,mid),(right,y+h+.11,front)),roof)
-        s.quad(((right,y+h+.11,back),(right,crest,mid),(left,crest,mid),(left,y+h+.11,back)),roof)
-        for edge in (left,right):
-            s.quad(((edge,y+h+.11,back),(edge,crest,mid),(edge,y+h+.11,front),(edge,y+h+.11,mid)),eave)
+        isle_house(s,name,face,x,z,y,tw,image.size)
     elif name.startswith("fence_"):
         side=name in ("fence_left","fence_right")
         gate=name=="fence_door"
@@ -381,14 +500,12 @@ def add_prop(s, name, key, x, z, y, tw, footprint):
             im=Image.open(art.folder/("fence_door.png" if gate else "fence_front.png")).convert("RGBA")
             art.images[panel]=im.crop(im.getchannel("A").getbbox())
         s.billboard(panel,panel,x,z,y,tw,2 if side else 1)
-    elif name in ("door","door1","door1_back","door2","door2_back","doorframe_front","open_door","hatch"):
-        # Walkable frame; the aperture itself is owned by the portal geometry.
-        if name=="hatch":
-            s.top(x-.52,z-.52,1.04,1.04,y+.017,face)
-        else:
-            for dx in (-.68,.59):
-                s.solid(x+dx,z-.08,.09,.16,y,2.27,wood,wood,collision=False)
-            s.solid(x-.68,z-.08,1.36,.16,y+2.27,.09,wood,wood,collision=False)
+    elif name=="hatch":
+        s.top(x-.52,z-.52,1.04,1.04,y+.017,face)
+    elif name=="open_door":
+        s.solid(x,z,.08,1.27,y,DOOR_HEIGHT,dark,wood)
+    elif name=="doorframe_front":
+        s.casing(x,z,y,FLAT_DOOR_WIDTH,DOOR_HEIGHT)
     elif name.startswith("separator_") or name=="slime_idle":
         return
     else:
@@ -408,6 +525,7 @@ def furniture_footprints(room):
     cells={(i%w,i//w) for i,c in enumerate(room["logic"])
            if c[0]==2 and room["floor"][i]!=EMPTY and room["wall"][i]==EMPTY}
     footprints={}
+    occupied=set()
     while cells:
         start=cells.pop(); group={start}; queue=[start]
         while queue:
@@ -417,6 +535,7 @@ def furniture_footprints(room):
                     cells.remove(other);group.add(other);queue.append(other)
         anchors=sorted(p for p in group if room["prop"][p[1]*w+p[0]]!=EMPTY)
         if not anchors: continue
+        occupied.update(group)
         owned=defaultdict(list)
         for x,z in group:
             key=min(anchors,key=lambda p:(p[0]-x)**2+(p[1]-z)**2)
@@ -426,7 +545,7 @@ def furniture_footprints(room):
             # Only use exact rectangular occupied footprints.
             box=min(xs),min(zs),max(xs)-min(xs)+1,max(zs)-min(zs)+1
             if box[2]*box[3]==len(tiles): footprints[key]=box
-    return footprints
+    return footprints,occupied
 
 
 def white_drawings(scene,room,world_pos,base,tw,th):
@@ -447,6 +566,59 @@ def white_drawings(scene,room,world_pos,base,tw,th):
         a,b=world_pos(x0+w*.5,z0+h)
         scene.billboard(name,name,a,b,base,tw)
     return covered
+
+
+def dream_landing(s, mouths, far_edge):
+    """Frame the imported hatch positions without crossing a portal plane."""
+    s.room="dream landing"
+    art=s.art
+    stone=art.color((96,83,125))
+    band=art.color((58,48,78))
+    brass=art.color((212,166,113))
+    # The room and landing occupy separate islands of the same TLW. Close
+    # the sightline into the back of the room with the original city windows.
+    sheet=Image.open(art.folder/"tiles/balcony_tileset_30x16.png").convert("RGBA")
+    city=("balcony city",)
+    art.images[city]=sheet.crop((250,64,315,117))
+    left,right,edge=far_edge
+    pitch=(right-left)/4
+    s.solid(left,edge-.34,right-left,.34,0,.54,stone,band)
+    for i in range(4):
+        s.solid(left+i*pitch,edge-.28,pitch,.22,.54,2.86,stone,stone,city,facing="north")
+    s.solid(left-.08,edge-.38,right-left+.16,.42,3.40,.16,brass,band)
+    s.ceiling(left-.08,edge-.38,right-left+.16,.42,3.40,band)
+
+    # Neighbouring apertures share a pier. The two lateral slabs sit on
+    # the landing and support one continuous lintel under the capstone.
+    rows=defaultdict(list)
+    for x,y,z,w,h in mouths:
+        rows[round(z,4),y-h/2,h].append((x-w/2,x+w/2))
+    for (z,y,h),spans in rows.items():
+        spans.sort()
+        lo,hi=spans[0][0]-.43,spans[-1][1]+.43
+        cursor=lo
+        for a,b in spans+[(hi,hi)]:
+            assert a>cursor
+            s.solid(cursor,z-.18,a-cursor,.36,y,h,stone,stone)
+            cursor=b
+        # One inlaid band per opening, baked into the lintel to avoid
+        # coplanar overlays and extra lightmap targets around the trim.
+        band_width=round((hi-lo)*PIXELS_PER_METRE)
+        inlay=("inlay",tuple(spans))
+        strip=Image.new("RGBA",(band_width,5),(75,63,95,255))
+        for a,b in spans:
+            center=round(((a+b)*.5-lo)*PIXELS_PER_METRE)
+            strip.paste((193,148,92,255),(center-8,2,center+9,3))
+            strip.paste((247,210,141,255),(center-1,1,center+2,4))
+        art.images[inlay]=strip
+        s.solid(lo,z-.18,hi-lo,.36,y+h,.34,stone,stone,inlay)
+        s.solid(lo-.12,z-.28,hi-lo+.24,.56,y+h+.34,.12,brass,brass)
+        s.solid(lo-.16,z-.30,hi-lo+.32,.6,y+h+.46,.16,band,band)
+        # solid() omits the bottom for ground-supported blocks. Exposed
+        # overhangs need their soffits to close the view from below.
+        s.ceiling(lo,z-.18,hi-lo,.36,y+h,stone)
+        s.ceiling(lo-.12,z-.28,hi-lo+.24,.56,y+h+.34,brass)
+        s.ceiling(lo-.16,z-.30,hi-lo+.32,.6,y+h+.46,band)
 
 
 def build(folder, destination, sprite_images):
@@ -475,7 +647,8 @@ def build(folder, destination, sprite_images):
         floor_tiles, open_tiles = set(),set()
         walls = {}
         props=[]
-        footprints=furniture_footprints(r)
+        doors={}
+        footprints,furniture_cells=furniture_footprints(r)
         for z in range(height):
             for x in range(width):
                 key = art.tile(r,"floor",x,z)
@@ -514,16 +687,27 @@ def build(folder, destination, sprite_images):
                         if shape:
                             fx,fz=world_pos(*shape[:2])
                             shape=(fx,fz,shape[2]*TILE,shape[3]*TILE)
-                        props.append((name,key,a,b,shape))
+                        props.append((name,key,a,b,shape,x))
                 obj=angle%256-100
-                if obj>=0:
-                    apertures[(r["name"],obj)] = (r,x,z)
+                mount = DOORS.get((area,s.room,obj))
+                if mount:
+                    shift,normal,span = mount
+                    a,b=world_pos(x+.5,z+.5+shift)
+                    # A wall face exactly on a mesh-batch boundary must always
+                    # hash to the same slot for previously painted surfaces.
+                    b=round(b,4)
+                    doors[x]=(b,span)
+                    apertures[s.room,obj]=((a,base+DOOR_HEIGHT/2,b),(0,normal))
         if area=="isle":
             # This source paints the whole island as one oversized floor sprite. Its
             # silhouette, not the one cell that anchors the sprite, defines the land.
             floor_tiles = {(x,z) for z in range(height) for x in range(width)
                 if floor_image.getpixel((int((x+.5)*tw),int((z+.5)*th)))[3] >= 128}
             open_tiles = floor_tiles - walls.keys()
+        if area=="hub" and s.room=="hub0":
+            last=max(z for x,z in floor_tiles)
+            row=[x for x,z in floor_tiles if z==last]
+            landing_edge=(world_pos(min(row),last)[0],world_pos(max(row)+1,last)[0],world_pos(0,last+1)[1])
         # Origin black/transparent areas are empty space; only backed, playable cells become ground.
         backing = {"again":(225,222,219),"hub":(91,80,107),"yn":(250,250,249),
                    "ultimatetest1":(90,74,62),"isle":(147,109,60)}[area]
@@ -570,6 +754,10 @@ def build(folder, destination, sprite_images):
                     s.lights.append(lamps[len(lamps)//2] if r["name"]!="ivosroom" else lamps[0])
         # Collision-only footprint cells under the bed and desks do not hide the
         # wallpaper behind those objects. Only another architectural cell hides it.
+        # Remove the editor's coarse footprint under each fitted 3D object.
+        # A square block under the well or desk protrudes into the walkable floor.
+        if area=="again" or (indoor and area=="ultimatetest1"):
+            for cell in furniture_cells: walls.pop(cell,None)
         structural={cell for cell,artwork in walls.items() if not indoor or artwork or cell not in floor_tiles}
         wall_groups=defaultdict(set)
         for (x,z), wall in walls.items():
@@ -617,24 +805,46 @@ def build(folder, destination, sprite_images):
             for x,z,w,d in rectangles(tiles):
                 a,b=world_pos(x,z)
                 s.collider(a,b,w*TILE,d*TILE,base,h)
-        for name,key,x,z,shape in props:
-            add_prop(s,name,key,x,z,base,tw,shape)
-
-    def entrance(room, obj, offset=(0,0), normal=(0,1)):
-        r,x,z=apertures[(room,obj)]
-        # Place the aperture on the walkable side of the source door tile.
-        return ((r["x"]+x+.5-sx)*TILE+offset[0],
-            (r["level"]-first["level"])*5+1.12,(r["z"]+z+.5-sz)*TILE+offset[1]),normal
+        # The original tiles are split across the wall and prop layers. Use
+        # the authored link endpoint for both the trim and the portal surface.
+        frames = [(x,z) for name,_,x,z,_,_ in props if name=="doorframe_front"]
+        for name,key,x,z,shape,column in props:
+            if name.startswith("door") and column in doors:
+                center,width=doors[column]
+                s.casing(x,center,base,width,DOOR_HEIGHT,trim=name=="doorframe_front")
+            else:
+                if name=="open_door" and frames:
+                    hinge = min(frames,key=lambda p:math.hypot(p[0]-x,p[1]-z))
+                    x,z = hinge[0]+FLAT_DOOR_WIDTH/2,hinge[1]+.07
+                add_prop(s,name,key,x,z,base,tw,shape)
     if area=="ultimatetest1":
         for a,b,room in [(1,2,"toilet"),(3,4,"bathroom")]:
-            pa,na=entrance("corridor2",a,(0,.12),(0,1))
-            pb,nb=entrance(room,b,(0,-.62),(0,-1))
-            s.portal(pa,na,pb,nb,1.32)
+            pa,na=apertures["corridor2",a]
+            pb,nb=apertures[room,b]
+            s.portal(pa,na,pb,nb,FLAT_DOOR_WIDTH,cuts=(.55,.55))
     if area=="hub":
-        pa,na=entrance("room",0,(0,1.50))
+        pa,na=apertures["room",0]
         r=next(r for r in rooms if r["name"]=="hub0")
         pb=((r["x"]+6.5-sx)*TILE,1.12,(r["z"]+6.5-sz)*TILE)
-        s.portal(pa,na,pb,(0,1),1.35)
+        s.portal(pa,na,pb,(0,1),1.35,cuts=(.55,0))
+        landing_mouths=[(*pb,1.35,DOOR_HEIGHT)]
+    # Cross-map hatches have no door sprite in the 2D source. Keep their
+    # trim together after the imported batches so old paint keeps its mesh IDs.
+    records = [row.split() for row in (OUTPUT/"areas.olscene").read_text().splitlines() if row.strip()]
+    session = next(row[1] for row in records if row[0]=="area" and row[2]==area)
+    s.room = "hatch trim"
+    for row in records:
+        if row[0]!="link": continue
+        for end in (1,7):
+            if row[end]!=session: continue
+            x,y,z,nx,nz = map(float,row[end+1:end+6])
+            w,h = map(float,row[13:15])
+            if area=="hub":
+                landing_mouths.append((x,y,z,w,h))
+            elif nx==0 and abs(nz)==1:
+                s.casing(x,z,y-h/2,w,h)
+    if area=="hub":
+        dream_landing(s,landing_mouths,landing_edge)
     for r in rooms:
         looping = folder/"looping"
         entries = looping.read_text(encoding="utf8").splitlines()[1:] if looping.exists() else []

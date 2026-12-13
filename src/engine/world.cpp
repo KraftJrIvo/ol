@@ -51,6 +51,7 @@ u32 world_add_dimension(World* world, const char* name, float chunk_size_m, floa
     dim->fixed_lighting_radius_chunks = 0;
     dim->center_entry_lighting = false;
     dim->mesh_topology_revision = 1;
+    dim->mesh_bounds_revision = 1;
 
     copy_name(dim->name, sizeof(dim->name), name);
     dim->chunk_size_m = chunk_size_m;
@@ -130,9 +131,17 @@ u32 dimension_add_mesh(Dimension* dim, MeshInstance mesh) {
     Chunk* chunk = arena_get(&dim->chunks, chunk_id);
     if (!chunk) return invalid_id;
     const u32 id = arena_acquire(&dim->meshes, mesh);
+    // A loose prop can arrive in a room whose authored geometry is fixed.
+    if (mesh.dynamic) dim->portal_meshes_immutable = false;
+    // Bound every mesh sphere from the chunk centre, including overhangs.
+    // Removing a mesh can only make this bound more conservative.
+    const float half = dim->chunk_size_m * 0.5f;
+    const float offset = Vector3Length(mesh.origin.local - Vector3{half, half, half});
+    chunk->mesh_bounds_radius = std::max(chunk->mesh_bounds_radius, offset + std::max(0.01f, mesh.bounds_radius));
     chunk->meshes.push_back(id);
     ++chunk->mesh_count;
-    ++dim->mesh_topology_revision;
+    if (dim->mesh_bounds_revision == dim->mesh_topology_revision) ++dim->mesh_bounds_revision;
+    chunk->mesh_revision = ++dim->mesh_topology_revision;
     return id;
 }
 
@@ -245,12 +254,16 @@ bool dimension_remove_mesh(Dimension* dim, u32 mesh_id) {
             }
         }
     }
-    if (chunk) chunk->meshes.resize(chunk->mesh_count);
+    if (chunk) {
+        chunk->meshes.resize(chunk->mesh_count);
+        chunk->mesh_revision = dim->mesh_topology_revision + 1;
+    }
     if (chunk && chunk->mesh_count == 0 && chunk->sprite_count == 0) {
         dim->chunk_lookup.erase(chunk->coord);
         arena_remove(&dim->chunks, chunk_id);
     }
     arena_remove(&dim->meshes, mesh_id);
+    if (dim->mesh_bounds_revision == dim->mesh_topology_revision) ++dim->mesh_bounds_revision;
     ++dim->mesh_topology_revision;
     return true;
 }

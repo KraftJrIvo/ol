@@ -115,6 +115,9 @@ void portal_button(DemoApp* app) {
           "real Hub-side click turns the receiving PortCube dial");
     app->frame_input.mouse_left_down=false;
     step(app,1);
+    app->actions.use = true;
+    step(app, 2);
+    check(state.cube_code == 2 && !app->actions.use, "tap between ticks reaches the dial once");
     state.cube_code=0;
     source->portals[gate_id].enabled=false;
 }
@@ -374,6 +377,56 @@ void legacy(DemoApp* app) {
     check(current(app)->painted_pixels.size() == 1 && current(app)->painted_pixels.front().color.r == 8,
           "legacy paint dimension");
 }
+void display_motion(DemoApp* app) {
+    auto* player = local(app);
+    const auto actual = feet(app);
+    app->previous_feet = worldpos_offset(actual, {-.18f, 0, 0}, 16);
+    app->fixed_accum = 1.f / 120;
+    app->previous_eye_height = demo_camera_eye_height(app, player) - .04f;
+    const auto view = demo_player_view(app, current(app), player);
+    check(std::fabs(world_delta_meters(actual, view.anchor, 16).x - .09f) < .0001f &&
+              std::fabs(view.eye_height - demo_camera_eye_height(app, player) + .02f) < .0001f,
+          "display samples the half-step across a chunk boundary");
+    check(demo_travel_to(app, app->dimension_id, {0, .02f, 2}, 0, 0) &&
+              !id_valid(app->previous_feet.dimension), "same-room teleport clears interpolation");
+    app->fixed_accum = 0;
+}
+void full_profile(DemoApp* app) {
+    app->profile.session_count = max_saved_sessions;
+    auto& oldest = app->profile.sessions.back();
+    oldest.valid = true;
+    std::snprintf(oldest.name, sizeof(oldest.name), "keep-me");
+    oldest.painted_pixels.resize(1);
+    std::snprintf(app->session_name, sizeof(app->session_name), "new-name");
+    check(!demo_prepare_host_session(app) && std::strcmp(oldest.name, "keep-me") == 0 &&
+              oldest.painted_pixels.size() == 1, "a full list preserves the oldest save");
+}
+
+void walk_school_doors(DemoApp* app) {
+    // A mapped center with floor support can still be inaccessible if the
+    // approach intersects a planter or a wall was cut only on the visible side.
+    for (int area : {0, 1}) {
+        const u32 id = app->school_dimensions[area];
+        const auto* room = world_get_dimension(&app->world, id);
+        for (const auto& gate : room->portals) {
+            const Matrix& basis = gate.source.basis;
+            const Vector3 axis = safe_norm({basis.m8, basis.m9, basis.m10});
+            Vector3 approach = meters(gate.source.center) + axis * .75f;
+            approach.y += .02f - basis.m5;
+            check(demo_travel_to(app, id, approach, std::atan2(-axis.x, axis.z), 0), "School approach");
+            app->input = {};
+            app->input.move = {0, 1};
+            step(app, 20);
+            app->input = {};
+            step(app, 6);
+            const auto landing = gate.destination.center;
+            check(app->dimension_id == landing.dimension && local(app)->on_ground &&
+                      Vector3Distance(meters(feet(app)), meters(landing)) < 3.f,
+                  std::string(room->name) + " walk through to the destination floor");
+        }
+    }
+}
+
 void choose_worlds(DemoApp* app) {
     const auto previous = feet(app);
     demo_select_world(app, "hub");
@@ -400,6 +453,7 @@ void choose_worlds(DemoApp* app) {
     for (u32 i=0; i<app->world.dimensions.count; ++i)
         for (const auto& gate : app->world.dimensions.data[i].portals)
             check(gate.destination.center.dimension >= 10, "School only has its own connections");
+    walk_school_doors(app);
     check(demo_travel_to(app, app->school_dimensions[2], {.875f, .01f, -.5f}, .1f, .2f), "travel inside School");
     demo_record_world_state(app);
     demo_save_profile(app);
@@ -443,6 +497,7 @@ int run_linked_world_tests() {
         demo_generate_world(app.get());
         check(app->linked_worlds && current(app.get())->portals.size() == 9, "nine hub gates");
         const auto portals = current(app.get())->portals;
+        display_motion(app.get());
         portal_paint(app.get(),portals.front());
         for (const auto& gate : portals) {
             try {
@@ -464,6 +519,7 @@ int run_linked_world_tests() {
         hills_paint_layout(app.get());
         legacy(app.get());
         choose_worlds(app.get());
+        full_profile(app.get());
         if (!result)
             std::puts("All linked world traversal and session checks passed");
     } catch (const std::exception& e) {

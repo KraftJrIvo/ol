@@ -82,6 +82,8 @@ struct MeshInstance {
     u32 vertex_shader_id = invalid_id;
     MaterialStack materials{};
     float bounds_radius = 1.0f;
+    // Moving non-emissive geometry shares the dynamic shadow BVH with actors.
+    bool dynamic = false;
     bool ray_only = false;
     bool lit = true;
     bool draw_edges = true;
@@ -121,6 +123,8 @@ struct PaintedPixel {
 struct Chunk {
     ChunkCoord coord{};
     u32 mesh_count = 0;
+    u64 mesh_revision = 0;
+    float mesh_bounds_radius = 0.0f;
     std::vector<u32> meshes;
     u32 sprite_count = 0;
     std::vector<u32> sprites;
@@ -209,7 +213,7 @@ struct Dimension {
     // draw distance and lighting falloff are still measured from the viewer.
     float fixed_lighting_radius_chunks = 0;
     // Authored entrances spanning the origin can share one probe grid across
-    // the central two chunks per axis. Outlying rooms keep moving coverage.
+    // the central three chunks per axis. Outlying rooms keep moving coverage.
     bool center_entry_lighting = false;
     float ambient = 0.32f;
     float diffuse_fill = 0; // Additional authored diffuse irradiance in linear units.
@@ -236,6 +240,8 @@ struct Dimension {
     std::vector<u32> large_triangles{};
     u64 paint_revision = 1;
     u64 mesh_topology_revision = 1;
+    // In-place topology edits invalidate the bounds computed on insertion.
+    u64 mesh_bounds_revision = 1;
     PhysicsWorld physics{};
 };
 

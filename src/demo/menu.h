@@ -6,7 +6,7 @@ namespace ol {
 
 constexpr u32 max_saved_sessions = 24;
 constexpr u32 max_visible_session_rows = 5;
-constexpr u32 max_visible_world_rows = 4;
+constexpr u32 max_visible_world_rows = 10;
 constexpr int pause_render_radius_min = 2;
 constexpr int pause_render_radius_max = 64;
 constexpr int pause_lighting_radius_min = 1;
@@ -75,6 +75,8 @@ struct MenuScreen {
     int deleting_session_index = -1;
     float delete_progress = 0.0f;
     int world_scroll = 0;
+    Texture2D backdrop{};
+    bool steam_available = false;
 };
 
 struct PauseScreen {
@@ -98,6 +100,7 @@ struct PauseHit {
     u32 control = pause_control_none;
 };
 
+Texture2D demo_load_menu_backdrop();
 void demo_draw_menu_contents(const MenuScreen& menu);
 void demo_draw_menu_screen(const MenuScreen& menu);
 MenuHit demo_menu_hit_test(bool color_picker_open, bool sessions_open, bool worlds_open, int session_scroll, u32 session_count, u32 world_count, Vector2 mouse);

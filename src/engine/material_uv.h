@@ -47,6 +47,15 @@ constexpr int grid_period_meters = 4;
 inline Vector3 developer_grid_phase(WorldPos origin, float chunk_size_m) {
     // Reduce the chunk component first so adding a sub-texel local offset
     // keeps its precision, even where a world-space float has metre-sized steps.
+    // For whole-period chunks only the local coordinate contributes. Reduce it
+    // directly instead of performing seven double-precision remainders per mesh.
+    const float periods = chunk_size_m / grid_period_meters;
+    if (periods == std::trunc(periods)) {
+        auto phase = [](float local) {
+            return local - std::trunc(local / grid_period_meters) * grid_period_meters;
+        };
+        return {phase(origin.local.x), phase(origin.local.y), phase(origin.local.z)};
+    }
     const double chunk_remainder = std::fmod(static_cast<double>(chunk_size_m), grid_period_meters);
     auto phase = [chunk_remainder](i32 chunk, float local) {
         const double chunk_phase = std::fmod(chunk * chunk_remainder, grid_period_meters);

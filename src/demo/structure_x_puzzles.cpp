@@ -255,9 +255,10 @@ u32 symbol_mesh(DemoApp* app, Dimension* dim, int i, int uid, Vector3 center, fl
     const float d = base >= 0 && base < 5 ? diameters[base] : .90f;
     Vector3 extent{width * d * size.w, step * d * size.h, step * d};
     const int shape = base == 4 ? 2 : base < 2 ? 1 : 0;
+    // Use the same unlit material as the grid and rule swatches. The pieces
+    // are only a couple of world texels wide, so a lightmap per facet both
+    // obscures the identifying colour and creates hundreds of tiny targets.
     const auto id = add_board_mesh(app, dim, i, shape, center, extent, symbol_color(uid), 857);
-    if (auto* m = arena_get(&dim->meshes, id))
-        m->lit = true;
     if (base == 4 && size.w > size.h)
         if (auto* m = arena_get(&dim->meshes, id)) {
             Matrix pose = board_pose(i);
@@ -452,7 +453,7 @@ void add_grid_ticks(DemoApp* app, Dimension* dim, int board, const GridLayout& l
         m.se3.m12 = m.se3.m13 = m.se3.m14 = 0;
         m.lit = false;
         m.draw_edges = false;
-        m.color = WHITE;
+        m.color = {184, 201, 222, 255};
         m.bounds_radius = Vector3Length({l.x.back(), b.step * b.height, b.step * b.depth}) + .02f;
         dimension_add_mesh(dim, m);
         batch = {};
@@ -471,7 +472,7 @@ void add_grid_ticks(DemoApp* app, Dimension* dim, int board, const GridLayout& l
         add(2, 1, 0);
         add(0, 3, 2);
     };
-    const float arm = b.step * .155f, half = b.step * .009f;
+    const float arm = b.step * .155f, half = b.step * .024f;
     const int depth = b.depth > 1 ? b.depth : 0;
     for (int z = 0; z <= depth; ++z)
         for (int y = 0; y <= b.height; ++y)
@@ -558,10 +559,8 @@ void structure_x_puzzles_update(DemoApp* app, Dimension* dim, const InteractionR
         s.puzzle_rule = 0;
     s.puzzle_cursor = target.cell;
     auto moves = structure_x_puzzle_moves(s, i, s.puzzle_cursor);
-    const bool new_frame = app->input_frame != s.puzzle_input_frame;
-    const float wheel = new_frame && IsWindowReady() ? GetMouseWheelMove() : 0;
-    s.puzzle_input_frame = app->input_frame;
-    if (wheel && IsKeyDown(KEY_LEFT_SHIFT))
+    const float wheel = app->actions.wheel;
+    if (wheel && app->actions.wheel_shift)
         board_action(app, i, wheel > 0 ? "redo" : "undo");
     else if (!moves.empty()) {
         const int n = int(moves.size());

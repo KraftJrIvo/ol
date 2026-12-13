@@ -1,9 +1,9 @@
-# area  session-name  baked-map  spawn (x y z)  yaw(rad)  sky RGB  horizon RGB
-area school-flat207 ultimatetest1 0 .04 0  2.55    210 198 183  244 234 218
-area school-hub hub               0 .04 0  -.35    149 141 171  205 188 210
-area school-well again            0 .04 0  0       219 215 211  246 241 235
-area school-white yn              0 .04 0  .25     225 225 225  249 249 249
-area school-isle isle          -3.6 .04 5  -.16    144 194 212  239 222 185
+# area  session-name  baked-map  spawn (x y z)  yaw(rad)  sky RGB  horizon RGB  diffuse fill  title
+area school-flat207 ultimatetest1 0 .04 0  2.55    210 198 183  244 234 218  .065  Flat 207
+area school-hub hub               0 .04 0  -.35    149 141 171  205 188 210  .045  Dream Hub
+area school-well again            0 .04 0  0       219 215 211  246 241 235  0     The Well
+area school-white yn              0 .04 0  .25     225 225 225  249 249 249  0     White Room
+area school-isle isle          -3.6 .04 5  -.16    144 194 212  239 222 185  0     Isle
 
 # Ceiling panels and courtyard daylight. Intensity is linear RGB, range in metres.
 fixture 6.5 5.9 5 11
@@ -12,9 +12,10 @@ ambient 0.50
 light school-isle -4 16 14  542 495 405 72
 
 # The Dream Hub hatch scripts lead to the apartment and its garden.
-# Both sides declare their center and outward normal, followed by width and height.
-link school-hub -8.0 1.12 -27.2  0 1  school-flat207 0 1.12 -1.6      0 1  1.32 2.24
-link school-hub -6.4 1.12 -30.4  0 1  school-flat207 -22.4 1.12 -24  0 1  1.32 2.24
+# Both sides declare their center and outward normal, followed by width, height
+# and optional wall recess depths. Flat 207's return opens beside the TV.
+link school-hub -8.0 1.12 -27.2  0 1  school-flat207 -3.2 1.12 -4    0 1  1.32 2.24  0 .55
+link school-hub -6.4 1.12 -30.4  0 1  school-flat207 -17.6 1.12 -23.7 0 -1  1.32 2.24
 
 # Stable artwork IDs used by saved sprite edits.
 sprite 400 mushroom

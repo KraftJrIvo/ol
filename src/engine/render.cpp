@@ -50,7 +50,8 @@
 
 namespace ol {
 
-static void shutdown_radiance_background(DimensionRenderResources* renderer);
+static void shutdown_radiance_background(DimensionRenderResources* renderer, RenderState* retire);
+static u64 dimension_texture_bytes(Texture2D texture);
 static void shutdown_water_rendering(RenderState* renderer);
 static void shutdown_portal_rendering(RenderState* renderer);
 static void init_mesh_instancing(RenderState* renderer);
@@ -68,12 +69,15 @@ static Texture2D make_white_texture() {
     return tex;
 }
 
-static Texture2D load_texture_from_memory(const char* file_type, const unsigned char* data, unsigned long long data_len, bool* out_ready) {
+static Texture2D load_texture_from_memory(const char* file_type, const unsigned char* data, unsigned long long data_len, bool* out_ready, std::vector<Color>& pixels) {
     Texture2D texture{};
     if (out_ready) *out_ready = false;
     Image image = LoadImageFromMemory(file_type, data, static_cast<int>(data_len));
     if (!IsImageValid(image)) return texture;
 
+    ImageFormat(&image, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    const auto* rgba = static_cast<const Color*>(image.data);
+    pixels.assign(rgba, rgba + image.width * image.height);
     texture = LoadTextureFromImage(image);
     UnloadImage(image);
     if (IsTextureValid(texture)) {
@@ -126,10 +130,11 @@ static void expand_light_includes(std::string& source) {
 }
 
 static Shader load_embedded_fragment_shader(const unsigned char* data, unsigned long long length, bool* out_ready,
-                                           const unsigned char* vertex = nullptr, bool portals = false) {
+                                           const unsigned char* vertex = nullptr, bool portals = false, bool native_view = false) {
     if (out_ready) *out_ready = false;
     if (!data || length == 0) return {};
     std::string source(reinterpret_cast<const char*>(data), static_cast<size_t>(length));
+    if (native_view) source.insert(source.find('\n') + 1, "#define NATIVE_VIEW\n");
     constexpr char content_include[] = "#include \"content_texture.glsl\"";
     const size_t content = source.find(content_include);
     if (content != std::string::npos) source.replace(content, sizeof(content_include) - 1,
@@ -165,21 +170,6 @@ static Shader load_embedded_fragment_shader(const unsigned char* data, unsigned 
     return shader;
 }
 
-static std::vector<u8> texture_alpha_mask(Texture2D texture) {
-    std::vector<u8> result{};
-    if (!IsTextureValid(texture)) return result;
-    Image image = LoadImageFromTexture(texture);
-    if (!IsImageValid(image)) return result;
-    result.resize(static_cast<size_t>(image.width) * static_cast<size_t>(image.height), 255);
-    Color* colors = LoadImageColors(image);
-    if (colors) {
-        for (size_t i = 0; i < result.size(); ++i) result[i] = colors[i].a;
-        UnloadImageColors(colors);
-    }
-    UnloadImage(image);
-    return result;
-}
-
 static void set_pixel_mipmap_filter(Texture2D texture) {
     if (!IsTextureValid(texture)) return;
     glBindTexture(GL_TEXTURE_2D, texture.id);
@@ -205,13 +195,17 @@ static Image make_grid_or_grass_image(u32 texture_id) {
                 const u8 value = major ? 174 : (minor ? 191 : 201);
                 color = {value, value, value, 255};
             } else if (texture_id == render_texture_grass) {
-                u32 hash = static_cast<u32>(x + size * y) * 2654435761u;
-                hash ^= hash >> 15;
-                const float phase = 2 * PI / size;
-                const float patches = 5.f * std::sin(phase * (2*x + y)) +
-                                      3.f * std::cos(phase * (x - 3*y));
-                const auto value = static_cast<u8>(208.f + patches + (hash & 15u));
-                color = {static_cast<u8>(value - 16), value, static_cast<u8>(value - 27), 255};
+                // Small clumps of neighbouring blades share a shade. Wrap
+                // all samples so the four-metre tile has no visible border.
+                auto noise = [size](int x, int y) {
+                    u32 h = static_cast<u32>((x + size) % size + ((y + size) % size) * size);
+                    h = (h ^ (h >> 8)) * 0x7feb352du;
+                    h = (h ^ (h >> 15)) * 0x846ca68bu;
+                    return static_cast<int>(h >> 27) - 16;
+                };
+                const int leaves = noise(x, y) + noise(x, y + 1) / 2 + noise(x + 1, y) / 3;
+                const int value = 218 + leaves;
+                color = {static_cast<u8>(value - 6), static_cast<u8>(value), static_cast<u8>(199 + leaves / 2), 255};
             }
             ImageDrawPixel(&image, x, y, color);
         }
@@ -616,6 +610,20 @@ static void unload_edge_filter_buffers(RenderState* renderer) {
 }
 
 void renderer_init(RenderState* renderer) {
+#if defined(_WIN32)
+    // NVIDIA 610.88 intermittently aborted on the GL worker during our
+    // crossing test. The same run passed with synchronous driver
+    // diagnostics. Restrict this workaround to the affected driver.
+    const auto* version = reinterpret_cast<const char*>(glGetString(GL_VERSION));
+    if (version && std::strstr(version, "NVIDIA 610.88")) {
+        glEnable(GL_DEBUG_OUTPUT);
+        glEnable(GL_DEBUG_OUTPUT_SYNCHRONOUS);
+        glDebugMessageCallback([](GLenum, GLenum, GLuint id, GLenum level, GLsizei, const GLchar* text, const void*) {
+            if (level == GL_DEBUG_SEVERITY_HIGH || level == GL_DEBUG_SEVERITY_MEDIUM)
+                TraceLog(LOG_WARNING, "OpenGL %u %s", id, text);
+        }, nullptr);
+    }
+#endif
     renderer->last_view_dimension=invalid_id;
     renderer->last_view_had_portals=false;
     renderer->warming_destination_surfaces=false;
@@ -653,10 +661,8 @@ void renderer_init(RenderState* renderer) {
     renderer->roof_texture = make_world_texture(render_texture_roof);
     renderer->world_textures_ready = IsTextureValid(renderer->grid_texture) && IsTextureValid(renderer->grass_texture) &&
         IsTextureValid(renderer->stone_texture) && IsTextureValid(renderer->roof_texture);
-    renderer->life_texture = load_texture_from_memory(".png", res_life_png, res_life_png_len, &renderer->life_ready);
-    renderer->cross_texture = load_texture_from_memory(".png", res_cross_png, res_cross_png_len, &renderer->cross_ready);
-    renderer->life_alpha = texture_alpha_mask(renderer->life_texture);
-    renderer->cross_alpha = texture_alpha_mask(renderer->cross_texture);
+    renderer->life_texture = load_texture_from_memory(".png", res_life_png, res_life_png_len, &renderer->life_ready, renderer->life_pixels);
+    renderer->cross_texture = load_texture_from_memory(".png", res_cross_png, res_cross_png_len, &renderer->cross_ready, renderer->cross_pixels);
     renderer->sky_shader = load_embedded_fragment_shader(res_world_sky_frag, res_world_sky_frag_len, nullptr);
     renderer->sprite_alpha_shader = load_sprite_alpha_shader(&renderer->sprite_alpha_shader_ready);
     renderer->radiance_cascade_shader = load_embedded_fragment_shader(
@@ -686,8 +692,32 @@ void renderer_init(RenderState* renderer) {
     }
 }
 
-static void release_dimension_resources(DimensionRenderResources* renderer) {
-    shutdown_radiance_background(renderer);
+// Deleting hundreds of small framebuffers in a single crossing can stall
+// the driver for over 90 ms. Keep ownership on the render thread and count
+// pending deletions against the same budget as inactive rooms.
+static void retire_lightmap(RenderState* retire, RenderTexture2D& target) {
+    if (!target.id) return;
+    if (!retire || retire->retired_lightmaps.size() >= max_retired_lightmaps) {
+        unload_color_render_texture(&target);
+        return;
+    }
+    retire->retired_lightmap_bytes += dimension_texture_bytes(target.texture);
+    retire->retired_lightmaps.push_back(target);
+    target = {};
+}
+
+static void drain_retired_lightmaps(RenderState* renderer, size_t count, u64 available) {
+    auto& pending = renderer->retired_lightmaps;
+    while (!pending.empty() && (count || renderer->retired_lightmap_bytes > available)) {
+        renderer->retired_lightmap_bytes -= dimension_texture_bytes(pending.back().texture);
+        unload_color_render_texture(&pending.back());
+        pending.pop_back();
+        if (count) --count;
+    }
+}
+
+static void release_dimension_resources(DimensionRenderResources* renderer, RenderState* retire = nullptr) {
+    shutdown_radiance_background(renderer, retire);
     for (SpritePaintTextureCache& cache : renderer->sprite_paint_textures) {
         if (IsTextureValid(cache.texture)) UnloadTexture(cache.texture);
     }
@@ -695,9 +725,9 @@ static void release_dimension_resources(DimensionRenderResources* renderer) {
         if (IsTextureValid(cache.texture)) UnloadTexture(cache.texture);
     }
     for (MeshLightingSurfaceCache& cache : renderer->lighting_surfaces) {
-        unload_color_render_texture(&cache.texture);
-        unload_color_render_texture(&cache.shadow_mask_texture);
-        unload_color_render_texture(&cache.history_texture);
+        retire_lightmap(retire, cache.texture);
+        retire_lightmap(retire, cache.shadow_mask_texture);
+        retire_lightmap(retire, cache.history_texture);
     }
     for (RenderTexture2D& target : renderer->radiance_cascade_targets) {
         unload_color_render_texture(&target);
@@ -716,6 +746,7 @@ static void release_dimension_resources(DimensionRenderResources* renderer) {
 }
 
 static void clear_dimension_resources(RenderState* renderer) {
+    drain_retired_lightmaps(renderer, renderer->retired_lightmaps.size(), 0);
     release_dimension_resources(renderer);
     for (auto& entry : renderer->inactive_dimensions) release_dimension_resources(&entry.resources);
     renderer->inactive_dimensions.clear();
@@ -757,8 +788,8 @@ void renderer_shutdown(RenderState* renderer) {
         UnloadRenderTexture(renderer->pathtrace_comparison_target);
         renderer->pathtrace_comparison_target = {};
     }
-    renderer->life_alpha.clear();
-    renderer->cross_alpha.clear();
+    renderer->life_pixels.clear();
+    renderer->cross_pixels.clear();
     if (renderer->target_ready) {
         UnloadRenderTexture(renderer->target);
         renderer->target_ready = false;
@@ -908,19 +939,24 @@ static MeshCullFrustum make_mesh_cull_frustum(const Camera3D& camera, int width,
     return frustum;
 }
 
-static bool mesh_intersects_camera_frustum(
-    const MeshInstance& mesh, const Dimension& dim, const CameraView& view, const MeshCullFrustum& frustum) {
-    const Vector3 relative = world_delta_meters(mesh.origin, view.anchor, dim.chunk_size_m) - frustum.position;
+static bool sphere_intersects_camera_frustum(
+    Vector3 relative, float bounds_radius, const MeshCullFrustum& frustum) {
     const float depth = Vector3DotProduct(relative, frustum.forward);
     // Mesh bounds are authored in world metres.  A small guard band keeps
     // pixel-thick contours at the viewport boundary from being culled by
     // floating-point roundoff.
-    const float radius = fmaxf(0.01f, mesh.bounds_radius) + 0.25f;
+    const float radius = fmaxf(0.01f, bounds_radius) + 0.25f;
     if (depth + radius*frustum.depth_guard < frustum.near_plane || depth - radius*frustum.depth_guard > frustum.far_plane) return false;
     const float horizontal = Vector3DotProduct(relative, frustum.right);
     const float vertical = Vector3DotProduct(relative, frustum.up);
     return std::fabs(horizontal) <= depth * frustum.tan_horizontal + radius * frustum.horizontal_guard &&
            std::fabs(vertical) <= depth * frustum.tan_vertical + radius * frustum.vertical_guard;
+}
+
+static bool mesh_intersects_camera_frustum(
+    const MeshInstance& mesh, const Dimension& dim, const CameraView& view, const MeshCullFrustum& frustum) {
+    const Vector3 relative = world_delta_meters(mesh.origin, view.anchor, dim.chunk_size_m) - frustum.position;
+    return sphere_intersects_camera_frustum(relative, mesh.bounds_radius, frustum);
 }
 
 static float fog_factor(const Dimension* dim, float chunk_dist) {
@@ -2112,7 +2148,10 @@ bool renderer_register_texture(RenderState* renderer, u32 id, const unsigned cha
 }
 
 static void bind_content_texels(RenderState* renderer) {
-    if (renderer->content_textures_dirty) {
+    if (renderer->content_textures_dirty || !renderer->content_texture_buffer) {
+        // Even a world that only uses built-in materials has an active
+        // ContentTextures block. Give it a valid table of empty slots.
+        if (renderer->content_texels.empty()) renderer->content_texels.resize(content_texture_slots * 3);
         if (renderer->content_texture_buffer) rlUnloadShaderBuffer(renderer->content_texture_buffer);
         renderer->content_texture_buffer = rlLoadShaderBuffer(
             static_cast<unsigned int>(renderer->content_texels.size() * sizeof(u32)),
@@ -2335,11 +2374,6 @@ static void draw_instance_batch(RenderState* renderer, const Dimension* dim, con
     glBindBuffer(GL_ARRAY_BUFFER, 0);
     glUseProgram(0);
 }
-
-struct VisibleChunkRef {
-    const Chunk* chunk = nullptr;
-    float chunk_dist = 0.0f;
-};
 
 static void append_scene_triangle(SceneTriangleList* scene, const SceneTriangle& tri) {
     if (!scene) return;
@@ -2682,7 +2716,94 @@ static void draw_textured_sprite_quad(Texture2D texture, Rectangle source, const
     rlEnableBackfaceCulling();
 }
 
-static Texture2D painted_sprite_texture(RenderState* renderer, const Dimension* dim, u32 sprite_id, const SpriteInstance* sprite, Color* out_tint);
+// Prepare textures before opening the render pass. Draws only look up a baked
+// texture, including when a linked dimension is drawn through multiple portals.
+static Image sprite_base_image(RenderState* renderer, u32 id, Texture2D base) {
+    void* pixels = nullptr;
+    if (id == render_texture_life) pixels = renderer->life_pixels.data();
+    else if (id == render_texture_cross) pixels = renderer->cross_pixels.data();
+    else if (renderer->content_textures.contains(id))
+        pixels = renderer->content_texels.data() + renderer->content_texels[id * 3];
+    if (!pixels) return LoadImageFromTexture(base);
+    return ImageCopy({pixels, base.width, base.height, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8});
+}
+
+static void prepare_sprite_paint(RenderState* renderer, const Dimension* dim) {
+    auto& caches = renderer->sprite_paint_textures;
+    auto& slots = renderer->sprite_paint_slots;
+    const bool edited = renderer->sprite_paint_revision != dim->paint_revision;
+    if (edited) {
+        for (auto& cache : caches) cache.pixels.clear();
+        for (u32 i = 0; i < dim->painted_pixels.size(); ++i) {
+            const u32 id = dim->painted_pixels[i].sprite_id;
+            if (!id_valid(id) || id >= max_sprites) continue;
+            auto [slot, added] = slots.try_emplace(id, static_cast<u32>(caches.size()));
+            if (added) caches.emplace_back().sprite_id = id;
+            caches[slot->second].pixels.push_back(i);
+        }
+        std::erase_if(caches, [&](SpritePaintTextureCache& cache) {
+            if (!cache.pixels.empty()) return false;
+            if (IsTextureValid(cache.texture)) UnloadTexture(cache.texture);
+            slots.erase(cache.sprite_id);
+            return true;
+        });
+        for (u32 i = 0; i < caches.size(); ++i) slots[caches[i].sprite_id] = i;
+        renderer->sprite_paint_revision = dim->paint_revision;
+    }
+    for (auto& cache : caches) {
+        const auto* sprite = arena_get(&dim->sprites, cache.sprite_id);
+        if (!sprite) continue;
+        u64 hash = cache.paint_hash;
+        if (edited) {
+            hash = 1469598103934665603ull;
+            for (u32 index : cache.pixels) {
+                const auto& pixel = dim->painted_pixels[index];
+                hash = (hash ^ static_cast<u32>(pixel.sprite_pixel_x)) * 1099511628211ull;
+                hash = (hash ^ static_cast<u32>(pixel.sprite_pixel_y)) * 1099511628211ull;
+                hash = (hash ^ ColorToInt(pixel.color)) * 1099511628211ull;
+            }
+        }
+        if (cache.paint_hash == hash && cache.base_texture_id == sprite->texture_id &&
+            cache.paint_width == sprite->paint_width && cache.paint_height == sprite->paint_height &&
+            ColorIsEqual(cache.tint, sprite->color) && IsTextureValid(cache.texture)) continue;
+
+        const auto base = render_texture(renderer, sprite->texture_id);
+        Image image = sprite_base_image(renderer, sprite->texture_id, base);
+        if (!IsImageValid(image)) continue;
+        ImageColorTint(&image, sprite->color);
+        const int width = sprite->paint_width ? sprite->paint_width : image.width;
+        const int height = sprite->paint_height ? sprite->paint_height : image.height;
+        for (u32 index : cache.pixels) {
+            const auto& pixel = dim->painted_pixels[index];
+            const int x = pixel.sprite_pixel_x, y = pixel.sprite_pixel_y;
+            if (x < 0 || y < 0 || x >= width || y >= height) continue;
+            const int left = x * image.width / width, top = y * image.height / height;
+            const int right = (x + 1) * image.width / width;
+            const int bottom = (y + 1) * image.height / height;
+            // Brush interpolation can cross a gap in a cutout. Preserve the silhouette.
+            for (int row = top; row < std::max(top + 1, bottom); ++row)
+                for (int col = left; col < std::max(left + 1, right); ++col)
+                    if (GetImageColor(image, col, row).a >= 128)
+                        ImageDrawPixel(&image, col, row, pixel.color);
+        }
+        if (IsTextureValid(cache.texture) && cache.texture.width == image.width &&
+            cache.texture.height == image.height && cache.texture.format == image.format) {
+            UpdateTexture(cache.texture, image.data);
+        } else {
+            if (IsTextureValid(cache.texture)) UnloadTexture(cache.texture);
+            cache.texture = LoadTextureFromImage(image);
+        }
+        UnloadImage(image);
+        if (!IsTextureValid(cache.texture)) continue;
+        GenTextureMipmaps(&cache.texture);
+        set_pixel_mipmap_filter(cache.texture);
+        cache.paint_hash = hash;
+        cache.base_texture_id = sprite->texture_id;
+        cache.paint_width = sprite->paint_width;
+        cache.paint_height = sprite->paint_height;
+        cache.tint = sprite->color;
+    }
+}
 
 static void draw_sprites(RenderState* renderer, Dimension* dim, const CameraView& view, const Camera3D& camera, const Chunk* chunk) {
     if (chunk->sprite_count == 0) return;
@@ -2698,7 +2819,15 @@ static void draw_sprites(RenderState* renderer, Dimension* dim, const CameraView
         const Vector3 rel = world_delta_meters(sprite->origin, view.anchor, dim->chunk_size_m);
         const u32 sprite_id = chunk->sprites[i];
         Color sprite_tint = sprite->color;
-        const Texture2D texture = painted_sprite_texture(renderer, dim, sprite_id, sprite, &sprite_tint);
+        Texture2D texture = render_texture(renderer, sprite->texture_id);
+        const auto paint = renderer->sprite_paint_slots.find(sprite_id);
+        if (paint != renderer->sprite_paint_slots.end()) {
+            const Texture2D baked = renderer->sprite_paint_textures[paint->second].texture;
+            if (IsTextureValid(baked)) {
+                texture = baked;
+                sprite_tint = WHITE;
+            }
+        }
         Rectangle source = {0.0f, 0.0f, static_cast<float>(texture.width), static_cast<float>(texture.height)};
         SpriteQuad quad = make_sprite_quad(sprite, rel, camera, texture, dim->pixels_per_meter);
         // rlgl batches quads until the render pass ends. Give a fixed cutout
@@ -2731,80 +2860,6 @@ static void push_player_ring_edges(RenderState* renderer, const Camera3D& camera
         const Vector3 p1 = center + Vector3{std::cos(a1) * radius, 0.0f, std::sin(a1) * radius};
         push_world_screen_edge(camera, view_matrix, projection_matrix, renderer->native_w, renderer->native_h, near_plane, edge_list, p0, p1, color, thickness_px);
     }
-}
-
-static Texture2D painted_sprite_texture(RenderState* renderer, const Dimension* dim, u32 sprite_id, const SpriteInstance* sprite, Color* out_tint) {
-    const Texture2D base = render_texture(renderer, sprite->texture_id);
-    bool has_paint = false;
-    u64 sprite_paint_hash = 1469598103934665603ull;
-    for (const PaintedPixel& pixel : dim->painted_pixels) {
-        if (pixel.sprite_id == sprite_id) {
-            has_paint = true;
-            sprite_paint_hash ^= static_cast<u64>(static_cast<u32>(pixel.sprite_pixel_x));
-            sprite_paint_hash *= 1099511628211ull;
-            sprite_paint_hash ^= static_cast<u64>(static_cast<u32>(pixel.sprite_pixel_y));
-            sprite_paint_hash *= 1099511628211ull;
-            sprite_paint_hash ^= static_cast<u64>(ColorToInt(pixel.color));
-            sprite_paint_hash *= 1099511628211ull;
-        }
-    }
-
-    auto cache_at = renderer->sprite_paint_textures.end();
-    for (auto it = renderer->sprite_paint_textures.begin(); it != renderer->sprite_paint_textures.end(); ++it) {
-        if (it->sprite_id == sprite_id) {
-            cache_at = it;
-            break;
-        }
-    }
-    if (!has_paint) {
-        if (cache_at != renderer->sprite_paint_textures.end()) {
-            if (IsTextureValid(cache_at->texture)) UnloadTexture(cache_at->texture);
-            renderer->sprite_paint_textures.erase(cache_at);
-        }
-        if (out_tint) *out_tint = sprite->color;
-        return base;
-    }
-
-    const bool cache_valid = cache_at != renderer->sprite_paint_textures.end() &&
-        cache_at->paint_revision == sprite_paint_hash &&
-        cache_at->base_texture_id == sprite->texture_id &&
-        ColorIsEqual(cache_at->tint, sprite->color) && IsTextureValid(cache_at->texture);
-    if (!cache_valid) {
-        if (cache_at == renderer->sprite_paint_textures.end()) {
-            renderer->sprite_paint_textures.push_back({});
-            cache_at = renderer->sprite_paint_textures.end() - 1;
-        } else if (IsTextureValid(cache_at->texture)) {
-            UnloadTexture(cache_at->texture);
-            cache_at->texture = {};
-        }
-
-        Image image = LoadImageFromTexture(base);
-        if (IsImageValid(image)) {
-            ImageColorTint(&image, sprite->color);
-            const int paint_width=sprite->paint_width ? sprite->paint_width : image.width;
-            const int paint_height=sprite->paint_height ? sprite->paint_height : image.height;
-            for (const PaintedPixel& pixel : dim->painted_pixels) {
-                if (pixel.sprite_id != sprite_id || pixel.sprite_pixel_x < 0 || pixel.sprite_pixel_y < 0 ||
-                    pixel.sprite_pixel_x >= paint_width || pixel.sprite_pixel_y >= paint_height) continue;
-                const int x=pixel.sprite_pixel_x*image.width/paint_width, y=pixel.sprite_pixel_y*image.height/paint_height;
-                const int right=(pixel.sprite_pixel_x+1)*image.width/paint_width;
-                const int bottom=(pixel.sprite_pixel_y+1)*image.height/paint_height;
-                ImageDrawRectangle(&image,x,y,std::max(1,right-x),std::max(1,bottom-y),pixel.color);
-            }
-            cache_at->texture = LoadTextureFromImage(image);
-            UnloadImage(image);
-            if (IsTextureValid(cache_at->texture)) {
-                GenTextureMipmaps(&cache_at->texture);
-                set_pixel_mipmap_filter(cache_at->texture);
-            }
-        }
-        cache_at->sprite_id = sprite_id;
-        cache_at->base_texture_id = sprite->texture_id;
-        cache_at->paint_revision = sprite_paint_hash;
-        cache_at->tint = sprite->color;
-    }
-    if (out_tint) *out_tint = WHITE;
-    return IsTextureValid(cache_at->texture) ? cache_at->texture : base;
 }
 
 static void push_player_cylinder_triangles(SceneTriangleList* scene_triangles, Vector3 bottom, Vector3 top, float radius) {
@@ -3069,41 +3124,35 @@ static void update_mesh_paint_surfaces(
             }
             renderer->mesh_paint_surfaces.clear();
         }
+        renderer->painted_mesh_ids.clear();
+        renderer->unbound_paint_indices.clear();
         renderer->mesh_paint_revision = dim->paint_revision;
         renderer->mesh_paint_topology_hash = topology_hash;
         return;
     }
-    auto add_topology = [&](u64 value) {
-        topology_hash ^= value;
-        topology_hash *= 1099511628211ull;
+    // Validate once per painted owner, independent of stroke length. Unbound
+    // marks need reassociation only when nearby geometry streams back in.
+    auto topology = [&] {
+        u64 hash = topology_hash;
+        auto add_topology = [&](u64 value) { hash = (hash ^ value) * 1099511628211ull; };
+        for (u32 id : renderer->painted_mesh_ids) {
+            add_topology(id);
+            if (const auto* mesh = arena_get(&dim->meshes, id)) add_topology(paint_mesh_signature(*mesh, id));
+        }
+        const float radius = (dim->render_radius_chunks + 2) * dim->chunk_size_m;
+        for (u32 index : renderer->unbound_paint_indices) {
+            const auto& pixel = dim->painted_pixels[index];
+            if (Vector3LengthSqr(world_delta_meters(pixel.center, view.anchor, dim->chunk_size_m)) <= radius * radius) {
+                add_topology(dim->mesh_topology_revision);
+                break;
+            }
+        }
+        return hash;
     };
-    std::array<u64, (max_meshes + 63u) / 64u> referenced_mesh_ids{};
-    bool unresolved_near_camera = false;
-    for (const PaintedPixel& pixel : dim->painted_pixels) {
-        if (id_valid(pixel.sprite_id)) continue;
-        const u32 mesh_id = pixel.mesh_id;
-        if (arena_has(&dim->meshes, mesh_id)) {
-            const u32 word = mesh_id / 64u;
-            const u64 bit = 1ull << (mesh_id % 64u);
-            if (referenced_mesh_ids[word] & bit) continue;
-            referenced_mesh_ids[word] |= bit;
-        }
-        add_topology(mesh_id);
-        if (const MeshInstance* mesh = arena_get(&dim->meshes, mesh_id)) {
-            add_topology(paint_mesh_signature(*mesh, mesh_id));
-        } else {
-            const float retry_radius = (dim->render_radius_chunks + 2) * dim->chunk_size_m;
-            unresolved_near_camera = unresolved_near_camera || Vector3LengthSqr(
-                world_delta_meters(pixel.center, view.anchor, dim->chunk_size_m)) <= retry_radius * retry_radius;
-        }
-    }
-    // Retry reassociation only while an unresolved painted surface is close
-    // enough to be streamed. Far chunk churn must not invalidate an unrelated
-    // painted mesh cache every frame.
-    if (unresolved_near_camera) add_topology(dim->mesh_topology_revision);
-    if (renderer->mesh_paint_revision == dim->paint_revision && renderer->mesh_paint_topology_hash == topology_hash) return;
+    if (renderer->mesh_paint_revision == dim->paint_revision && renderer->mesh_paint_topology_hash == topology()) return;
     renderer->mesh_paint_revision = dim->paint_revision;
-    renderer->mesh_paint_topology_hash = topology_hash;
+    renderer->painted_mesh_ids.clear();
+    renderer->unbound_paint_indices.clear();
 
     struct PaintMeshGroup {
         u32 mesh_slot = invalid_id;
@@ -3153,10 +3202,16 @@ static void update_mesh_paint_surfaces(
         if (id_valid(mesh_slot)) {
             auto [group_it, inserted] = paint_group_by_slot.emplace(
                 mesh_slot, paint_groups.size());
-            if (inserted) paint_groups.push_back({mesh_slot, {}});
+            if (inserted) {
+                paint_groups.push_back({mesh_slot, {}});
+                renderer->painted_mesh_ids.push_back(pixel.mesh_id);
+            }
             paint_groups[group_it->second].pixels.push_back(pixel_index);
+        } else {
+            renderer->unbound_paint_indices.push_back(pixel_index);
         }
     }
+    renderer->mesh_paint_topology_hash = topology();
 
     std::vector<MeshPaintSurfaceCache> old_surfaces = std::move(renderer->mesh_paint_surfaces);
     renderer->mesh_paint_surfaces.clear();
@@ -3419,11 +3474,10 @@ static u64 radiance_static_mesh_signature(const MeshInstance& mesh, u32 mesh_id)
 static ChunkCoord lighting_anchor_chunk(const Dimension* dim, ChunkCoord chunk) {
     if (dim->fixed_lighting_radius_chunks > 0) return {};
     if (dim->center_entry_lighting) {
-        // With 16 m chunks the probe field covers [-24,+40] m about its
-        // anchor. Both central chunks fit. Beyond them, follow the camera.
-        if (chunk.x == -1) chunk.x = 0;
-        if (chunk.y == -1) chunk.y = 0;
-        if (chunk.z == -1) chunk.z = 0;
+        // The field spans [-1.5, 2.5] chunks. Sharing the middle three
+        // leaves half a chunk of probes on both sides of the player.
+        if (chunk.x >= -1 && chunk.x <= 1 && chunk.y >= -1 && chunk.y <= 1 &&
+            chunk.z >= -1 && chunk.z <= 1) return {};
     }
     return chunk;
 }
@@ -3660,6 +3714,7 @@ static u64 calculate_radiance_scene_signature(
             const u32 mesh_id = chunk.meshes[mesh_index];
             const MeshInstance* mesh = arena_get(&dim->meshes, mesh_id);
             if (!mesh || !mesh->visible || chunk_distance(mesh->origin.chunk, anchor.chunk) > radius) continue;
+            if (mesh->dynamic) continue;
             signature = radiance_hash_add(signature, radiance_static_mesh_signature(*mesh, mesh_id));
             ++mesh_count;
         }
@@ -3680,9 +3735,54 @@ static u64 calculate_radiance_scene_signature(
     return signature;
 }
 
-static void build_radiance_player_meshes(
+static void append_radiance_geometry(RenderState* renderer, const Dimension* dim, const MeshInstance& mesh,
+                                      const MeshGeometry* geometry, WorldPos anchor,
+                                      std::vector<GpuRadianceTriangle>* out_triangles) {
+    const Matrix basis = matrix_no_translation(mesh.se3);
+    const Vector3 origin = world_delta_meters(mesh.origin, anchor, dim->chunk_size_m);
+    const Color color = resolve_mesh_color(&mesh);
+    const Vector3 albedo = linear_color(color);
+    const float reflectivity = resolve_mesh_reflectivity(&mesh);
+    const Texture2D texture = render_texture(renderer, mesh.texture_id);
+    const Vector3 grid_phase = mesh_grid_phase(mesh, dim->chunk_size_m);
+    const bool textured = texture.id != renderer->white_texture.id &&
+        mesh.texture_id >= render_texture_life && mesh.texture_id < content_texture_slots;
+    Vector3 local_vertices[max_vertices_per_geometry]{};
+    for (u32 vertex_index = 0; vertex_index < geometry->vertex_count; ++vertex_index) {
+        local_vertices[vertex_index] = Vector3Transform(geometry->vertices[vertex_index], basis);
+    }
+    for (u32 triangle_index = 0;
+         triangle_index < geometry->triangle_count;
+         ++triangle_index) {
+        const Triangle triangle = geometry->triangles[triangle_index];
+        const Vector3 la = local_vertices[triangle.a];
+        const Vector3 lb = local_vertices[triangle.b];
+        const Vector3 lc = local_vertices[triangle.c];
+        const Vector3 cross = Vector3CrossProduct(lb - la, lc - la);
+        const float twice_area = safe_len(cross);
+        if (twice_area <= 0.000002f) continue;
+        Vector2 uv_a{}, uv_b{}, uv_c{};
+        if (textured) {
+            const MaterialUvProjection mapping = material_uv_projection(
+                mesh.texture_id, grid_phase, cross / twice_area, dim->pixels_per_meter, texture);
+            uv_a = geometry->has_uvs ? geometry->triangle_uvs[triangle_index].uv[0] : mapping.uv(la);
+            uv_b = geometry->has_uvs ? geometry->triangle_uvs[triangle_index].uv[1] : mapping.uv(lb);
+            uv_c = geometry->has_uvs ? geometry->triangle_uvs[triangle_index].uv[2] : mapping.uv(lc);
+        }
+        const Vector3 a = la + origin;
+        const Vector3 b = lb + origin;
+        const Vector3 c = lc + origin;
+        out_triangles->push_back({
+            {a.x, a.y, a.z, uv_a.x}, {b.x, b.y, b.z, uv_a.y},
+            {c.x, c.y, c.z, textured ? static_cast<float>(mesh.texture_id) : 0.0f},
+            {albedo.x, albedo.y, albedo.z, reflectivity},
+            {uv_b.x, uv_b.y, uv_c.x, uv_c.y}});
+    }
+}
+
+static void build_radiance_dynamic_meshes(
+    RenderState* renderer, const Dimension* dim,
     const std::vector<RadiancePlayerShadowState>& players,
-    float chunk_size,
     WorldPos anchor,
     std::vector<GpuRadianceTriangle>* out_triangles,
     std::vector<GpuRadianceBvhNode>* out_bvh_nodes) {
@@ -3695,8 +3795,14 @@ static void build_radiance_player_meshes(
             {albedo.x, albedo.y, albedo.z, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}});
     };
     for (const RadiancePlayerShadowState& player : players) {
+        if (id_valid(player.mesh_id)) {
+            const auto* mesh = arena_get(&dim->meshes, player.mesh_id);
+            const auto* geometry = mesh ? arena_get(&dim->geometries, mesh->geometry) : nullptr;
+            if (geometry) append_radiance_geometry(renderer, dim, *mesh, geometry, anchor, out_triangles);
+            continue;
+        }
         const float radius_m = player.radius;
-        const Vector3 bottom = world_delta_meters(player.feet, anchor, chunk_size);
+        const Vector3 bottom = world_delta_meters(player.feet, anchor, dim->chunk_size_m);
         const Vector3 top = bottom + Vector3{0.0f, player.height, 0.0f};
         const Vector3 albedo = linear_color(player.color);
         for (u32 segment = 0; segment < segments; ++segment) {
@@ -4007,7 +4113,7 @@ static void build_radiance_scene(
         for (u32 mesh_index = 0; mesh_index < chunk.mesh_count; ++mesh_index) {
             const u32 mesh_id = chunk.meshes[mesh_index];
             const MeshInstance* mesh = arena_get(&dim->meshes, mesh_id);
-            if (!mesh || !mesh->visible ||
+            if (!mesh || !mesh->visible || mesh->dynamic ||
                 safe_len(resolve_mesh_emission(mesh)) > 0.0001f) continue;
             candidates.push_back({
                 mesh_id, world_distance_chunks(dim, mesh->origin, anchor)});
@@ -4033,46 +4139,7 @@ static void build_radiance_scene(
             scene_truncated = true;
             return;
         }
-        const Matrix basis = matrix_no_translation(mesh.se3);
-        const Vector3 origin = world_delta_meters(mesh.origin, anchor, dim->chunk_size_m);
-        const Color color = resolve_mesh_color(&mesh);
-        const Vector3 albedo = linear_color(color);
-        const float reflectivity = resolve_mesh_reflectivity(&mesh);
-        const Texture2D texture = render_texture(renderer, mesh.texture_id);
-        const Vector3 grid_phase = mesh_grid_phase(mesh, dim->chunk_size_m);
-        const bool textured = texture.id != renderer->white_texture.id &&
-            mesh.texture_id >= render_texture_life && mesh.texture_id < content_texture_slots;
-        Vector3 local_vertices[max_vertices_per_geometry]{};
-        for (u32 vertex_index = 0; vertex_index < geometry->vertex_count; ++vertex_index) {
-            local_vertices[vertex_index] = Vector3Transform(geometry->vertices[vertex_index], basis);
-        }
-        for (u32 triangle_index = 0;
-             triangle_index < geometry->triangle_count && out_triangles->size() < max_scene_triangles;
-             ++triangle_index) {
-            const Triangle triangle = geometry->triangles[triangle_index];
-            const Vector3 la = local_vertices[triangle.a];
-            const Vector3 lb = local_vertices[triangle.b];
-            const Vector3 lc = local_vertices[triangle.c];
-            const Vector3 cross = Vector3CrossProduct(lb - la, lc - la);
-            const float twice_area = safe_len(cross);
-            if (twice_area <= 0.000002f) continue;
-            Vector2 uv_a{}, uv_b{}, uv_c{};
-            if (textured) {
-                const MaterialUvProjection mapping = material_uv_projection(
-                    mesh.texture_id, grid_phase, cross / twice_area, dim->pixels_per_meter, texture);
-                uv_a = geometry->has_uvs ? geometry->triangle_uvs[triangle_index].uv[0] : mapping.uv(la);
-                uv_b = geometry->has_uvs ? geometry->triangle_uvs[triangle_index].uv[1] : mapping.uv(lb);
-                uv_c = geometry->has_uvs ? geometry->triangle_uvs[triangle_index].uv[2] : mapping.uv(lc);
-            }
-            const Vector3 a = la + origin;
-            const Vector3 b = lb + origin;
-            const Vector3 c = lc + origin;
-            out_triangles->push_back({
-                {a.x, a.y, a.z, uv_a.x}, {b.x, b.y, b.z, uv_a.y},
-                {c.x, c.y, c.z, textured ? static_cast<float>(mesh.texture_id) : 0.0f},
-                {albedo.x, albedo.y, albedo.z, reflectivity},
-                {uv_b.x, uv_b.y, uv_c.x, uv_c.y}});
-        }
+        append_radiance_geometry(renderer, dim, mesh, geometry, anchor, out_triangles);
     };
     for (const MeshCandidate& candidate : candidates) {
         if (out_triangles->size() >= max_scene_triangles) {
@@ -4178,7 +4245,7 @@ static void build_pathtrace_static_scene(
 
 static u64 calculate_pathtrace_static_scene_signature(
     const Dimension* dim,
-    WorldPos anchor) {
+    WorldPos anchor, u64* diffuse = nullptr) {
     u64 signature = 1469598103934665603ull;
     const float radius = static_cast<float>(std::max(1, dim->render_radius_chunks));
     u32 mesh_count = 0;
@@ -4191,8 +4258,9 @@ static u64 calculate_pathtrace_static_scene_signature(
             // texture/color/reflectivity, and the emissive threshold. Like RC,
             // it deliberately excludes moving emissive positions because those
             // triangles live only in the per-frame emitter buffer.
-            signature = radiance_hash_add(
-                signature, radiance_static_mesh_signature(*mesh, mesh_id));
+            const auto material = radiance_static_mesh_signature(*mesh, mesh_id);
+            signature = radiance_hash_add(signature, material);
+            if (diffuse && !mesh->dynamic) *diffuse = radiance_hash_add(*diffuse, material);
             ++mesh_count;
         }
     });
@@ -4242,6 +4310,7 @@ struct RadiancePreparedGpuScene {
     bool truncated = false;
     bool uploaded = false;
     bool cascade_ready = false;
+    bool predicted_view_ready = false;
     int cascade_iterations_complete = 0;
     RenderTexture2D cascade_targets[2]{};
     u32 active_target = 0;
@@ -4262,12 +4331,14 @@ struct RadianceBackgroundState {
     u32 observed_stable_frames = 0;
     RadiancePreparedScene result{};
     RadiancePreparedGpuScene gpu{};
+    RadiancePreparedGpuScene corner{};
     std::vector<RenderTexture2D> retired_targets{};
     WorldPos previous_camera_anchor{};
     Vector3 smoothed_camera_motion{};
     u64 selected_target_frame = std::numeric_limits<u64>::max();
     bool selected_target_valid = false;
     ChunkCoord selected_target{};
+    ChunkCoord predicted_chunk{};
     float selected_target_distance = 0.0f;
 };
 
@@ -4297,7 +4368,7 @@ static void drain_retired_prepared_targets(RadianceBackgroundState* state, u32 b
     }
 }
 
-static void unload_prepared_gpu_scene(RadianceBackgroundState* state) {
+static void unload_prepared_gpu_scene(RadianceBackgroundState* state, RenderState* retire) {
     if (!state) return;
     clear_prepared_surface_targets(state);
     for (RenderTexture2D& target : state->gpu.cascade_targets) {
@@ -4306,11 +4377,8 @@ static void unload_prepared_gpu_scene(RadianceBackgroundState* state) {
     if (state->gpu.triangles_ssbo) rlUnloadShaderBuffer(state->gpu.triangles_ssbo);
     if (state->gpu.emitters_ssbo) rlUnloadShaderBuffer(state->gpu.emitters_ssbo);
     if (state->gpu.bvh_nodes_ssbo) rlUnloadShaderBuffer(state->gpu.bvh_nodes_ssbo);
-    while (!state->retired_targets.empty()) {
-        RenderTexture2D target = state->retired_targets.back();
-        state->retired_targets.pop_back();
-        unload_color_render_texture(&target);
-    }
+    for (auto& target : state->retired_targets) retire_lightmap(retire, target);
+    state->retired_targets.clear();
     state->gpu = {};
 }
 
@@ -4321,11 +4389,13 @@ static RadianceBackgroundState* radiance_background_state(RenderState* renderer)
     return static_cast<RadianceBackgroundState*>(renderer->radiance_background_state);
 }
 
-static void shutdown_radiance_background(DimensionRenderResources* renderer) {
+static void shutdown_radiance_background(DimensionRenderResources* renderer, RenderState* retire) {
     if (!renderer || !renderer->radiance_background_state) return;
     RadianceBackgroundState* state = static_cast<RadianceBackgroundState*>(renderer->radiance_background_state);
     if (state->worker.joinable()) state->worker.join();
-    unload_prepared_gpu_scene(state);
+    unload_prepared_gpu_scene(state, retire);
+    std::swap(state->gpu, state->corner);
+    unload_prepared_gpu_scene(state, retire);
     delete state;
     renderer->radiance_background_state = nullptr;
 }
@@ -4361,22 +4431,26 @@ static u64 dimension_resource_bytes(const DimensionRenderResources& r) {
     for (auto& target : r.radiance_cascade_targets) bytes += dimension_texture_bytes(target.texture);
     const auto* state = static_cast<const RadianceBackgroundState*>(r.radiance_background_state);
     if (state) {
-        const auto& gpu = state->gpu;
-        bytes += static_cast<u64>(gpu.triangles_capacity) + gpu.bvh_nodes_capacity + gpu.emitters_capacity;
-        for (auto& face : gpu.surfaces) bytes += surface_texture_bytes(face.surface);
-        for (auto& target : gpu.cascade_targets) bytes += dimension_texture_bytes(target.texture);
+        for (const auto* gpu : {&state->gpu, &state->corner}) {
+            bytes += static_cast<u64>(gpu->triangles_capacity) + gpu->bvh_nodes_capacity + gpu->emitters_capacity;
+            for (auto& face : gpu->surfaces) bytes += surface_texture_bytes(face.surface);
+            for (auto& target : gpu->cascade_targets) bytes += dimension_texture_bytes(target.texture);
+        }
         for (auto& target : state->retired_targets) bytes += dimension_texture_bytes(target.texture);
     }
     return bytes;
 }
 
-static void select_dimension_resources(RenderState* renderer, const World* world, const Dimension* dim, const CameraView& view) {
+static void select_dimension_resources(RenderState* renderer, const World* world, const Dimension* dim, const CameraView& view,
+                                       bool nested) {
     const u32 id = view.anchor.dimension;
     const auto chunk = radiance_anchor(dim, view).chunk;
-    // A return gate can show the physical player's own room from another
-    // chunk. Keep that secondary anchor from replacing its live BVH/lightmaps.
-    const bool alternate = view.has_lighting_chunk && dim->instance_id == renderer->player_dimension_instances[0] &&
-        !chunk_equal(chunk, renderer->player_view_chunk);
+    // Two doors may show different parts of the same world in one frame.
+    // Key their resources by the actual probe grid. "Alternate" only controls
+    // eviction priority, so a preview can become the main view on arrival.
+    const bool alternate = view.has_lighting_chunk &&
+        (dim->instance_id == renderer->player_dimension_instances[0]
+            ? !chunk_equal(chunk, renderer->player_view_chunk) : nested);
     // A new session reuses numeric dimension IDs and usually the World address.
     // The first dimension's lifetime distinguishes sessions, including restarts.
     const auto* first = world ? world_get_dimension(world, 0) : nullptr;
@@ -4387,16 +4461,26 @@ static void select_dimension_resources(RenderState* renderer, const World* world
     }
     const bool linked = world && (renderer->last_view_had_portals || !dim->portals.empty());
     const bool had_view = id_valid(renderer->last_view_dimension);
+    auto& inactive = renderer->inactive_dimensions;
+    const auto same_room = [&](const auto& entry) {
+        return dim->instance_id && entry.dimension_instance == dim->instance_id;
+    };
+    auto found = std::find_if(inactive.begin(), inactive.end(), [&](const auto& entry) {
+        return same_room(entry) && chunk_equal(entry.lighting_chunk, chunk);
+    });
+    const bool changed_grid = !chunk_equal(chunk, renderer->active_view_chunk);
     if (!had_view || renderer->active_dimension_instance != dim->instance_id ||
-        renderer->last_view_dimension != id || renderer->active_alternate_view != alternate ||
-        (alternate && !chunk_equal(chunk, renderer->active_view_chunk))) {
+        renderer->last_view_dimension != id ||
+        (changed_grid && (view.has_lighting_chunk || renderer->active_alternate_view || found != inactive.end()))) {
         auto& active = static_cast<DimensionRenderResources&>(*renderer);
-        auto& inactive = renderer->inactive_dimensions;
         DimensionRenderResources incoming{};
-        const auto found = std::find_if(inactive.begin(), inactive.end(), [&](const auto& entry) {
-            return dim->instance_id && entry.dimension_instance == dim->instance_id &&
-                entry.alternate_view == alternate && (!alternate || chunk_equal(entry.lighting_chunk, chunk));
-        });
+        // Ordinary walking must carry forward the primary grid's prewarmed
+        // neighbour. A portal preview must never evict that grid in place.
+        if (found == inactive.end() && !view.has_lighting_chunk) {
+            found = std::find_if(inactive.begin(), inactive.end(), [&](const auto& entry) {
+                return same_room(entry) && !entry.alternate_view;
+            });
+        }
         if (found != inactive.end()) {
             std::swap(incoming, found->resources);
             inactive.erase(found);
@@ -4414,6 +4498,8 @@ static void select_dimension_resources(RenderState* renderer, const World* world
             release_dimension_resources(&active);
         }
         std::swap(active, incoming);
+        if (!alternate) for (auto& entry : inactive)
+            if (same_room(entry)) entry.alternate_view = true;
         // Keep the last few destinations, including a nested preview. A dense
         // world consumes the same finite parking budget as several small rooms.
         u64 bytes = 0;
@@ -4425,15 +4511,16 @@ static void select_dimension_resources(RenderState* renderer, const World* world
             });
             if (victim == inactive.end()) victim = inactive.begin();
             bytes -= victim->gpu_bytes;
-            release_dimension_resources(&victim->resources);
+            release_dimension_resources(&victim->resources, renderer);
             inactive.erase(victim);
         }
+        drain_retired_lightmaps(renderer, 0, inactive_render_gpu_budget - bytes);
         renderer->active_dimension_instance = dim->instance_id;
-        renderer->active_alternate_view = alternate;
         renderer->last_view_dimension = id;
         renderer->radiance_common_uniform_signatures.clear();
         renderer->radiance_bound_scene_buffers.fill(invalid_id);
     }
+    renderer->active_alternate_view = alternate;
     renderer->active_view_chunk = chunk;
     renderer->last_view_had_portals = !dim->portals.empty();
 }
@@ -4469,7 +4556,10 @@ static bool neighbor_radiance_target(
     ChunkCoord active_anchor,
     ChunkCoord* out_target,
     float* out_distance = nullptr) {
-    if (dim->fixed_lighting_radius_chunks > 0) return false;
+    // A portal camera is projected through the aperture and can sit many
+    // chunks behind the actual landing. It already warms the landing itself.
+    // Its guessed next chunk is unrelated to the player's path.
+    if (dim->fixed_lighting_radius_chunks > 0 || view.has_lighting_chunk) return false;
     if (state->selected_target_frame == renderer->radiance_frame) {
         if (state->selected_target_valid) {
             if (out_target) *out_target = state->selected_target;
@@ -4485,8 +4575,7 @@ static bool neighbor_radiance_target(
     ChunkCoord target = view.anchor.chunk;
     float nearest = preparation_distance_m + 1.0f;
     auto consider_nearest = [&](float distance, ChunkCoord candidate) {
-        candidate = lighting_anchor_chunk(dim, candidate);
-        if (chunk_equal(candidate, active_anchor)) return;
+        if (chunk_equal(lighting_anchor_chunk(dim, candidate), active_anchor)) return;
         if (distance < nearest) {
             nearest = distance;
             target = candidate;
@@ -4515,13 +4604,17 @@ static bool neighbor_radiance_target(
     const float directional_distance =
         std::max(preparation_distance_m, std::min(12.0f, chunk_size * 0.75f));
     float best_time = std::numeric_limits<float>::max();
+    float last_time = 0.0f;
+    ChunkCoord diagonal = view.anchor.chunk;
     ChunkCoord directional_target{};
     float predicted_distance = 0.0f;
     auto consider_direction = [&](float speed, float distance, ChunkCoord candidate) {
-        candidate = lighting_anchor_chunk(dim, candidate);
-        if (chunk_equal(candidate, active_anchor)) return;
+        if (chunk_equal(lighting_anchor_chunk(dim, candidate), active_anchor)) return;
         if (speed <= 0.002f || distance > directional_distance) return;
         const float time = distance / speed;
+        last_time = std::max(last_time, time);
+        if (candidate.x != view.anchor.chunk.x) diagonal.x = candidate.x;
+        if (candidate.z != view.anchor.chunk.z) diagonal.z = candidate.z;
         if (time < best_time) {
             best_time = time;
             directional_target = candidate;
@@ -4546,7 +4639,27 @@ static bool neighbor_radiance_target(
     } else if (nearest > preparation_distance_m) {
         return false;
     }
+    state->predicted_chunk = target;
+    target = lighting_anchor_chunk(dim, target);
     if (chunk_equal(target, active_anchor)) return false;
+    // Near a corner the second crossing can be only a few frames behind
+    // the first. Once its visible faces are complete, park that first
+    // preparation and spend the remaining approach on the diagonal.
+    auto ready = [&](const RadiancePreparedGpuScene& scene) {
+        return scene.uploaded && scene.predicted_view_ready &&
+            scene.settings_signature == renderer->radiance_settings_signature &&
+            scene.dimension == view.anchor.dimension && chunk_equal(scene.anchor, target);
+    };
+    constexpr float corner_window_frames = 40.0f;
+    if (!dim->center_entry_lighting &&
+        diagonal.x != view.anchor.chunk.x && diagonal.z != view.anchor.chunk.z &&
+        last_time - best_time < corner_window_frames && (ready(state->gpu) || ready(state->corner))) {
+        if (ready(state->gpu)) std::swap(state->gpu, state->corner);
+        target = diagonal;
+        state->predicted_chunk = diagonal;
+    } else if (state->corner.uploaded && chunk_equal(state->corner.anchor, target)) {
+        std::swap(state->gpu, state->corner);
+    }
     state->selected_target_valid = true;
     state->selected_target = target;
     state->selected_target_distance = nearest;
@@ -4688,7 +4801,10 @@ static void rebuild_lighting_surfaces(RenderState* renderer, Dimension* dim, con
     topology = radiance_hash_float(topology, dim->pixels_per_meter);
     for (u32 mesh_id : active_mesh_ids) {
         const MeshInstance* mesh_ptr = arena_get(&dim->meshes, mesh_id);
-        if (!mesh_ptr) continue;
+        // Small moving props use the raster path's sky and punctual lighting.
+        // Allocating a persistent lightmap per moving triangle would discard
+        // and recreate every face on every physics tick.
+        if (!mesh_ptr || (mesh_ptr->dynamic && resolve_mesh_reflectivity(mesh_ptr)<=.001f)) continue;
         const MeshInstance& mesh = *mesh_ptr;
         const Vector3 emission = resolve_mesh_emission(&mesh);
         const bool emissive = safe_len(emission) > 0.0001f;
@@ -4721,7 +4837,7 @@ static void rebuild_lighting_surfaces(RenderState* renderer, Dimension* dim, con
 
     for (u32 mesh_id : active_mesh_ids) {
         const MeshInstance* mesh = arena_get(&dim->meshes, mesh_id);
-        if (!mesh) continue;
+        if (!mesh || (mesh->dynamic && resolve_mesh_reflectivity(mesh)<=.001f)) continue;
         const float distance = world_distance_chunks(dim, mesh->origin, view.anchor);
         if (!mesh->visible || mesh->ray_only) continue;
         const Vector3 emission = resolve_mesh_emission(mesh);
@@ -4748,6 +4864,8 @@ static void rebuild_lighting_surfaces(RenderState* renderer, Dimension* dim, con
             }
             if (found == surfaces.end()) {
                 MeshLightingSurfaceCache surface{};
+                surface.separate_albedo = geometry->has_uvs && mesh->texture_id >= 32 &&
+                    id_valid(mesh->texture_id) && reflectivity <= .001f && safe_len(emission) <= .0001f;
                 surface.authored_uv_rows = rows;
                 surface.mesh_id = mesh_id;
                 surface.geometry_id = mesh->geometry;
@@ -4831,7 +4949,11 @@ static void rebuild_lighting_surfaces(RenderState* renderer, Dimension* dim, con
                 surface.history_texture = candidate.history_texture;
                 surface.resolved_scene_signature = candidate.resolved_scene_signature;
                 surface.resolved_emitter_signature = candidate.resolved_emitter_signature;
+                surface.resolved_portal_signature = candidate.resolved_portal_signature;
                 surface.resolved_paint_revision = candidate.resolved_paint_revision;
+                surface.incident_motion = candidate.incident_motion;
+                surface.strip_motion = candidate.strip_motion;
+                surface.incident_row = candidate.incident_row;
                 surface.resolved_camera_signature = candidate.resolved_camera_signature;
                 surface.resolved_player_signature = candidate.resolved_player_signature;
                 surface.shadow_mask_signature = candidate.shadow_mask_signature;
@@ -5231,6 +5353,16 @@ static void set_radiance_common_uniforms(
     SetShaderValue(shader, location("MAX_TRACE_DISTANCE"), &maximum_trace, SHADER_UNIFORM_FLOAT);
 }
 
+// The minimum backing store of a shader block with a trailing unsized
+// array includes one element. The logical count sent to GLSL stays zero.
+template <typename Record>
+static bool upload_scene_records(u32* buffer, u32* capacity, const std::vector<Record>& records) {
+    static const Record empty{};
+    if (records.empty() && *buffer && *capacity >= sizeof(Record)) return true;
+    return update_edge_filter_buffer(buffer, capacity, records.empty() ? &empty : records.data(),
+        std::max<size_t>(1, records.size()) * sizeof(Record), RL_DYNAMIC_DRAW);
+}
+
 static bool upload_radiance_emitters(
     u32* buffer, u32* capacity, const std::vector<GpuRadianceEmitter>& emitters) {
     // The SSBO starts with the exclusive end of each contiguous mesh group.
@@ -5243,9 +5375,10 @@ static bool upload_radiance_emitters(
     }
     const size_t records_size = emitters.size() * sizeof(GpuRadianceEmitter);
     static thread_local std::vector<u8> upload;
-    upload.resize(sizeof(group_ends) + records_size);
+    upload.resize(sizeof(group_ends) + std::max(sizeof(GpuRadianceEmitter), records_size));
     std::memcpy(upload.data(), group_ends.data(), sizeof(group_ends));
     if (records_size) std::memcpy(upload.data() + sizeof(group_ends), emitters.data(), records_size);
+    else std::memset(upload.data() + sizeof(group_ends), 0, sizeof(GpuRadianceEmitter));
     return update_edge_filter_buffer(buffer, capacity, upload.data(), upload.size(), RL_DYNAMIC_DRAW);
 }
 
@@ -5259,15 +5392,9 @@ static bool upload_radiance_scene_buffers(
     const std::vector<GpuRadianceTriangle>& triangles,
     const std::vector<GpuRadianceEmitter>& emitters,
     const std::vector<GpuRadianceBvhNode>& bvh_nodes) {
-    return update_edge_filter_buffer(
-               triangles_ssbo, triangles_capacity,
-               triangles.empty() ? nullptr : triangles.data(),
-               triangles.size() * sizeof(GpuRadianceTriangle), RL_DYNAMIC_DRAW) &&
+    return upload_scene_records(triangles_ssbo, triangles_capacity, triangles) &&
         upload_radiance_emitters(emitters_ssbo, emitters_capacity, emitters) &&
-        update_edge_filter_buffer(
-               bvh_nodes_ssbo, bvh_nodes_capacity,
-               bvh_nodes.empty() ? nullptr : bvh_nodes.data(),
-               bvh_nodes.size() * sizeof(GpuRadianceBvhNode), RL_DYNAMIC_DRAW);
+        upload_scene_records(bvh_nodes_ssbo, bvh_nodes_capacity, bvh_nodes);
 }
 
 static bool upload_radiance_scene(
@@ -5291,16 +5418,12 @@ static bool upload_radiance_dynamic_meshes(
     RenderState* renderer,
     const std::vector<GpuRadianceTriangle>& dynamic_triangles,
     const std::vector<GpuRadianceBvhNode>& dynamic_bvh_nodes) {
-    if (!update_edge_filter_buffer(
+    if (!upload_scene_records(
             &renderer->radiance_dynamic_triangles_ssbo,
-            &renderer->radiance_dynamic_triangles_capacity,
-            dynamic_triangles.empty() ? nullptr : dynamic_triangles.data(),
-            dynamic_triangles.size() * sizeof(GpuRadianceTriangle), RL_DYNAMIC_DRAW) ||
-        !update_edge_filter_buffer(
+            &renderer->radiance_dynamic_triangles_capacity, dynamic_triangles) ||
+        !upload_scene_records(
             &renderer->radiance_dynamic_bvh_nodes_ssbo,
-            &renderer->radiance_dynamic_bvh_nodes_capacity,
-            dynamic_bvh_nodes.empty() ? nullptr : dynamic_bvh_nodes.data(),
-            dynamic_bvh_nodes.size() * sizeof(GpuRadianceBvhNode), RL_DYNAMIC_DRAW)) return false;
+            &renderer->radiance_dynamic_bvh_nodes_capacity, dynamic_bvh_nodes)) return false;
     renderer->radiance_bound_scene_buffers.fill(invalid_id);
     renderer->debug_radiance_dynamic_triangle_count = static_cast<u32>(dynamic_triangles.size());
     renderer->debug_radiance_dynamic_bvh_node_count = static_cast<u32>(dynamic_bvh_nodes.size());
@@ -5336,16 +5459,12 @@ static bool update_pathtrace_comparison_scene(
         bool truncated = false;
         build_pathtrace_static_scene(
             renderer, dim, anchor, &triangles, &bvh_nodes, &truncated);
-        if (!update_edge_filter_buffer(
+        if (!upload_scene_records(
                 &renderer->pathtrace_scene_triangles_ssbo,
-                &renderer->pathtrace_scene_triangles_capacity,
-                triangles.empty() ? nullptr : triangles.data(),
-                triangles.size() * sizeof(GpuPathtraceTriangle), RL_DYNAMIC_DRAW) ||
-            !update_edge_filter_buffer(
+                &renderer->pathtrace_scene_triangles_capacity, triangles) ||
+            !upload_scene_records(
                 &renderer->pathtrace_bvh_nodes_ssbo,
-                &renderer->pathtrace_bvh_nodes_capacity,
-                bvh_nodes.empty() ? nullptr : bvh_nodes.data(),
-                bvh_nodes.size() * sizeof(GpuRadianceBvhNode), RL_DYNAMIC_DRAW)) {
+                &renderer->pathtrace_bvh_nodes_capacity, bvh_nodes)) {
             return false;
         }
         renderer->pathtrace_triangle_count = static_cast<u32>(triangles.size());
@@ -5369,11 +5488,9 @@ static bool update_pathtrace_comparison_scene(
         renderer, dim, anchor,
         static_cast<float>(std::max(1, dim->render_radius_chunks)), 1024u,
         &emitters, &emitter_total_weight, &emitter_mesh_count);
-    if (!update_edge_filter_buffer(
+    if (!upload_scene_records(
             &renderer->pathtrace_emitters_ssbo,
-            &renderer->pathtrace_emitters_capacity,
-            emitters.empty() ? nullptr : emitters.data(),
-            emitters.size() * sizeof(GpuRadianceEmitter), RL_DYNAMIC_DRAW)) {
+            &renderer->pathtrace_emitters_capacity, emitters)) {
         return false;
     }
     renderer->pathtrace_emitter_triangle_count = static_cast<u32>(emitters.size());
@@ -5384,16 +5501,12 @@ static bool update_pathtrace_comparison_scene(
     std::vector<GpuRadianceBvhNode> dynamic_bvh_nodes{};
     build_pathtrace_dynamic_scene(
         renderer,view,dim,anchor, local_player_id, &dynamic_triangles, &dynamic_bvh_nodes);
-    if (!update_edge_filter_buffer(
+    if (!upload_scene_records(
             &renderer->pathtrace_dynamic_triangles_ssbo,
-            &renderer->pathtrace_dynamic_triangles_capacity,
-            dynamic_triangles.empty() ? nullptr : dynamic_triangles.data(),
-            dynamic_triangles.size() * sizeof(GpuPathtraceTriangle), RL_DYNAMIC_DRAW) ||
-        !update_edge_filter_buffer(
+            &renderer->pathtrace_dynamic_triangles_capacity, dynamic_triangles) ||
+        !upload_scene_records(
             &renderer->pathtrace_dynamic_bvh_nodes_ssbo,
-            &renderer->pathtrace_dynamic_bvh_nodes_capacity,
-            dynamic_bvh_nodes.empty() ? nullptr : dynamic_bvh_nodes.data(),
-            dynamic_bvh_nodes.size() * sizeof(GpuRadianceBvhNode), RL_DYNAMIC_DRAW)) {
+            &renderer->pathtrace_dynamic_bvh_nodes_capacity, dynamic_bvh_nodes)) {
         return false;
     }
     renderer->pathtrace_dynamic_triangle_count =
@@ -5644,7 +5757,7 @@ static void bump_stable_lighting_revision(MeshLightingSurfaceCache* surface) {
 }
 
 static void build_radiance_player_shadow_states(
-    const Dimension* dim,
+    const Dimension* dim, const RenderState* renderer, WorldPos anchor,
     std::vector<RadiancePlayerShadowState>* states) {
     states->clear();
     if (!dim) return;
@@ -5657,6 +5770,20 @@ static void build_radiance_player_shadow_states(
         states->push_back({feet, radius,
             fmaxf(radius * 2.0f, player.current_height), player.color});
     }
+    // The enclosing cylinder bounds dirty shadow texels only. Rays intersect
+    // the original transformed triangles, including UVs, in the dynamic BVH.
+    const float range = std::max(dim->fixed_lighting_radius_chunks,
+        static_cast<float>(std::max(1, renderer->lighting.lighting_radius_chunks)) + 1.5f);
+    for_each_radiance_chunk(dim, anchor.chunk, range, [&](const Chunk& chunk) {
+        for (u32 i = 0; i < chunk.mesh_count; ++i) {
+            const auto id = chunk.meshes[i];
+            const auto* mesh = arena_get(&dim->meshes, id);
+            if (!mesh || !mesh->dynamic || !mesh->visible || safe_len(resolve_mesh_emission(mesh)) > .0001f) continue;
+            const float radius = std::max(.01f, mesh->bounds_radius);
+            const auto base = worldpos_offset(mesh->origin, {0,-radius,0}, dim->chunk_size_m);
+            states->push_back({base, radius, 2*radius, resolve_mesh_color(mesh), id, radiance_mesh_signature(*mesh,id)});
+        }
+    });
 }
 
 static u64 radiance_player_shadow_state_signature(
@@ -5667,6 +5794,7 @@ static u64 radiance_player_shadow_state_signature(
         hash = radiance_hash_world_pos(hash, state.feet);
         hash = radiance_hash_float(hash, state.radius);
         hash = radiance_hash_float(hash, state.height);
+        hash = radiance_hash_add(hash, state.shape_signature);
     }
     return hash;
 }
@@ -5865,7 +5993,10 @@ static void merge_pending_player_region(
 
 static const MeshPaintSurfaceCache* lighting_surface_paint(
     const RenderState* renderer,
-    const MeshLightingSurfaceCache& surface) {
+    const MeshLightingSurfaceCache& surface, bool composite = false) {
+    // Authored diffuse surfaces store irradiance only. The final material
+    // pass samples their ink directly, so a stroke never changes the bake.
+    if (surface.separate_albedo && !composite) return nullptr;
     for (const MeshPaintSurfaceCache& paint : renderer->mesh_paint_surfaces) {
         if (paint.mesh_id != surface.mesh_id || !IsTextureValid(paint.texture)) continue;
         const float alignment = Vector3DotProduct(paint.normal, surface.normal);
@@ -6112,6 +6243,7 @@ static bool resolve_lighting_surface(
         // state whose current rectangle is the only valid one.
         surface->resolved_scene_signature = scene.signature;
         surface->resolved_emitter_signature = scene.emitter_signature;
+        surface->resolved_portal_signature = renderer->portal_transport_signature;
         surface->resolved_paint_revision = paint_signature;
         surface->resolved_camera_signature = camera_signature;
         surface->resolved_player_signature = surface->reflectivity > 0.001f
@@ -6152,6 +6284,7 @@ static bool resolve_lighting_surface(
         }
         surface->resolved_scene_signature = scene.signature;
         surface->resolved_emitter_signature = scene.emitter_signature;
+        surface->resolved_portal_signature = renderer->portal_transport_signature;
         surface->resolved_paint_revision = paint_signature;
         surface->resolved_camera_signature = camera_signature;
         surface->resolved_player_signature = surface->reflectivity > 0.001f ? player_signature : 0;
@@ -6369,6 +6502,7 @@ static void invalidate_prepared_gpu_identity(RadianceBackgroundState* state) {
     state->gpu.truncated = false;
     state->gpu.uploaded = false;
     state->gpu.cascade_ready = false;
+    state->gpu.predicted_view_ready = false;
     state->gpu.cascade_iterations_complete = 0;
 }
 
@@ -6383,8 +6517,11 @@ static RadianceSceneGpuView prepared_scene_gpu_view(const RadiancePreparedGpuSce
         prepared.triangles_ssbo,
         prepared.emitters_ssbo,
         prepared.bvh_nodes_ssbo,
-        0,
-        0,
+        // Static prewarm has no dynamic triangles. Reuse the identically
+        // laid-out read-only buffers for these two active shader blocks,
+        // with the dynamic counts below still zero.
+        prepared.triangles_ssbo,
+        prepared.bvh_nodes_ssbo,
         static_cast<int>(prepared.triangle_count),
         static_cast<int>(prepared.emitter_triangle_count),
         static_cast<int>(prepared.bvh_node_count),
@@ -6456,9 +6593,14 @@ static void update_neighbor_radiance_prewarm(
     target_anchor.dimension = view.anchor.dimension;
     target_anchor.chunk = target;
     WorldPos predicted_view_anchor = view.anchor;
-    const i32 target_dx = target.x - view.anchor.chunk.x;
-    const i32 target_dz = target.z - view.anchor.chunk.z;
-    if (target_dx != 0) {
+    // A shared entrance grid can move the lighting anchor two chunks while
+    // the physical camera only crosses one boundary. Predict that boundary.
+    const i32 target_dx = state->predicted_chunk.x - view.anchor.chunk.x;
+    const i32 target_dz = state->predicted_chunk.z - view.anchor.chunk.z;
+    if (target_dx != 0 && target_dz != 0) {
+        predicted_view_anchor.local.x = target_dx > 0 ? dim->chunk_size_m + 0.25f : -0.25f;
+        predicted_view_anchor.local.z = target_dz > 0 ? dim->chunk_size_m + 0.25f : -0.25f;
+    } else if (target_dx != 0) {
         predicted_view_anchor.local.x +=
             static_cast<float>(target_dx) * (state->selected_target_distance + 0.25f);
     } else if (target_dz != 0) {
@@ -6466,7 +6608,7 @@ static void update_neighbor_radiance_prewarm(
             static_cast<float>(target_dz) * (state->selected_target_distance + 0.25f);
     }
     const bool predicted_faces_only = !renderer->radiance_neighbor_surface_prewarm;
-    if (predicted_faces_only) {
+    if (predicted_faces_only && (target_dx == 0 || target_dz == 0)) {
         // An oblique approach reaches the seam further along its other axis.
         // Match the frustum and lighting-radius tests to that crossing position.
         const Vector3 motion = state->smoothed_camera_motion;
@@ -6766,6 +6908,8 @@ static void update_neighbor_radiance_prewarm(
     for (const RadiancePreparedSurface& prepared : gpu.surfaces) {
         if (prepared.complete) ++complete_count;
     }
+    gpu.predicted_view_ready = predicted_faces_only && candidates_built &&
+        candidate_cursor == candidates.size() && complete_count == gpu.surfaces.size();
     renderer->debug_radiance_neighbor_scene_ready = gpu.uploaded;
     renderer->debug_radiance_neighbor_cascade_ready = gpu.cascade_ready;
     renderer->debug_radiance_neighbor_surface_count = static_cast<u32>(gpu.surfaces.size());
@@ -6779,6 +6923,10 @@ static bool promote_prepared_gpu_scene(
     u64 scene_signature) {
     RadianceBackgroundState* state = radiance_background_state(renderer);
     finish_radiance_background_worker(state);
+    if (state->corner.uploaded && state->corner.signature == scene_signature &&
+        chunk_equal(state->corner.anchor, requested_anchor.chunk)) {
+        std::swap(state->gpu, state->corner);
+    }
     RadiancePreparedGpuScene& gpu = state->gpu;
     if (!gpu.uploaded || !gpu.cascade_ready ||
         gpu.dimension != requested_anchor.dimension ||
@@ -6836,6 +6984,7 @@ static void promote_prepared_surface_targets(
                 prepared.surface.texture = {};
                 destination.resolved_scene_signature = scene_signature;
                 destination.resolved_emitter_signature = prepared.surface.resolved_emitter_signature;
+                destination.resolved_portal_signature = prepared.surface.resolved_portal_signature;
                 destination.resolved_paint_revision = paint_signature;
                 destination.resolved_camera_signature = 0;
                 destination.resolved_player_signature = 0;
@@ -6994,6 +7143,8 @@ static void update_radiance_lighting(
         renderer->radiance_player_signature = 0;
         renderer->radiance_previous_players.clear();
         invalidate_prepared_gpu_identity(background);
+        std::swap(background->gpu, background->corner);
+        invalidate_prepared_gpu_identity(background);
     }
     std::vector<GpuRadianceTriangle> triangles{};
     std::vector<GpuRadianceEmitter> emitters{};
@@ -7087,7 +7238,7 @@ static void update_radiance_lighting(
     renderer->debug_radiance_emitter_ms = (GetTime() - emitter_start) * 1000.0;
 
     std::vector<RadiancePlayerShadowState> current_player_states;
-    build_radiance_player_shadow_states(dim, &current_player_states);
+    build_radiance_player_shadow_states(dim, renderer, requested_anchor, &current_player_states);
     const u64 player_pose_signature = radiance_player_shadow_state_signature(current_player_states);
     u64 player_signature = radiance_hash_world_pos(player_pose_signature, requested_anchor);
     player_signature = radiance_hash_float(player_signature, dim->chunk_size_m);
@@ -7098,7 +7249,7 @@ static void update_radiance_lighting(
         !renderer->radiance_dynamic_triangles_ssbo || !renderer->radiance_dynamic_bvh_nodes_ssbo) {
         std::vector<GpuRadianceTriangle> dynamic_triangles;
         std::vector<GpuRadianceBvhNode> dynamic_bvh_nodes;
-        build_radiance_player_meshes(current_player_states, dim->chunk_size_m,
+        build_radiance_dynamic_meshes(renderer, dim, current_player_states,
             requested_anchor, &dynamic_triangles, &dynamic_bvh_nodes);
         if (!upload_radiance_dynamic_meshes(renderer, dynamic_triangles, dynamic_bvh_nodes)) return;
         renderer->radiance_player_signature = player_signature;
@@ -7183,8 +7334,10 @@ static void update_radiance_lighting(
         player_shadow_signature, ColorToInt(dim->sky_top));
     player_shadow_signature = radiance_hash_add(
         player_shadow_signature, ColorToInt(dim->sky_bottom));
+    const u64 incident_motion = renderer->portal_pass && renderer->portal_transport_signature ?
+        renderer->portal_cache->zones[renderer->portal_pass->zone].incoming_motion : 0;
     const u64 reflection_signature = radiance_hash_add(
-        radiance_hash_add(camera_signature, player_signature), emitter_signature);
+        radiance_hash_add(camera_signature, player_signature), radiance_hash_add(emitter_signature, incident_motion));
     const u32 surface_count = static_cast<u32>(renderer->lighting_surfaces.size());
     if (!surface_count) {
         renderer->radiance_previous_players = std::move(current_player_states);
@@ -7242,15 +7395,20 @@ static void update_radiance_lighting(
     // through the usual paths, including specular camera updates.
     // The same first-time allocation limit applies when a moving or turning
     // player abruptly brings many uninitialized surfaces into the native view.
-    const bool warming = renderer->warming_destination_surfaces || renderer->portal_pass;
+    const bool warming = renderer->warming_destination_surfaces || renderer->portal_pass || dim->center_entry_lighting;
+    const bool preview = renderer->portal_pass && renderer->portal_pass->depth;
+    const bool small_preview = preview &&
+        (renderer->portal_pass->depth > 1 || renderer->native_w * renderer->native_h < 32768);
     const double warm_start=GetTime();
     bool deferred=false;
-    u32 warmed=0;
+    u32 warmed=0, refreshed=0;
     u64 warm_texels=0;
     auto admit_destination_surface=[&](const MeshLightingSurfaceCache& surface) {
         if (!warming || surface.fully_initialized) return true;
         const u64 cost=static_cast<u64>(surface.width)*surface.height;
-        if (warmed && (warmed>=8 || warm_texels+cost>24000 || GetTime()-warm_start>0.003)) {
+        if (warmed && (warmed >= (small_preview ? 2u : 8u) ||
+                       warm_texels + cost > (small_preview ? 6000u : 24000u) ||
+                       GetTime()-warm_start > (small_preview ? 0.00075 : 0.003))) {
             deferred=true;
             return false;
         }
@@ -7327,6 +7485,21 @@ static void update_radiance_lighting(
         const bool region_dirty = !valid_region_contains(surface, visible_region) ||
             desired_mip_level < surface.valid_mip_level;
         if (signatures_match && !temporal_dirty && !region_dirty) continue;
+        // Opening a link can change indirect light on hundreds of pieces of
+        // trim at once. Refresh by projected area, carrying only already-lit
+        // texels on unchanged faces. Keep the old signature so pending faces
+        // are retried. A moving local lamp alone never takes this path.
+        if (dim->center_entry_lighting && surface.resolved_scene_signature &&
+            surface.resolved_portal_signature != renderer->portal_transport_signature &&
+            surface.fully_initialized && !paint_dirty && !region_dirty &&
+            !renderer->lighting.jitter && IsRenderTextureValid(surface.texture)) {
+            if (refreshed >= 24 || (refreshed >= 4 && GetTime()-warm_start > .003)) {
+                surface.retained_diffuse_frame = renderer->radiance_frame;
+                deferred = true;
+                continue;
+            }
+            ++refreshed;
+        }
         // Any non-initial re-anchor that still has to resolve a visible face on
         // the active context is synchronous fallback work.  This includes a
         // cold/teleport crossing where no prepared context could be promoted,
@@ -7382,6 +7555,8 @@ static void update_radiance_lighting(
             const u64 submitted_texels =
                 renderer->debug_radiance_surface_texels_submitted - submitted_before;
             ++renderer->debug_radiance_surface_updates;
+            surface.incident_motion = incident_motion;
+            surface.incident_row = 0;
             if (allocated_now) ++renderer->debug_radiance_surface_allocations;
             if (sync_fallback) {
                 ++renderer->debug_radiance_neighbor_sync_fallback_surface_count;
@@ -7423,12 +7598,16 @@ static void update_radiance_lighting(
     u32 diffuse_updates = 0;
     const bool linked_room = renderer->portal_pass != nullptr;
     const u32 surface_allocation_budget = linked_room ? 12 : static_cast<u32>(std::max(2, 4 >> extra_levels));
+    // The main view and the destination share one frame deadline. Spending
+    // the full offscreen budget again for every crop stalled drawing across
+    // a doorway even when no visible surface needed a new lightmap.
     const auto offscreen_start = GetTime();
+    const double offscreen_seconds = preview ? .00045 : .0009;
     const u64 offscreen_texels = renderer->debug_radiance_surface_texels_submitted;
     renderer->warming_destination_surfaces=warming && deferred;
-    while (!deferred && considered < surface_count && diffuse_updates < budget) {
-        if (linked_room && diffuse_updates && (renderer->debug_radiance_surface_texels_submitted - offscreen_texels >= 8000 ||
-            GetTime() - offscreen_start >= .0015)) break;
+    while (!small_preview && !deferred && considered < surface_count && diffuse_updates < budget) {
+        if (linked_room && diffuse_updates && (renderer->debug_radiance_surface_texels_submitted - offscreen_texels >=
+            (preview ? 2500u : 5500u) || GetTime() - offscreen_start >= offscreen_seconds)) break;
         const u32 index = renderer->radiance_surface_cursor++ % surface_count;
         ++considered;
         MeshLightingSurfaceCache& surface = renderer->lighting_surfaces[index];
@@ -7483,7 +7662,46 @@ static void update_radiance_lighting(
                 !staged || strip.y + strip.height == surface.height)) {
             ++renderer->debug_radiance_surface_updates;
             ++diffuse_updates;
+            surface.incident_motion = incident_motion;
+            surface.incident_row = 0;
             if (allocated_now) ++renderer->debug_radiance_surface_allocations;
+        }
+    }
+
+    // Revisit indirect illumination from moving lamps in other rooms in
+    // bounded strips. Local lights, new geometry, changes in emission and
+    // specular reflections are still handled immediately above. Keep the
+    // old valid coverage until the final strip catches up after motion stops.
+    if (incident_motion && !renderer->lighting.jitter) {
+        int remaining = 4096, updates = 0;
+        for (u32 visited=0; visited<surface_count && remaining>0 && updates<8; ++visited) {
+            const auto index=renderer->incident_cursor++ % surface_count;
+            auto& s=renderer->lighting_surfaces[index];
+            if (!surface_visible[index] || (s.incident_motion==incident_motion && !s.incident_row) ||
+                s.valid_width<=0 || s.valid_height<=0 || s.valid_mip_level!=0 ||
+                s.resolved_scene_signature!=scene_signature || s.resolved_emitter_signature!=emitter_signature ||
+                s.incomplete_visible_frame==renderer->radiance_frame ||
+                s.reflectivity>.001f || !IsRenderTextureValid(s.texture)) continue;
+            const auto* paint=lighting_surface_paint(renderer,s);
+            if (s.resolved_paint_revision!=(paint ? paint->paint_hash : 0)) continue;
+            // A portal often exposes only a crop. Sweep just that rectangle so
+            // a strip never promotes uninitialised texels into valid coverage.
+            if (s.incident_row>=s.valid_height) s.incident_row=0;
+            if (s.incident_row==0) s.strip_motion=incident_motion;
+            else if (s.strip_motion!=incident_motion) s.strip_motion=0;
+            const int rows=std::min(s.valid_height-s.incident_row, std::max(1, remaining/s.valid_width));
+            const RadianceSurfaceRegion strip{s.valid_x,s.valid_y+s.incident_row,s.valid_width,rows};
+            if (!resolve_lighting_surface(renderer,dim,view,&s,volume_min,volume_size,active_scene,
+                    renderer->radiance_cascade_targets[renderer->radiance_active_target].texture,
+                    camera_signature,player_signature,&strip,true)) continue;
+            remaining-=rows*strip.width;
+            ++updates;
+            ++renderer->debug_radiance_surface_updates;
+            s.incident_row+=rows;
+            if (s.incident_row==s.valid_height) {
+                s.incident_motion=s.strip_motion;
+                s.incident_row=0;
+            }
         }
     }
 
@@ -7492,7 +7710,7 @@ static void update_radiance_lighting(
     // Only a changed multiplayer geometry signature needs new shadow work.
     const std::vector<RadiancePlayerShadowState> no_previous_players{};
     const SkyShadowDirections sky_directions =
-        emitters.empty() && current_player_states.size() == 1 && renderer->radiance_previous_players.size() <= 1
+        emitters.empty() && dim->punctual_lights.empty() && (!id_valid(dim->sky_texture_id) || dim->sky_texture_id < 32)
         ? sky_shadow_directions(renderer->lighting.shadow_samples) : SkyShadowDirections{};
     for (u32 surface_index = 0; surface_index < surface_count; ++surface_index) {
         MeshLightingSurfaceCache& surface = renderer->lighting_surfaces[surface_index];
@@ -7574,7 +7792,7 @@ static void update_radiance_lighting(
             if (left_support != right_support) return left_support;
             return left.chunk_distance < right.chunk_distance;
         });
-    const u32 player_surface_budget = static_cast<u32>(std::max(4, 12 >> extra_levels));
+    const u32 player_surface_budget = small_preview ? 0u : preview ? 3u : static_cast<u32>(std::max(4, 12 >> extra_levels));
     u32 offscreen_player_updates = 0;
     for (u32 dirty_index = 0; dirty_index < player_dirty_surfaces.size(); ++dirty_index) {
         const u32 surface_index = player_dirty_surfaces[dirty_index];
@@ -7693,7 +7911,8 @@ static void draw_lighting_surfaces(RenderState* renderer, const Dimension* dim, 
                 dim, renderer, safe_len(origin) * inverse_chunk_size) <= 0.0f) {
             ++renderer->debug_radiance_draw_origin_gated_surface_count;
         }
-        if (surface.resolved_scene_signature != renderer->radiance_scene_signature ||
+        if ((surface.resolved_scene_signature != renderer->radiance_scene_signature &&
+             surface.retained_diffuse_frame != renderer->radiance_frame) ||
             surface.incomplete_visible_frame == renderer->radiance_frame ||
             !IsRenderTextureValid(surface.texture)) {
             ++renderer->debug_radiance_draw_unresolved_surface_count;
@@ -7704,7 +7923,7 @@ static void draw_lighting_surfaces(RenderState* renderer, const Dimension* dim, 
             IsRenderTextureValid(surface.shadow_mask_texture);
         const u32 mask = dynamic_composite ? surface.shadow_mask_texture.texture.id : 0;
         const u32 detail = surface.separate_albedo ? render_texture(renderer,mesh->texture_id).id : 0;
-        const auto* ink = detail ? lighting_surface_paint(renderer,surface) : nullptr;
+        const auto* ink = detail ? lighting_surface_paint(renderer,surface,true) : nullptr;
         const u32 paint_texture = ink ? ink->texture.id : 0;
         if (bound_paint != paint_texture) {
             rlDrawRenderBatchActive();
@@ -7842,8 +8061,8 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
     if (!renderer->target_ready) renderer_ensure_target(renderer);
     bind_content_texels(renderer);
 
-    select_dimension_resources(renderer, world, dim, view);
     const PortalPass* pass=renderer->portal_pass;
+    select_dimension_resources(renderer, world, dim, view, pass && pass->depth > 1);
     const bool preview=pass && pass->depth>0;
     const bool mirrored=preview && MatrixDeterminant(pass->view_matrix)<0;
     if (pass) {
@@ -7913,9 +8132,9 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
     // Reuse the large streamed-world candidate arrays. Reallocating enough
     // storage for a radius-32 hills world every frame was measurable even
     // after frustum culling reduced the submitted mesh set.
-    static thread_local std::vector<VisibleChunkRef> visible_chunks{};
+    static thread_local std::vector<const Chunk*> sprite_chunks{};
     static thread_local std::vector<MeshPrepJob> mesh_jobs{};
-    visible_chunks.clear();
+    sprite_chunks.clear();
     mesh_jobs.clear();
     MeshCullFrustum mesh_frustum=make_mesh_cull_frustum(camera,renderer->native_w,renderer->native_h);
     if (preview) {
@@ -7927,9 +8146,6 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
         mesh_frustum.vertical_guard=std::max(Vector3Length(y+mesh_frustum.up),Vector3Length(y-mesh_frustum.up));
         mesh_frustum.depth_guard=Vector3Length(mesh_frustum.forward);
     }
-    if (visible_chunks.capacity() < dim->chunks.count) {
-        visible_chunks.reserve(dim->chunks.count);
-    }
     if (mesh_jobs.capacity() < dim->meshes.count) {
         mesh_jobs.reserve(dim->meshes.count);
     }
@@ -7937,7 +8153,15 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
         const Chunk* chunk = &dim->chunks.data[chunk_slot];
         float chunk_dist = 0.0f;
         if (!chunk_visible(dim, view.anchor.chunk, chunk->coord, &chunk_dist)) continue;
-        visible_chunks.push_back({chunk, chunk_dist});
+        ++renderer->debug_visible_chunk_count;
+        if (chunk->sprite_count) sprite_chunks.push_back(chunk);
+        if (renderer->frustum_cull_meshes && dim->portal_meshes_immutable &&
+            dim->mesh_bounds_revision == dim->mesh_topology_revision) {
+            const float half = dim->chunk_size_m * 0.5f;
+            const WorldPos center{view.anchor.dimension, chunk->coord, {half, half, half}};
+            const Vector3 relative = world_delta_meters(center, view.anchor, dim->chunk_size_m) - mesh_frustum.position;
+            if (!sphere_intersects_camera_frustum(relative, chunk->mesh_bounds_radius, mesh_frustum)) continue;
+        }
         for (u32 i = 0; i < chunk->mesh_count; ++i) {
             const MeshInstance* mesh = arena_get(&dim->meshes, chunk->meshes[i]);
             if (!mesh || !mesh->visible || mesh->ray_only ||
@@ -7946,7 +8170,6 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
             mesh_jobs.push_back({mesh, chunk_dist});
         }
     }
-    renderer->debug_visible_chunk_count = static_cast<u32>(visible_chunks.size());
     renderer->debug_visible_mesh_count = static_cast<u32>(mesh_jobs.size());
     renderer->debug_chunk_mesh_scan_ms = (GetTime() - chunk_mesh_scan_start) * 1000.0;
 
@@ -8000,17 +8223,12 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
         renderer->debug_mesh_prepare_ms = (GetTime() - mesh_prepare_start) * 1000.0;
     }
 
-    for (u32 slot = 0; slot < dim->sprites.count; ++slot) {
-        const u32 sprite_id = arena_id_at_slot(&dim->sprites, slot);
-        const SpriteInstance* sprite = &dim->sprites.data[slot];
-        Color ignored_tint{};
-        painted_sprite_texture(renderer, dim, sprite_id, sprite, &ignored_tint);
-    }
+    prepare_sprite_paint(renderer, dim);
 
     const double world_draw_start = GetTime();
     BeginTextureMode(renderer->target);
     ClearBackground(dim->sky_top);
-    if ((dim->sky_texture_id != invalid_id || preview) && renderer->sky_shader.id) {
+    if (renderer->sky_shader.id) {
         const Shader shader = renderer->sky_shader;
         const auto loc = [&](const char* name) { return cached_shader_location(renderer, shader, name); };
         const Vector3 forward = preview?pass->forward:safe_norm(camera.target-camera.position);
@@ -8022,12 +8240,9 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
         const Vector2 resolution{static_cast<float>(renderer->native_w), static_cast<float>(renderer->native_h)};
         BeginShaderMode(shader);
         SetShaderValue(shader, loc("panoramaId"), &texture_id, SHADER_UNIFORM_INT);
-        if (texture_id<0 && preview) {
+        if (texture_id < 0) {
             const Vector3 top={dim->sky_top.r/255.f,dim->sky_top.g/255.f,dim->sky_top.b/255.f};
             const Vector3 bottom={dim->sky_bottom.r/255.f,dim->sky_bottom.g/255.f,dim->sky_bottom.b/255.f};
-            const Vector3 horizon=pass->viewer_up/scale;
-            SetShaderValue(shader,loc("gradientUp"),&horizon,SHADER_UNIFORM_VEC3);
-            SetShaderValue(shader,loc("gradientForward"),&pass->viewer_forward,SHADER_UNIFORM_VEC3);
             SetShaderValue(shader,loc("gradientTop"),&top,SHADER_UNIFORM_VEC3);
             SetShaderValue(shader,loc("gradientBottom"),&bottom,SHADER_UNIFORM_VEC3);
         }
@@ -8068,6 +8283,7 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
         SceneTriangleList* scene_triangle_target = collect_scene_triangles ? &scene_triangles : nullptr;
         if (use_instances) draw_instance_batch(renderer, dim, view, instances);
         for (const MeshPrepJob& job : mesh_jobs) {
+            if (use_instances && !collect_scene_triangles && !job.mesh->draw_edges) continue;
             draw_mesh_instance_direct(
                 renderer, dim, view, camera, view_matrix, projection_matrix, near_plane,
                 &edge_list, scene_triangle_target, job.mesh, job.chunk_dist, !use_instances);
@@ -8140,8 +8356,8 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
         }
     }
 
-    for (const VisibleChunkRef& visible : visible_chunks) {
-        draw_sprites(renderer, dim, view, camera, visible.chunk);
+    for (const Chunk* chunk : sprite_chunks) {
+        draw_sprites(renderer, dim, view, camera, chunk);
     }
 
     if (renderer->depth_test_edges) {
@@ -8299,7 +8515,8 @@ static void render_portal_pass(RenderState* renderer,Dimension* dim,const Camera
             Vector3LengthSqr(entry->source.center.local-link.destination.center.local)<1e-8f) continue;
         auto& image=pass.images[i]=portal_screen_bounds(link,*dim,eye,pass);
         const float area=(image.high.x-image.low.x)*(image.high.y-image.low.y);
-        if (image.high.x<=image.low.x || image.high.y<=image.low.y || area<0.003f) continue;
+        // A closed iris draws its dark shell but needs no destination camera.
+        if (image.iris.y == 0.f || image.high.x<=image.low.x || image.high.y<=image.low.y || area<0.003f) continue;
         if (entry && entry->shape==PortalShape::flat) {
             // No part of this nested mouth lies beyond the exit plane.
             const Matrix exit_inverse=MatrixInvert(entry->destination.basis);
@@ -8387,9 +8604,6 @@ static void render_portal_pass(RenderState* renderer,Dimension* dim,const Camera
                 PortalPass child{};
                 child.depth=pass.depth+1; child.zone=static_cast<int>(zone);
                 const Matrix map=portal_linear_transform(*link);
-                child.viewer_forward=safe_norm(Vector3Transform(pass.viewer_forward,map));
-                const Vector3 right=safe_norm(Vector3CrossProduct(child.viewer_forward,{0,1,0}),{1,0,0});
-                child.viewer_up=safe_norm(Vector3CrossProduct(right,child.viewer_forward));
                 child.forward=Vector3Transform(pass.forward+pass.right*mid.x+pass.up*mid.y,map);
                 child.right=Vector3Transform(pass.right*half.x,map);
                 child.up=Vector3Transform(pass.up*half.y,map);
@@ -8431,6 +8645,8 @@ static void render_portal_pass(RenderState* renderer,Dimension* dim,const Camera
 }
 
 void renderer_render_dimension_to_target(RenderState* renderer,Dimension* dim,const CameraView& view,u32 player,World* world) {
+    // Charge this once per player frame, regardless of portal recursion.
+    drain_retired_lightmaps(renderer, 6, inactive_render_gpu_budget);
     if (!renderer->target_ready) renderer_ensure_target(renderer);
     renderer->debug_portal_zone_count=0;
     renderer->debug_portal_native_views=0;
@@ -8459,7 +8675,6 @@ void renderer_render_dimension_to_target(RenderState* renderer,Dimension* dim,co
     const float height=std::tan(renderer->fov*DEG2RAD*0.5f);
     root.right=right*(height*renderer->native_w/renderer->native_h);
     root.up=Vector3CrossProduct(right,root.forward)*height;
-    root.viewer_forward=root.forward; root.viewer_up=root.up/height;
     auto& schedule = *renderer->portal_cache;
     std::swap(schedule.previous_previews, schedule.current_previews);
     schedule.current_previews.clear();

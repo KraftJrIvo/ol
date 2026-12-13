@@ -1,5 +1,21 @@
 {
   "pixels_per_metre": 16,
+  "material_palettes": {
+    "lvl/test0/texture_01.png": {
+      "tones": [[72, 191, 191, 191], [124, 239, 239, 239]],
+      "tints": {"ffffff": [184, 142, 238], "ff0000": [240, 134, 113]}
+    },
+    "lvl/liminal0/checker.jpg": {
+      "tones": [[70, 76, 94, 107], [128, 136, 153, 159], [186, 210, 210, 199]],
+      "bands": [
+        [14, 2, 65, 81, 93],
+        [16, 1, 206, 176, 121],
+        [17, 2, 65, 81, 93],
+        [19, 1, 208, 216, 205]
+      ],
+      "angular_periods": 4
+    }
+  },
   "tiled_uv_materials": ["lvl/yn0/floor.png", "lvl/yn0/wall.png"],
   "material_repeat_metres": {
     "lvl/lvl0/cross.png": [1, 1],
@@ -41,7 +57,8 @@
     "liminal0": {
       "title": "Liminal space",
       "outputs": [["water", "water", "water_outline"]],
-      "sky": -1, "sky_color": [164, 177, 195], "fog_color": [136, 136, 136], "fog_end": 69.7},
+      "sky": -1, "sky_color": [166, 185, 200], "fog_color": [131, 151, 159],
+      "fog_end": 69.7, "diffuse_fill": 0.06},
     "neu": {
       "title": "Recursive portals",
 

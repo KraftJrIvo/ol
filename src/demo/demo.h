@@ -42,6 +42,15 @@ struct DemoFrameInput {
     bool space_pressed = false;
 };
 
+// Edges wait for the next simulation step. Held state still comes from the
+// current frame, and mouse look is applied at display rate.
+struct StepActions {
+    bool use = false, primary = false, grab = false, inventory = false;
+    bool up = false, down = false, enter = false, cancel = false;
+    float wheel = 0;
+    bool wheel_shift = false;
+};
+
 struct SavedPlayerState {
     u32 dimension_id = 0;
     bool valid = false;
@@ -143,6 +152,7 @@ struct DemoApp {
     std::array<u32, max_players> remote_dimension_ids{};
     World world{};
     RenderState renderer{};
+    Texture2D menu_backdrop{};
     NetSession net{};
     u32 dimension_id = invalid_id;
     u32 local_player_id = invalid_id;
@@ -188,10 +198,14 @@ struct DemoApp {
     u32 last_drag_mesh_id = invalid_id;
     i32 last_drag_sprite_x = 0;
     i32 last_drag_sprite_y = 0;
-    u64 input_frame = 0;
+    StepActions actions{};
+    WorldPos previous_feet{};
+    float previous_eye_height = 0;
+    bool paused_scene_ready = false;
     DemoFrameInput frame_input{};
     std::array<bool, 512> previous_key_down{};
     bool previous_mouse_left_down = false;
+    bool suppress_primary_until_release = false;
     bool landscape_streaming = false;
     u32 landscape_cube_geom = invalid_id;
     u32 landscape_window_geom = invalid_id;
@@ -213,6 +227,7 @@ struct DemoApp {
 bool demo_travel_to(DemoApp* app, u32 dimension_id, Vector3 feet, float yaw, float pitch);
 bool demo_respawn_player(DemoApp* app);
 float demo_camera_eye_height(const DemoApp* app, const PlayerEntity* player);
+CameraView demo_player_view(const DemoApp* app, const Dimension* dim, const PlayerEntity* player);
 void demo_fixed_step(DemoApp* app, float dt);
 void demo_record_world_state(DemoApp* app);
 void demo_load_profile(DemoApp* app);

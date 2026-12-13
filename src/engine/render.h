@@ -37,7 +37,9 @@ struct CameraView {
 struct SpritePaintTextureCache {
     u32 sprite_id = invalid_id;
     u32 base_texture_id = invalid_id;
-    u64 paint_revision = 0;
+    u64 paint_hash = 0;
+    u16 paint_width = 0, paint_height = 0;
+    std::vector<u32> pixels;
     Color tint = WHITE;
     Texture2D texture{};
 };
@@ -93,6 +95,8 @@ struct MeshLightingSurfaceCache {
     u64 resolved_scene_signature = 0;
     u64 resolved_emitter_signature = 0;
     u64 resolved_paint_revision = 0;
+    u64 incident_motion = 0, strip_motion = 0;
+    int incident_row = 0;
     u64 resolved_camera_signature = 0;
     u64 resolved_player_signature = 0;
     // Exact world-space player/emitter state represented by the persistent
@@ -127,6 +131,8 @@ struct MeshLightingSurfaceCache {
     u32 temporal_samples = 0;
     u64 last_update_frame = 0;
     u64 incomplete_visible_frame = 0;
+    u64 resolved_portal_signature = 0;
+    u64 retained_diffuse_frame = 0;
     RenderTexture2D texture{};
     // A persistent one-channel player-shadow multiplier. It is deliberately
     // independent from the filtered stable colour lightmap and from temporal
@@ -142,12 +148,18 @@ struct RadiancePlayerShadowState {
     float radius = 0.0f;
     float height = 0.0f;
     Color color = WHITE;
+    u32 mesh_id = invalid_id;
+    u64 shape_signature = 0;
 };
 
 // Retained between a view through a portal and the player crossing into that same room.
 struct DimensionRenderResources {
     bool warming_destination_surfaces = false;
     std::vector<SpritePaintTextureCache> sprite_paint_textures{};
+    std::unordered_map<u32, u32> sprite_paint_slots;
+    u64 sprite_paint_revision = 0;
+    std::vector<u32> painted_mesh_ids;
+    std::vector<u32> unbound_paint_indices;
     std::vector<MeshPaintSurfaceCache> mesh_paint_surfaces{};
     u64 mesh_paint_revision = 0;
     u64 mesh_paint_topology_hash = 0;
@@ -189,7 +201,7 @@ struct DimensionRenderResources {
     u64 pathtrace_scene_build_count = 0;
     bool pathtrace_scene_truncated = false;
     u32 radiance_active_target = 0;
-    u32 radiance_surface_cursor = 0;
+    u32 radiance_surface_cursor = 0, incident_cursor = 0;
     u32 radiance_cascade_temporal_samples = 0;
     u32 radiance_emitter_triangle_count = 0;
     float radiance_emitter_total_weight = 0.0f;
@@ -220,6 +232,7 @@ struct DimensionRenderResources {
 // Two visible apertures with three recursive views each, plus a recent physical room.
 constexpr size_t max_inactive_render_dimensions = 2 * portal_max_crossings + 1;
 constexpr u64 inactive_render_gpu_budget = 256ull * 1024 * 1024;
+constexpr size_t max_retired_lightmaps = 4096;
 
 struct InactiveDimensionRenderResources {
     u64 dimension_instance = 0;
@@ -236,6 +249,8 @@ struct RenderState : DimensionRenderResources {
     bool active_alternate_view = false;
     ChunkCoord active_view_chunk{}, player_view_chunk{};
     std::vector<InactiveDimensionRenderResources> inactive_dimensions;
+    std::vector<RenderTexture2D> retired_lightmaps;
+    u64 retired_lightmap_bytes = 0;
 
     struct WaterDrawCache* water_cache = nullptr;
     struct PortalPass* portal_pass=nullptr;
@@ -316,8 +331,8 @@ struct RenderState : DimensionRenderResources {
     u64 radiance_bound_buffer_generation=0;
     std::array<u32, 5> radiance_bound_scene_buffers = {
         invalid_id, invalid_id, invalid_id, invalid_id, invalid_id};
-    std::vector<u8> life_alpha{};
-    std::vector<u8> cross_alpha{};
+    std::vector<Color> life_pixels;
+    std::vector<Color> cross_pixels;
     RadianceCascadeSettings lighting{};
     // The comparison path owns a visual-radius scene. It deliberately does not
     // borrow the close radiance-cascade BVH, so increasing render radius changes

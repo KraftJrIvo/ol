@@ -102,7 +102,6 @@ struct StructureXState {
     u64 highlight_revision = 0;
     std::array<std::vector<int>, 8> drawn_puzzle_cells{};
     int hovered_puzzle = -1;
-    u64 puzzle_input_frame = ~u64(0);
     int puzzle_cursor = 0;
     int puzzle_rule = 0;
     std::array<std::vector<std::vector<int>>, 8> puzzle_future{};

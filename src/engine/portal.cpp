@@ -5,6 +5,44 @@
 
 namespace ol {
 
+float portal_iris_openness(const Portal& portal, float local_distance) {
+    return clampf(2.f * (1.f - local_distance / 5.f), portal.iris_min, portal.iris_max);
+}
+
+float portal_iris_light(const Portal& portal, float local_distance) {
+    return clampf(1.5f * (1.f - local_distance / 5.f), portal.iris_min, portal.iris_max);
+}
+
+// Mirror the contour noise in portal_view.frag for picks in the narrow
+// moving band. The 256-cell repeat makes the 1024-second phase wrap seamless.
+static float iris_noise(Vector3 p) {
+    const int x = int(std::floor(p.x)), y = int(std::floor(p.y)), z = int(std::floor(p.z));
+    auto lattice = [](int i, int j, int k) {
+        u32 v = (u32(i) & 255u) | ((u32(j) & 255u) << 8) | ((u32(k) & 255u) << 16);
+        v = (v ^ (v >> 16)) * 0x7feb352du;
+        v = (v ^ (v >> 15)) * 0x846ca68bu;
+        return float(v >> 8) / 16777216.f;
+    };
+    auto smooth = [](float t) { return t*t*(3.f - 2.f*t); };
+    const float u = smooth(p.x-x), v = smooth(p.y-y);
+    auto layer = [&](int k) {
+        return std::lerp(std::lerp(lattice(x,y,k), lattice(x+1,y,k), u),
+                         std::lerp(lattice(x,y+1,k), lattice(x+1,y+1,k), u), v);
+    };
+    return std::lerp(layer(z), layer(z+1), smooth(p.z-z));
+}
+
+static bool inside_iris(Vector3 origin, Vector3 direction, float a, float b, float open) {
+    const Vector3 impact = origin - direction*(b/a);
+    const float distance = Vector3Length(impact);
+    if (distance < std::lerp(.05f, 1.f, open)) return true;
+    if (distance >= std::lerp(.1f, 1.f, open)) return false;
+    const float phase = IsWindowReady() ? static_cast<float>(std::fmod(GetTime(), 1024.0)) : 0.f;
+    const Vector3 p = impact * (6.f/distance) + Vector3{.25f,-.5f,.25f}*phase;
+    const float n = .7f*iris_noise(p) + .3f*iris_noise(p*2.f + Vector3{13,37,19});
+    return distance < std::lerp(.05f + .05f*n*n, 1.f, open);
+}
+
 static bool frame_valid(const PortalFrame& frame) {
     if (!id_valid(frame.center.dimension)) return false;
     const Matrix& m = frame.basis;
@@ -52,7 +90,8 @@ WorldPos portal_map_avatar_feet(const Portal& portal, WorldPos feet, WorldPos ma
     return worldpos_offset(mapped_eye, {0,-eye_height,0}, destination_chunk_size);
 }
 
-const Portal* portal_first_crossing(const Dimension* dim, WorldPos before, WorldPos after, float* fraction) {
+static const Portal* first_crossing(const Dimension* dim, WorldPos before, WorldPos after,
+                                    float* fraction, const WorldPos* viewer) {
     if (!dim || before.dimension != after.dimension) return nullptr;
     const Vector3 step = world_delta_meters(after, before, dim->chunk_size_m);
     const Portal* nearest = nullptr;
@@ -76,6 +115,14 @@ const Portal* portal_first_crossing(const Dimension* dim, WorldPos before, World
             const float discriminant = b*b-a*c;
             if (a == 0 || b >= 0 || c <= 0 || discriminant <= 0) continue;
             t = c / (-b + std::sqrt(discriminant));
+            if (viewer && portal.distance_animated && t <= best) {
+                // Mask a pick with the same animated silhouette as
+                // portal_view.frag. Once admitted, use the physical shell
+                // for the destination clip and the remaining interaction reach.
+                const auto eye = world_delta_meters(*viewer, portal.source.center, dim->chunk_size_m);
+                const float open = portal_iris_openness(portal, Vector3Length(Vector3Transform(eye, inverse)));
+                if (open < 1.f && !inside_iris(origin, direction, a, b, open)) continue;
+            }
         }
         if (t > 0 && t <= best && (!nearest || t < best)) {
             nearest = &portal;
@@ -86,23 +133,29 @@ const Portal* portal_first_crossing(const Dimension* dim, WorldPos before, World
     return nearest;
 }
 
+const Portal* portal_first_crossing(const Dimension* dim, WorldPos before, WorldPos after, float* fraction) {
+    return first_crossing(dim, before, after, fraction, nullptr);
+}
+
 int portal_ray_segments(const World* world, WorldPos origin, Vector3 direction, float reach,
                         PortalRaySegment (&segments)[portal_max_crossings + 1]) {
     if (!world || !std::isfinite(reach) || reach <= 0 || Vector3LengthSqr(direction) < 1e-12f) return 0;
     direction = Vector3Normalize(direction);
+    WorldPos viewer = origin;
     float scale = 1, travelled = 0;
     int count = 0;
     while (const Dimension* dim = world_get_dimension(world, origin.dimension)) {
         const float remaining = (reach - travelled) * scale;
         const WorldPos end = worldpos_offset(origin, direction * remaining, dim->chunk_size_m);
         float fraction = 1;
-        const Portal* gate = portal_first_crossing(dim, origin, end, &fraction);
+        const Portal* gate = first_crossing(dim, origin, end, &fraction, &viewer);
         const float length = fraction * remaining;
         segments[count++] = {origin, direction, length, travelled, scale};
         if (!gate || count > portal_max_crossings) break;
         const Dimension* next = world_get_dimension(world, gate->destination.center.dimension);
         if (!next) break;
         const auto intersection = worldpos_offset(origin, direction * length, dim->chunk_size_m);
+        viewer = portal_map_position(*gate, viewer, dim->chunk_size_m, next->chunk_size_m);
         origin = portal_map_position(*gate, intersection, dim->chunk_size_m, next->chunk_size_m);
         travelled += length / scale;
         const Vector3 mapped = portal_map_vector(*gate, direction);

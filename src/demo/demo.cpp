@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <functional>
 #include <limits>
 #include <mutex>
@@ -26,7 +27,7 @@ static bool network_guest(const DemoApp* app) {
 
 static PlayerEntity* local_player(DemoApp* app, Dimension* dim);
 static void remove_remote_player(Dimension* dim, u32 player_id);
-static CameraView make_player_camera_view(DemoApp* app, Dimension* dim, const PlayerEntity* player);
+constexpr float simulation_step = 1.0f / 60.0f;
 static bool sync_session_from_network(DemoApp* app);
 bool demo_request_structure_action(DemoApp* app, int level, const std::string& action) {
     if (!network_guest(app))
@@ -91,7 +92,6 @@ static void update_previous_key(DemoApp* app, int key) {
 }
 
 static void capture_frame_input(DemoApp* app) {
-    ++app->input_frame;
     std::array<bool, 512> queued_keys{};
     for (int key = GetKeyPressed(); key != 0; key = GetKeyPressed()) {
         if (key_in_history_range(key)) queued_keys[static_cast<u32>(key)] = true;
@@ -103,6 +103,10 @@ static void capture_frame_input(DemoApp* app) {
     input.mouse_left_down = left_down;
     input.mouse_left_pressed = IsMouseButtonPressed(MOUSE_LEFT_BUTTON) || (left_down && !app->previous_mouse_left_down);
     input.mouse_left_released = IsMouseButtonReleased(MOUSE_LEFT_BUTTON) || (!left_down && app->previous_mouse_left_down);
+    if (app->suppress_primary_until_release) {
+        input.mouse_left_down = input.mouse_left_pressed = input.mouse_left_released = false;
+        app->suppress_primary_until_release = left_down;
+    }
     input.mouse_right_down = right_down;
 
     input.tab_pressed = frame_key_pressed(app, KEY_TAB, queued_keys);
@@ -120,12 +124,31 @@ static void capture_frame_input(DemoApp* app) {
     input.o_pressed = frame_key_pressed(app, KEY_O, queued_keys);
     input.space_pressed = frame_key_pressed(app, KEY_SPACE, queued_keys);
 
+    if (app->in_game && !app->paused && !app->joining_screen_active && !app->net.host_left) {
+        auto& actions = app->actions;
+        actions.primary |= input.mouse_left_pressed;
+        actions.grab |= IsMouseButtonPressed(MOUSE_RIGHT_BUTTON);
+        actions.use |= frame_key_pressed(app, KEY_E, queued_keys);
+        actions.inventory |= input.tab_pressed || frame_key_pressed(app, KEY_I, queued_keys);
+        actions.enter |= input.enter_pressed;
+        actions.cancel |= input.escape_pressed;
+        actions.up |= frame_key_pressed(app, KEY_UP, queued_keys);
+        actions.down |= frame_key_pressed(app, KEY_DOWN, queued_keys);
+        const float wheel = GetMouseWheelMove();
+        if (wheel != 0) {
+            actions.wheel += wheel;
+            actions.wheel_shift = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
+        }
+    } else {
+        app->actions = {};
+    }
     app->frame_input = input;
     app->previous_mouse_left_down = left_down;
 
     const int tracked_keys[] = {
         KEY_TAB, KEY_BACKSPACE, KEY_ESCAPE, KEY_ENTER, KEY_EQUAL, KEY_KP_ADD,
-        KEY_MINUS, KEY_KP_SUBTRACT, KEY_F3, KEY_P, KEY_F11, KEY_R, KEY_C, KEY_O, KEY_SPACE
+        KEY_MINUS, KEY_KP_SUBTRACT, KEY_F3, KEY_F5, KEY_P, KEY_F11, KEY_R, KEY_C, KEY_O, KEY_SPACE,
+        KEY_E, KEY_I, KEY_UP, KEY_DOWN
     };
     for (int key : tracked_keys) update_previous_key(app, key);
 }
@@ -309,21 +332,16 @@ static SavedSessionState* upsert_session(DemoProfile* profile, const char* name,
     const int existing = find_session_index(*profile, name);
     SavedSessionState session{};
     if (existing >= 0) {
-        session = profile->sessions[static_cast<u32>(existing)];
+        session = std::move(profile->sessions[static_cast<u32>(existing)]);
         for (int i = existing; i > 0; --i) {
-            profile->sessions[static_cast<u32>(i)] = profile->sessions[static_cast<u32>(i - 1)];
+            profile->sessions[static_cast<u32>(i)] = std::move(profile->sessions[static_cast<u32>(i - 1)]);
         }
     } else {
-        if (profile->session_count < max_saved_sessions) {
-            profile->session_count++;
-        }
+        if (profile->session_count == max_saved_sessions) return nullptr;
+        profile->session_count++;
         for (u32 i = profile->session_count - 1; i > 0; --i) {
-            profile->sessions[i] = profile->sessions[i - 1];
+            profile->sessions[i] = std::move(profile->sessions[i - 1]);
         }
-        session = SavedSessionState{};
-        session.valid = true;
-        copy_text(session.name, sizeof(session.name), name);
-        copy_world_name(session.world_name, sizeof(session.world_name), world_name);
     }
 
     session.valid = true;
@@ -333,7 +351,7 @@ static SavedSessionState* upsert_session(DemoProfile* profile, const char* name,
     } else if (!session.world_name[0]) {
         copy_world_name(session.world_name, sizeof(session.world_name), world_playground_name);
     }
-    profile->sessions[0] = session;
+    profile->sessions[0] = std::move(session);
     return &profile->sessions[0];
 }
 
@@ -364,7 +382,7 @@ static void remove_session_at(DemoApp* app, int index) {
     copy_text(removed_name, sizeof(removed_name), app->profile.sessions[static_cast<u32>(index)].name);
 
     for (u32 i = static_cast<u32>(index); i + 1 < app->profile.session_count; ++i) {
-        app->profile.sessions[i] = app->profile.sessions[i + 1];
+        app->profile.sessions[i] = std::move(app->profile.sessions[i + 1]);
     }
     if (app->profile.session_count > 0) {
         app->profile.session_count--;
@@ -673,7 +691,11 @@ static void sync_profile_from_app(DemoApp* app) {
 }
 
 static bool write_profile_snapshot(const DemoProfile& profile) {
-    std::FILE* file = std::fopen("ol_state.txt", "w");
+    // Publish only a complete snapshot. A failed background write must leave
+    // the previous set of sessions usable.
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const std::string temp = "ol_state.txt." + std::to_string(stamp) + ".tmp";
+    std::FILE* file = std::fopen(temp.c_str(), "wx");
     if (!file) return false;
 
     char encoded[128]{};
@@ -760,7 +782,13 @@ static bool write_profile_snapshot(const DemoProfile& profile) {
     bool write_failed = std::ferror(file) != 0;
     if (std::fflush(file) != 0) write_failed = true;
     const bool close_failed = std::fclose(file) != 0;
-    return !write_failed && !close_failed;
+    std::error_code error;
+    if (!write_failed && !close_failed) {
+        std::filesystem::rename(temp, "ol_state.txt", error);
+        if (!error) return true;
+    }
+    std::remove(temp.c_str());
+    return false;
 }
 
 struct ProfileSaveWorker {
@@ -1161,13 +1189,12 @@ static void unload_streamed_chunk(Dimension* dim, StreamedWorldChunk* chunk) {
 }
 
 static Color landscape_ground_color(float height, float noise) {
-    if (height > 3.8f) return {118, 132, 128, 255};
-    if (height > 2.2f) return {112, 144, 105, 255};
-    if (height < -0.15f) return {96, 132, 126, 255};
-    const unsigned char r = static_cast<unsigned char>(clampf(92.0f + noise * 28.0f, 0.0f, 255.0f));
-    const unsigned char g = static_cast<unsigned char>(clampf(132.0f + noise * 34.0f, 0.0f, 255.0f));
-    const unsigned char b = static_cast<unsigned char>(clampf(86.0f + noise * 20.0f, 0.0f, 255.0f));
-    return {r, g, b, 255};
+    // Vary the grass palette continuously by elevation and moisture.
+    const float upland = smoothstep01((height + 0.7f) / 4.5f);
+    const float meadow = noise * 14.0f;
+    return {static_cast<u8>(124 + 32 * upland + meadow),
+            static_cast<u8>(153 + 13 * upland + meadow),
+            static_cast<u8>(108 - 22 * upland + meadow * 0.5f), 255};
 }
 
 enum HouseEdgeGroup : u8 {
@@ -1337,7 +1364,7 @@ static void generate_landscape_chunk(DemoApp* app, Dimension* dim, StreamedWorld
             const float cz = min_z + (static_cast<float>(z) + 0.5f) * tile;
             const float top = has_building ? foundation_y : landscape_height(cx, cz);
             const float h = fmaxf(0.35f, top - terrain_bottom);
-            const float n = value_noise(cx, cz, 0.11f, 331);
+            const float n = value_noise(cx, cz, 0.035f, 331);
             add_streamed_box(
                 app,
                 dim,
@@ -1673,6 +1700,8 @@ bool demo_respawn_player(DemoApp* app) {
     player->on_ground = false;
     player->aim_ray_active = false;
     player_sync_masses_to_pose(dim, player, spawn);
+    app->previous_feet = {};
+    app->last_drag_pixel_valid = false;
     mark_profile_dirty(app);
     return true;
 }
@@ -1975,9 +2004,8 @@ static void generate_hills_world(DemoApp* app) {
     dim->render_radius_chunks = 5;
     dim->quality_render_radius_chunks = 3;
     dim->ambient = 0.54f;
-    dim->sky_top = {112, 158, 214, 255};
-    dim->sky_bottom = {214, 230, 238, 255};
-    dim->fog_color = {180, 202, 212, 255};
+    dim->sky_top = {100, 157, 217, 255};
+    dim->sky_bottom = dim->fog_color = {221, 232, 229, 255};
     apply_profile_render_radius(app, dim);
 
     MeshGeometry cube = make_box_geometry("stream cube", {1.0f, 1.0f, 1.0f});
@@ -2009,6 +2037,10 @@ static bool in_structure(const DemoApp* app) {
 void demo_generate_world(DemoApp* app) {
     const bool direct_start=app->explicit_world_start;
     app->explicit_world_start=false;
+    app->actions = {};
+    app->previous_feet = {};
+    app->last_drag_pixel_valid = false;
+    app->paused_scene_ready = false;
     char normalized[32]{};
     copy_world_name(normalized, sizeof(normalized), app->world_name);
     copy_text(app->world_name, sizeof(app->world_name), normalized);
@@ -2137,6 +2169,7 @@ static bool travel_to_position(DemoApp* app, WorldPos dest, float yaw, float pit
     player->aim_ray_active = false;
     player->jump_start_feet = dest;
     player_sync_masses_to_pose(to, player, dest);
+    app->previous_feet = {};
     app->last_drag_pixel_valid = false;
     app->landscape_streaming = id == app->hills_dimension;
     if (app->landscape_streaming)
@@ -2184,9 +2217,11 @@ void demo_init(DemoApp* app) {
     InitWindow(1280, 720, "OL");
     SetExitKey(KEY_NULL);
     SetWindowState(FLAG_WINDOW_RESIZABLE);
+    SetWindowMinSize(560, 400);
     set_fullscreen_enabled(app, app->profile.fullscreen, false);
     SetTargetFPS(120);
     renderer_init(&app->renderer);
+    app->menu_backdrop = demo_load_menu_backdrop();
     apply_profile_lighting_settings(app);
     net_init(&app->net);
 }
@@ -2196,6 +2231,7 @@ void demo_shutdown(DemoApp* app) {
     demo_record_world_state(app);
     demo_save_profile(app);
     stop_profile_save_worker(app);
+    if (IsTextureValid(app->menu_backdrop)) UnloadTexture(app->menu_backdrop);
     net_shutdown(&app->net);
     renderer_shutdown(&app->renderer);
     CloseWindow();
@@ -2231,11 +2267,20 @@ void demo_draw_menu(DemoApp* app) {
         world_choice_count,
         app->session_scroll,
         app->deleting_session_index,
-        delete_progress, app->world_scroll
+        delete_progress, app->world_scroll, app->menu_backdrop, app->net.steam_available
     });
 }
 
+// A press that committed a menu choice must not paint, activate a button
+// or throw the selected object when the gameplay cursor returns.
+static void consume_menu_click(DemoApp* app) {
+    app->suppress_primary_until_release |= app->frame_input.mouse_left_down;
+    app->frame_input.mouse_left_down = app->frame_input.mouse_left_pressed = false;
+    app->actions.primary = false;
+}
+
 static void enter_game(DemoApp* app) {
+    consume_menu_click(app);
     if (IsWindowReady() && std::strcmp(app->world_name,world_playground_name) &&
         !is_landscape_world(app->world_name) && !is_cave_world(app->world_name)) {
         BeginDrawing();
@@ -2269,7 +2314,15 @@ void demo_select_world(DemoApp* app, const char* world_name) {
 }
 
 bool demo_prepare_host_session(DemoApp* app) {
+    if (!app->session_name[0]) {
+        std::snprintf(app->net.status, sizeof(app->net.status), "Enter a session name.");
+        return false;
+    }
     const auto* existing = find_session(&app->profile, app->session_name);
+    if (!existing && app->profile.session_count == max_saved_sessions) {
+        std::snprintf(app->net.status, sizeof(app->net.status), "Session list full. Remove a session first.");
+        return false;
+    }
     if (existing && !same_world_layout(existing->world_name, app->world_name)) {
         // Different single-world layouts reuse dimension zero. Keep their saved objects
         // and player positions keyed separately when a host switches the map.
@@ -2349,7 +2402,7 @@ static void update_session_delete_hold(DemoApp* app) {
 }
 
 static void update_menu(DemoApp* app) {
-    if (app->worlds_open) {
+    if (app->worlds_open && world_choice_count > max_visible_world_rows) {
         const float wheel = GetMouseWheelMove();
         app->world_scroll = std::clamp(app->world_scroll + (wheel < 0) - (wheel > 0), 0,
             static_cast<int>(world_choice_count - max_visible_world_rows));
@@ -2372,13 +2425,16 @@ static void update_menu(DemoApp* app) {
             GetMousePosition());
         app->dragged_menu_control = menu_control_none;
 
+        if (hit.control != menu_control_color && hit.control != menu_control_color_r &&
+            hit.control != menu_control_color_g && hit.control != menu_control_color_b)
+            app->color_picker_open = false;
         if (hit.control == menu_control_player) {
             app->active_menu_field = menu_input_player;
             app->sessions_open = false;
             app->worlds_open = false;
         } else if (hit.control == menu_control_session) {
             app->active_menu_field = menu_input_session;
-            app->worlds_open = false;
+            app->sessions_open = app->worlds_open = false;
         } else if (hit.control == menu_control_session_dropdown) {
             app->sessions_open = !app->sessions_open;
             app->worlds_open = false;
@@ -2414,7 +2470,7 @@ static void update_menu(DemoApp* app) {
         } else if (hit.control == menu_control_host) {
             host_game(app);
             return;
-        } else if (hit.control == menu_control_join) {
+        } else if (hit.control == menu_control_join && app->net.steam_available) {
             join_game(app);
             return;
         } else if (hit.control == menu_control_color_r || hit.control == menu_control_color_g || hit.control == menu_control_color_b) {
@@ -2447,10 +2503,11 @@ static void update_menu(DemoApp* app) {
         app->active_menu_field = app->active_menu_field == menu_input_player ? menu_input_session : menu_input_player;
         app->sessions_open = false;
         app->worlds_open = false;
+        app->color_picker_open = false;
     }
 
     size_t cap = 0;
-    char* text = active_menu_text(app, &cap);
+    char* text = app->color_picker_open ? nullptr : active_menu_text(app, &cap);
     int c = GetCharPressed();
     bool text_changed = false;
     while (c) {
@@ -2599,11 +2656,11 @@ static bool demo_texture_pixel_is_opaque(const DemoApp* app, u32 texture_id, i32
         const auto offset=texels[texture_id*3];
         return (texels[offset + static_cast<size_t>(y)*texture->width + x] >> 24) >= 128;
     }
-    const std::vector<u8>* alpha = nullptr;
-    if (texture_id == render_texture_life) alpha = &app->renderer.life_alpha;
-    else if (texture_id == render_texture_cross) alpha = &app->renderer.cross_alpha;
-    if (!alpha || alpha->size() != static_cast<size_t>(texture->width) * static_cast<size_t>(texture->height)) return true;
-    return (*alpha)[static_cast<size_t>(y) * static_cast<size_t>(texture->width) + static_cast<size_t>(x)] >= 128;
+    const std::vector<Color>* pixels = nullptr;
+    if (texture_id == render_texture_life) pixels = &app->renderer.life_pixels;
+    else if (texture_id == render_texture_cross) pixels = &app->renderer.cross_pixels;
+    if (!pixels || pixels->size() != static_cast<size_t>(texture->width) * texture->height) return true;
+    return (*pixels)[static_cast<size_t>(y) * texture->width + x].a >= 128;
 }
 
 struct SpriteRayQuad {
@@ -2766,7 +2823,11 @@ InteractionRay demo_interaction_ray(DemoApp* app, WorldPos origin, Vector3 direc
 }
 
 static bool paint_targeted_pixel(DemoApp* app, Dimension* dim, WorldPos ray_start, const InteractionRay& hit, Color color) {
-    if (!app || !dim || (!id_valid(hit.mesh_id) && !id_valid(hit.sprite_id))) return false;
+    if (!app) return false;
+    if (!dim || (!id_valid(hit.mesh_id) && !id_valid(hit.sprite_id))) {
+        app->last_drag_pixel_valid = false;
+        return false;
+    }
     if (app->last_drag_pixel_valid && (app->last_drag_pixel_center.dimension != ray_start.dimension ||
         app->last_drag_mesh_id != hit.mesh_id || app->last_drag_sprite_id != hit.sprite_id))
         app->last_drag_pixel_valid = false;
@@ -2965,7 +3026,9 @@ static void apply_received_paint_pixels(DemoApp* app, Dimension* dim) {
 }
 
 static bool erase_targeted_pixels(DemoApp* app, Dimension* dim, WorldPos ray_start, const InteractionRay& hit) {
-    if (!app || !dim || (!id_valid(hit.mesh_id) && !id_valid(hit.sprite_id))) return false;
+    if (!app) return false;
+    app->last_drag_pixel_valid = false;
+    if (!dim || (!id_valid(hit.mesh_id) && !id_valid(hit.sprite_id))) return false;
     PaintedPixel target{};
     target.center = worldpos_offset(ray_start, hit.point, dim->chunk_size_m);
     target.normal = hit.normal;
@@ -3024,7 +3087,7 @@ static void update_player_aim_ray(DemoApp* app, Dimension* dim, PlayerEntity* pl
         return;
     }
 
-    const CameraView view = make_player_camera_view(app, dim, player);
+    const CameraView view = demo_player_view(app, dim, player);
     const WorldPos ray_start = worldpos_offset(view.anchor, {0.0f, view.eye_height, 0.0f}, dim->chunk_size_m);
     const Vector3 ray_dir = forward_from_angles(view.yaw, view.pitch);
     const InteractionRay hit = demo_interaction_ray(app, ray_start, ray_dir, paint_max_ray_dist_m, player);
@@ -3075,11 +3138,13 @@ void demo_fixed_step(DemoApp* app, float dt) {
     if (app->net.lobby_owner)
         structure_x_service_remote(app, dt);
     if (id_valid(app->structure_dimensions.front())) {
+        const bool modal = structure_x_modal(app);
         structure_x_update(app, dim, dt);
+        if (modal && !structure_x_modal(app)) consume_menu_click(app);
         dim = world_get_dimension(&app->world, app->dimension_id);
-        if (structure_x_modal(app))
-            return;
     }
+    app->actions = {};
+    if (!dim || structure_x_modal(app)) return;
     update_cave_emissive_animation(app, dim, dt);
     PlayerEntity* player = local_player(app, dim);
     if (!player)
@@ -3202,6 +3267,7 @@ static void apply_net_player_state_to_local(DemoApp* app, Dimension* dim, Player
     saved.valid = true;
     saved.peer_id = local_player_peer_id(app);
     apply_saved_player_state(dim, app->dimension_id, player, saved, false);
+    app->previous_feet = {};
 }
 
 void demo_record_world_state(DemoApp* app) {
@@ -3556,6 +3622,9 @@ static bool only_local_player(const DemoApp* app) {
 
 static void pause_game(DemoApp* app) {
     app->paused = true;
+    app->actions = {};
+    app->last_drag_pixel_valid = false;
+    app->paused_scene_ready = false;
     app->mouse_captured = false;
     app->input = {};
     app->dragged_pause_control = pause_control_none;
@@ -3563,7 +3632,9 @@ static void pause_game(DemoApp* app) {
 }
 
 static void resume_game(DemoApp* app) {
+    consume_menu_click(app);
     app->paused = false;
+    app->previous_feet = {};
     app->mouse_captured = true;
     app->blocking_screen_cursor_released = false;
     app->input = {};
@@ -3597,17 +3668,25 @@ float demo_camera_eye_height(const DemoApp* app, const PlayerEntity* player) {
     return player->eye_height + player->camera_y_offset + (app->profile.head_bob ? player->head_bob : 0.f);
 }
 
-static CameraView make_player_camera_view(DemoApp* app, Dimension* dim, const PlayerEntity* player) {
+CameraView demo_player_view(const DemoApp* app, const Dimension* dim, const PlayerEntity* player) {
     CameraView view{};
     view.anchor = player_feet_pos(dim, player);
     view.eye_height = demo_camera_eye_height(app, player);
+    // Interpolate the last completed step in chunk-relative coordinates. Never
+    // sweep across a teleport or a respawn. The brush uses this same view.
+    if (!app->paused && app->previous_feet.dimension == view.anchor.dimension) {
+        const float blend = clampf(app->fixed_accum / simulation_step, 0, 1);
+        const Vector3 delta = world_delta_meters(view.anchor, app->previous_feet, dim->chunk_size_m);
+        view.anchor = worldpos_offset(app->previous_feet, delta * blend, dim->chunk_size_m);
+        view.eye_height = lerp_float(app->previous_eye_height, view.eye_height, blend);
+    }
     view.yaw = player->yaw;
     view.pitch = player->pitch;
     return view;
 }
 
 static void draw_game_scene(DemoApp* app, Dimension* dim, PlayerEntity* player, bool allow_copy_view, bool present_to_screen) {
-    CameraView view = make_player_camera_view(app, dim, player);
+    CameraView view = demo_player_view(app, dim, player);
     view.show_crosshair = !(in_structure(app) || structure_x_uses_pointer(app));
     if (allow_copy_view && app->frame_input.o_pressed) copy_current_view_to_clipboard(dim, view);
     renderer_ensure_target(&app->renderer);
@@ -3624,7 +3703,16 @@ static void draw_game_scene(DemoApp* app, Dimension* dim, PlayerEntity* player, 
 }
 
 static void draw_pause(DemoApp* app, Dimension* dim, PlayerEntity* player) {
-    draw_game_scene(app, dim, player, false, false);
+    // Solo pause keeps the last resolved world until the player previews a
+    // setting or resizes the window. Multiplayer continues to simulate and draw.
+    const bool solo = only_local_player(app);
+    if (!solo || !app->paused_scene_ready || IsWindowResized() ||
+        app->frame_input.mouse_left_down || app->frame_input.mouse_left_released ||
+        app->frame_input.f11_pressed ||
+        (app->landscape_streaming && (app->debug_landscape_chunks_loaded || app->debug_landscape_chunks_unloaded))) {
+        draw_game_scene(app, dim, player, false, false);
+        app->paused_scene_ready = solo;
+    }
     demo_draw_pause_overlay_screen(PauseScreen{
         &app->renderer,
         static_cast<int>(floorf(app->renderer.fov + 0.5f)),
@@ -3802,6 +3890,10 @@ static void update_pause_menu(DemoApp* app, Dimension* dim) {
         } else if (app->dragged_pause_control == pause_control_render_radius) {
             const int radius = demo_pause_value_from_mouse(pause_control_render_radius, GetMousePosition());
             set_dimension_render_radius(app, dim, radius, true);
+            for (u32 i = 0; i < app->world.dimensions.count; ++i) {
+                auto* other = &app->world.dimensions.data[i];
+                if (other != dim) apply_profile_render_radius(app, other);
+            }
         } else if (app->dragged_pause_control == pause_control_lighting_probe_levels) {
             const int value = demo_pause_value_from_mouse(pause_control_lighting_probe_levels, GetMousePosition());
             if (app->renderer.lighting.probe_extra_levels != value) {
@@ -3848,14 +3940,19 @@ static void update_pause_menu(DemoApp* app, Dimension* dim) {
 
 static void tick_game_simulation(DemoApp* app, float frame_time) {
     app->fixed_accum += fminf(frame_time, 0.05f);
-    constexpr float fixed_dt = 1.0f / 60.0f;
     u32 steps = 0;
-    while (app->fixed_accum >= fixed_dt && steps < 3) {
-        demo_fixed_step(app, fixed_dt);
-        app->fixed_accum -= fixed_dt;
+    while (app->fixed_accum >= simulation_step && steps < 3) {
+        const auto* dim = world_get_dimension(&app->world, app->dimension_id);
+        const auto* player = dim ? arena_get(&dim->players, app->local_player_id) : nullptr;
+        if (player) {
+            app->previous_feet = player_feet_pos(dim, player);
+            app->previous_eye_height = demo_camera_eye_height(app, player);
+        }
+        demo_fixed_step(app, simulation_step);
+        app->fixed_accum -= simulation_step;
         ++steps;
     }
-    if (app->fixed_accum >= fixed_dt) {
+    if (app->fixed_accum >= simulation_step) {
         app->fixed_accum = 0.0f;
     }
 }
@@ -4031,47 +4128,31 @@ static void update_game(DemoApp* app) {
     if (update_joining_screen(app, dim, player)) return;
     if (!app->paused && app->frame_input.escape_pressed && !(in_structure(app) && structure_x_modal(app))) {
         pause_game(app);
+    } else if (app->paused) {
+        update_pause_menu(app, dim);
+        if (!app->in_game) return;
+    }
+    if (app->paused) {
+        app->input = {};
         if (only_local_player(app)) {
             app->fixed_accum = 0.0f;
         } else {
             tick_game_simulation(app, GetFrameTime());
-        dim = world_get_dimension(&app->world,app->dimension_id); player = local_player(app,dim);
+            dim = world_get_dimension(&app->world, app->dimension_id);
+            player = dim ? local_player(app, dim) : nullptr;
+            if (!player) return;
         }
         demo_update_landscape_streaming(app, dim, player);
         player->aim_ray_active = false;
         if (demo_update_network_state(app)) {
             dim = world_get_dimension(&app->world, app->dimension_id);
-            player = local_player(app, dim);
-            if (!dim || !player) return;
+            player = dim ? local_player(app, dim) : nullptr;
+            if (!player) return;
+            app->paused_scene_ready = false;
         }
         if (update_host_left_screen(app)) return;
         draw_pause(app, dim, player);
         return;
-    } else if (app->paused) {
-        update_pause_menu(app, dim);
-        if (!app->in_game) return;
-
-        app->input = {};
-        if (app->paused) {
-            if (only_local_player(app)) {
-                app->fixed_accum = 0.0f;
-            } else {
-                tick_game_simulation(app, GetFrameTime());
-                dim = world_get_dimension(&app->world, app->dimension_id);
-                player = dim ? local_player(app, dim) : nullptr;
-                if (!player) return;
-            }
-            demo_update_landscape_streaming(app, dim, player);
-            player->aim_ray_active = false;
-            if (demo_update_network_state(app)) {
-                dim = world_get_dimension(&app->world, app->dimension_id);
-                player = local_player(app, dim);
-                if (!dim || !player) return;
-            }
-            if (update_host_left_screen(app)) return;
-            draw_pause(app, dim, player);
-            return;
-        }
     }
 
     if (app->frame_input.plus_pressed) {
@@ -4102,7 +4183,9 @@ static void update_game(DemoApp* app) {
     if (!in_structure(app) || !structure_x_modal(app)) collect_input(app, player);
     else app->input = {};
     tick_game_simulation(app, GetFrameTime());
-        dim = world_get_dimension(&app->world,app->dimension_id); player = local_player(app,dim);
+    dim = world_get_dimension(&app->world, app->dimension_id);
+    player = dim ? local_player(app, dim) : nullptr;
+    if (!player) return;
     demo_update_landscape_streaming(app, dim, player);
     if (!structure_x_uses_pointer(app)) update_player_aim_ray(app, dim, player);
     else {
@@ -4123,7 +4206,11 @@ bool demo_update_and_draw(DemoApp* app) {
     if (WindowShouldClose()) return false;
     capture_frame_input(app);
     if (app->frame_input.f11_pressed) toggle_fullscreen_setting(app);
-    if (!app->in_game && app->frame_input.escape_pressed) return false;
+    if (!app->in_game && app->frame_input.escape_pressed) {
+        if (!app->sessions_open && !app->worlds_open && !app->color_picker_open) return false;
+        app->sessions_open = app->worlds_open = app->color_picker_open = false;
+        cancel_session_delete(app);
+    }
     if (!app->in_game) {
         update_menu(app);
         autosave_profile_if_needed(app);

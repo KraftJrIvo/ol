@@ -8503,15 +8503,20 @@ bool run_menu_visual_test() {
     RenderTexture2D target = LoadRenderTexture(900, 560);
     SetTextureFilter(target.texture, TEXTURE_FILTER_POINT);
     BeginTextureMode(target);
-    ol::demo_draw_menu_contents(ol::MenuScreen{
+    ol::MenuScreen menu{
         &renderer,
         "player",
         "playground",
         "hills",
         "Offline build; Steamworks disabled",
         {90, 180, 255, 255}
-    });
+    };
+    menu.backdrop = ol::demo_load_menu_backdrop();
+    ol::demo_draw_menu_contents(menu);
     EndTextureMode();
+    const bool backdrop_ready = IsTextureValid(menu.backdrop);
+    if (backdrop_ready) UnloadTexture(menu.backdrop);
+    const auto last_world = ol::demo_menu_hit_test(false, false, true, 0, 0, 10, {365, 522});
 
     Image img = LoadImageFromTexture(target.texture);
     ImageFlipVertical(&img);
@@ -8591,6 +8596,9 @@ bool run_menu_visual_test() {
     CloseWindow();
 
     const bool ok = expect_true(exported, "Menu smoke image exported") &&
+                    expect_true(backdrop_ready, "Menu uses the embedded Hub capture") &&
+                    expect_true(last_world.control == ol::menu_control_world_item && last_world.world_index == 9,
+                        "The last School area is directly selectable in the menu") &&
                     expect_true(bright > 500, "Menu smoke image contains large readable text") &&
                     expect_true(color_swatch > 300, "Menu smoke image contains player color swatch") &&
                     expect_true(pause_exported, "Pause smoke image exported") &&
@@ -8641,6 +8649,8 @@ bool test_hills_house_block_contact_keeps_floor_support() {
 
 } // namespace
 
+int audit_structure_interactions();
+int run_world_tour(bool interactions_only);
 int run_portal_appearance_tests();
 int run_portal_session_lifecycle_tests();
 int run_portal_crossing_benchmark(bool smooth_turn, bool present, float lateral_offset);
@@ -8651,6 +8661,9 @@ bool run_portcube_control_test();
 bool run_structure_puzzle_tests();
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--interaction-audit") == 0) return audit_structure_interactions();
+    if (argc == 2 && std::strcmp(argv[1], "--world-tour") == 0) return run_world_tour(false);
+    if (argc == 2 && std::strcmp(argv[1], "--interaction-timing") == 0) return run_world_tour(true);
     if (argc == 2 && std::strcmp(argv[1], "--portal-session-lifecycle") == 0) return run_portal_session_lifecycle_tests();
     if (argc == 2 && std::strcmp(argv[1], "--portal-appearance") == 0) return run_portal_appearance_tests();
     if (argc >= 2 && std::strcmp(argv[1], "--portal-crossing-benchmark") == 0) {
