@@ -334,6 +334,12 @@ struct RenderState : DimensionRenderResources {
     std::vector<Color> life_pixels;
     std::vector<Color> cross_pixels;
     RadianceCascadeSettings lighting{};
+    // One-pass raster lighting with cached shadows for low-power graphics.
+    // The master lighting switch and reference renderer take precedence.
+    bool fast_lighting = false;
+    struct FastLightingCache* fast_cache = nullptr;
+    u32 debug_fast_lights = 0;
+    u32 debug_fast_shadow_passes = 0;
     // The comparison path owns a visual-radius scene. It deliberately does not
     // borrow the close radiance-cascade BVH, so increasing render radius changes
     // the reference image without changing normal lighting cost.

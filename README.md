@@ -1,6 +1,6 @@
 # OL
 
-OL is a C++20 first-person engine built on raylib. It hosts connected 3D worlds with chunk-relative coordinates, fixed-step physics, radiance cascades and an independent path-traced reference renderer.
+OL is a C++20 first-person engine built on raylib. It hosts connected 3D worlds with chunk-relative coordinates, fixed-step physics, portals and looping areas. Studio lets players build together while the game runs.
 
 ## Play
 
@@ -35,9 +35,21 @@ F5 reloads the current Structure-X room. In a solo or hosted game it resets the 
 
 The cube codes are **000** starting corridor, **001** test chamber, **002** apartment, **003** liminal space, **010** recursive portals and **900** symbol puzzles. In the starting corridor, follow it to the cube, walk around to its numbered face, then use the arrows above or below each digit. Press the button on top and walk into the sphere. The source revisions and asset conversion details are in [Structure-X](docs/licenses/Structure-X.md) and [School](docs/licenses/School.md).
 
+## Studio
+
+Press **F2** during play to build in first person. Select a tool with **1–9** or the wheel. Left-click to place, right-click to select, middle-click to copy and R to rotate. **Tab** switches between first person and the full editor. Press F2 to resume play.
+
+Choose **studio** for a blank starting pad with the existing worlds available. Use the area menu to add a blank space or start from one of 15 layouts. Choose **Build** for architecture and **Systems** for portals, loops, lighting and switches. In the free camera, right-drag to look, use WASD and Q/E to fly, and click to place. The [Studio guide](docs/studio.md) explains controls, multiplayer editing, save limits and how to make a passage.
+
+Use the Steam editions of the same version to collaborate. The host can turn **Co-edit** on and off. The host's session stores accepted changes in `ol_state.txt`. Keep a copy of that file before switching versions.
+
 ## Rendering
 
-Mesh lighting uses exact-triangle static/dynamic BVH path tracing, a compact moving
+The [engine review](docs/interactive-worlds.md) includes frame times on discrete and integrated graphics, a comparison with Godot and instructions for repeating the tests.
+
+The pause menu offers **Fast** and **Cascades**. **Light** turns the chosen mode on or off. Start with Fast on integrated graphics. Fast uses cached sky and lamp shadows, lit sprites and one-hop portal lighting. It evaluates up to eight local lights, shadows up to four and renders the most prominent nearby mirror at up to 384 pixels wide. Small portal previews have simplified lighting. Mirror images omit nested portals and other mirrors. Cascades has its own quality controls, and **P** switches to the independent path-traced comparison.
+
+Cascade mesh lighting uses exact-triangle static/dynamic BVH path tracing, a compact moving
 emitter buffer, an infinite emissive sky, and world-anchored radiance cascades.
 Animated lights refresh the probes immediately. With jitter disabled, static
 lighting reuses the probe atlas while the camera and players move within a chunk.
@@ -116,6 +128,11 @@ Individual tests:
 
 ```powershell
 build\ol_tests.exe --physics
+build\ol_tests.exe --controller-sweep
+build\ol_tests.exe --editor
+build\ol_tests.exe --studio
+build\ol_tests.exe --world-tour-fast
+build\ol_tests.exe --adapter fast full large
 build\ol_tests.exe --visual
 build\ol_tests.exe --menu
 build\ol_tests.exe --interaction-audit

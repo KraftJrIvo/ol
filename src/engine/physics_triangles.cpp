@@ -114,6 +114,7 @@ void dimension_add_static_triangle(Dimension* dim, WorldPos origin, Vector3 a, V
     const auto low = Vector3Min(a,Vector3Min(b,c)), high=Vector3Max(a,Vector3Max(b,c));
     const u32 index=static_cast<u32>(dim->static_triangles.size());
     dim->static_triangles.push_back({origin,a,b,c,cross/area,low,high});
+    physics_wake_contacts(&dim->physics);
     const auto lo=worldpos_offset(origin,low,dim->chunk_size_m).chunk;
     const auto hi=worldpos_offset(origin,high,dim->chunk_size_m).chunk;
     if (chunk_count(lo,hi)>512) {

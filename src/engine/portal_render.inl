@@ -15,14 +15,13 @@ struct PortalStaticRegion {
 // light entering the doorway. Recheck only on edits. The newest per-chunk
 // revision captures insertions and changes. The count also catches the last
 // mesh disappearing from a chunk, even when its entire record was removed.
-static u64 portal_region_revision(const Dimension& dim, PortalStaticRegion& region, u64 identity) {
+static u64 portal_region_revision(const Dimension& dim, PortalStaticRegion& region, u64 identity, float radius) {
     if (!dim.portal_meshes_immutable || dim.mesh_bounds_revision != dim.mesh_topology_revision) {
         region.near_revision=dim.mesh_topology_revision;
         return dim.mesh_topology_revision;
     }
     const u64 key=radiance_hash_add(identity,dim.mesh_topology_revision);
     if (region.checked_topology==key) return region.local_revision;
-    const float radius=static_cast<float>(std::max(1,dim.render_radius_chunks));
     u64 newest=0, count=0, near_newest=0, near_count=0;
     for (u32 i=0;i<dim.chunks.count;++i) {
         const auto& chunk=dim.chunks.data[i];
@@ -61,6 +60,7 @@ struct PortalImage {
 };
 struct PortalPass {
     int depth=0, zone=0;
+    bool reflection=false;
     WorldPos avatar_feet{};
     float avatar_eye_height=0;
     Vector3 forward{}, right{}, up{}; // ray to NDC (x,y) = forward + x*right + y*up
@@ -80,6 +80,10 @@ struct PortalSnapshot {
 
 struct PortalRenderCache {
     Shader composite{};
+    Shader fast_view{};
+    bool fast_attempted = false;
+    GLuint geometry_view = 0;
+    GLint max_geometry_words = 0;
     // Only small root apertures park color. Lighting/depth resources continue
     // to follow the normal room budget independently.
     std::array<PortalSnapshot,12> snapshots{};
@@ -123,6 +127,8 @@ static void shutdown_portal_rendering(RenderState* renderer) {
             glActiveTexture(GL_TEXTURE0);
         }
         if (cache->composite.id) UnloadShader(cache->composite);
+        if (cache->fast_view.id) UnloadShader(cache->fast_view);
+        if (cache->geometry_view) glDeleteTextures(1, &cache->geometry_view);
         for (Shader shader : cache->alternate) if (shader.id) UnloadShader(shader);
         if (cache->geometry_buffer) rlUnloadShaderBuffer(cache->geometry_buffer);
         if (cache->state_buffer) rlUnloadShaderBuffer(cache->state_buffer);
@@ -132,7 +138,7 @@ static void shutdown_portal_rendering(RenderState* renderer) {
         delete cache;
         renderer->portal_cache = nullptr;
     }
-    if (renderer->portal_shader_ready) UnloadShader(renderer->portal_shader);
+    if (renderer->portal_shader.id) UnloadShader(renderer->portal_shader);
     renderer->portal_shader = {};
     renderer->portal_shader_ready = false;
     renderer->portal_transport_signature = 0;
@@ -246,14 +252,29 @@ static u64 portal_frame_key(u64 hash, const PortalFrame& f) {
 void renderer_prepare_portal_shaders(RenderState* renderer) {
     if (!renderer->portal_cache) renderer->portal_cache = new PortalRenderCache{};
     auto& cache = *renderer->portal_cache;
+    // Compositing a prepared view never needs portal BVH traversal. Keep
+    // those registers and branches out of the full-screen entry path.
+    if (!cache.fast_attempted && !cache.shader_attempted)
+        cache.composite = load_embedded_fragment_shader(res_portal_view_frag, res_portal_view_frag_len,
+            nullptr, res_portal_view_vert, true, PortalViewShader::composite);
+    // A cropped view already uses the destination's renderer. Only tiny,
+    // distant or nested openings need a fallback ray. Keep the intensive
+    // secondary-ray and irradiance programs off low-power systems entirely.
+    if (using_raster_portals(renderer)) {
+        if (!cache.fast_attempted) {
+            cache.fast_attempted = true;
+            glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &cache.max_geometry_words);
+            cache.fast_view = load_embedded_fragment_shader(res_portal_view_frag, res_portal_view_frag_len,
+                nullptr, res_portal_view_vert, true, PortalViewShader::fast);
+        }
+        renderer->portal_shader_ready = cache.fast_view.id != 0;
+        return;
+    }
+    renderer->portal_shader_ready = renderer->portal_shader.id != 0;
     if (cache.shader_attempted) return;
     cache.shader_attempted = true;
     renderer->portal_shader = load_embedded_fragment_shader(res_portal_view_frag, res_portal_view_frag_len,
         &renderer->portal_shader_ready, res_portal_view_vert, true);
-    // Compositing a prepared view never needs portal BVH traversal. Keep
-    // those registers and branches out of the full-screen entry path.
-    cache.composite = load_embedded_fragment_shader(res_portal_view_frag, res_portal_view_frag_len,
-        nullptr, res_portal_view_vert, true, true);
     cache.alternate[0] = load_embedded_fragment_shader(res_radiance_cascade_frag, res_radiance_cascade_frag_len,
         nullptr, nullptr, true);
     cache.alternate[1] = load_embedded_fragment_shader(res_surface_lighting_frag, res_surface_lighting_frag_len,
@@ -287,9 +308,26 @@ static ChunkCoord portal_transport_root_chunk(RenderState* renderer, const Dimen
     return exit.chunk;
 }
 
-static void update_portal_rendering(RenderState* renderer, const World* world, const Dimension* dim, const CameraView& view) {
+static PortalImage portal_screen_bounds(const Portal&, const Dimension&, WorldPos, const PortalPass&);
+
+static void update_portal_rendering(RenderState* renderer, const World* world, const Dimension* dim,
+                                    const CameraView& view, const PortalPass& camera) {
     renderer->portal_transport_signature = 0;
     if (dim->portals.empty()) { switch_portal_shaders(renderer,false); return; }
+    const bool raster = using_raster_portals(renderer);
+    if (raster) {
+        // Primary visibility is the only reason to build a fallback ray
+        // scene here. Project all aperture corners (including near-plane
+        // crossings) before touching streamed geometry or allocating a BVH.
+        const WorldPos eye = worldpos_offset(view.anchor, {0,view.eye_height,0}, dim->chunk_size_m);
+        const bool in_view = std::any_of(dim->portals.begin(), dim->portals.end(), [&](const Portal& portal) {
+            if (!portal.enabled || portal.source.center.dimension != view.anchor.dimension || !portal_valid(portal))
+                return false;
+            const auto bounds = portal_screen_bounds(portal, *dim, eye, camera);
+            return bounds.high.x > bounds.low.x && bounds.high.y > bounds.low.y;
+        });
+        if (!in_view) { switch_portal_shaders(renderer,false); return; }
+    }
     if (!renderer->portal_cache) renderer->portal_cache = new PortalRenderCache{};
     PortalRenderCache& cache = *renderer->portal_cache;
     cache.anchor = {view.anchor.dimension, portal_transport_root_chunk(renderer,dim,view.anchor), {}};
@@ -297,7 +335,14 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
     cache.entrances.clear();
     // A native preview at the display recursion limit still shades its walls
     // with the same three portal crossings available when standing in that room.
-    constexpr int graph_depth = portal_max_crossings * 2;
+    const int graph_depth = portal_max_crossings * (raster ? 1 : 2);
+    // The raster crop always uses the full user-selected distance. Cap only
+    // the fallback BVH so a side door to a 64-chunk landscape cannot trigger
+    // a million-cell rebuild every time the player streams a distant strip.
+    const auto ray_radius = [raster](const Dimension* d) {
+        const int radius = std::max(1, d->render_radius_chunks);
+        return raster ? std::min(radius, 8) : radius;
+    };
     for (size_t i=0; i<zones.size(); ++i) {
         const Dimension* current = zones[i].dim;
         const WorldPos anchor = zones[i].anchor;
@@ -328,7 +373,7 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
     if (cache.entrances.empty()) { switch_portal_shaders(renderer,false); return; }
     renderer->debug_portal_zone_count=static_cast<u32>(zones.size());
     renderer_prepare_portal_shaders(renderer);
-    switch_portal_shaders(renderer,true);
+    switch_portal_shaders(renderer,!raster);
     if (renderer->pathtrace_comparison_enabled && !cache.reference_attempted) {
         cache.reference_attempted=true;
         Shader program=load_embedded_fragment_shader(res_pathtrace_comparison_frag,res_pathtrace_comparison_frag_len,nullptr,nullptr,true);
@@ -360,18 +405,19 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
         // BVH triangles store base-material UVs. Brush strokes are applied by
         // the destination's paint pass and invalidate its retained image.
         identity=radiance_hash_float(identity,zone.dim->pixels_per_meter);
-        identity=radiance_hash_add(identity,zone.dim->render_radius_chunks);
+        const int radius = ray_radius(zone.dim);
+        identity=radiance_hash_add(identity,radius);
         identity=radiance_hash_add(identity,zone.dim->quality_render_radius_chunks);
         // Live portal rays still intersect props. Their motion, like player
         // motion, must not flush the diffuse field of every connected room.
         // Registering a moving prop in a new chunk bumps the topology
         // revision. Include it for the ray geometry, but use the actual
         // static materials and transforms for a mutable room's light field.
-        const u64 revision=portal_region_revision(*zone.dim,*found,identity);
+        const u64 revision=portal_region_revision(*zone.dim,*found,identity,static_cast<float>(radius));
         u64 diffuse=identity;
         identity=radiance_hash_add(identity,revision);
         if (!zone.dim->portal_meshes_immutable) {
-            identity=radiance_hash_add(identity,calculate_pathtrace_static_scene_signature(zone.dim,zone.anchor,&diffuse));
+            identity=radiance_hash_add(identity,calculate_pathtrace_static_scene_signature(zone.dim,zone.anchor,&diffuse,radius));
         } else {
             // Rebuild the exact ray scene on all edits. Changes confined to
             // distant LODs can use the same incremental irradiance refresh
@@ -384,7 +430,7 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
         if (found->signature!=identity) {
             std::vector<GpuPathtraceTriangle> triangles;
             std::vector<GpuRadianceBvhNode> nodes;
-            build_pathtrace_static_scene(renderer,zone.dim,zone.anchor,&triangles,&nodes,nullptr);
+            build_pathtrace_static_scene(renderer,zone.dim,zone.anchor,&triangles,&nodes,nullptr,radius);
             found->geometry.clear();
             append_portal_records(found->geometry,triangles);
             found->nodes_offset=append_portal_records(found->geometry,nodes);
@@ -392,7 +438,7 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
             if (zone.dim->portal_meshes_immutable) {
                 float weight;u32 emitters;
                 build_radiance_emitters_in_radius(renderer,zone.dim,zone.anchor,
-                    static_cast<float>(std::max(1,zone.dim->render_radius_chunks)),max_radiance_emitter_triangles,&found->lamps,&weight,&emitters);
+                    static_cast<float>(radius),max_radiance_emitter_triangles,&found->lamps,&weight,&emitters);
             }
             found->signature=identity;
             found->gpu_offset=invalid_id;
@@ -408,6 +454,30 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
     const size_t bytes=total_words*sizeof(Vector4);
     const bool reallocated=!cache.geometry_buffer || bytes>cache.geometry_capacity;
     if (!update_edge_filter_buffer(&cache.geometry_buffer,&cache.geometry_capacity,nullptr,bytes,RL_STATIC_DRAW)) return;
+    if (reallocated && cache.geometry_view) {
+        glDeleteTextures(1, &cache.geometry_view);
+        cache.geometry_view = 0;
+    }
+    if (raster && !cache.geometry_view && cache.max_geometry_words > 0) {
+        // A third storage block made every subsequent draw serialize on
+        // Mesa. Present this immutable stream through a texture view of
+        // the same allocation; no duplicate upload or synchronization.
+        if (cache.geometry_capacity / sizeof(Vector4) <= static_cast<size_t>(cache.max_geometry_words)) {
+            glGenTextures(1, &cache.geometry_view);
+            glBindTexture(GL_TEXTURE_BUFFER, cache.geometry_view);
+            glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32UI, cache.geometry_buffer);
+            glBindTexture(GL_TEXTURE_BUFFER, 0);
+        } else {
+            // Some drivers expose a smaller texture-buffer limit than the
+            // SSBO limit. Preserve visibility across the entire ray scene.
+            const Shader shader = load_embedded_fragment_shader(res_portal_view_frag, res_portal_view_frag_len,
+                nullptr, res_portal_view_vert, true, PortalViewShader::fast_ssbo);
+            if (!shader.id) return;
+            UnloadShader(cache.fast_view);
+            cache.fast_view = shader;
+            cache.max_geometry_words = 0;
+        }
+    }
     u32 cursor=0;
     for (auto& region : cache.static_regions) {
         if (!region.used) continue;
@@ -447,7 +517,7 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
         float total; u32 lamp_meshes;
         const bool cached_lamps=zone.destination && scene->portal_meshes_immutable;
         if (zone.destination && !cached_lamps) build_radiance_emitters_in_radius(renderer,scene,zone.anchor,
-            static_cast<float>(std::max(1,scene->render_radius_chunks)),max_radiance_emitter_triangles,&lamps,&total,&lamp_meshes);
+            static_cast<float>(ray_radius(scene)),max_radiance_emitter_triangles,&lamps,&total,&lamp_meshes);
         const auto& emitters=cached_lamps?cache.static_regions[zone.static_region].lamps:lamps;
         const u32 lights = append_portal_records(state,emitters);
         const u32 bodies = static_cast<u32>(state.size());
@@ -465,8 +535,10 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
             const Texture2D tex = render_texture(renderer,sprite.texture_id);
             const float half_pixel = 0.5f/std::max(1.0f,scene->pixels_per_meter);
             state.push_back(portal_word(world_delta_meters(sprite.origin,zone.anchor,scene->chunk_size_m),static_cast<float>(sprite.billboard)));
-            state.push_back(portal_word(safe_norm({sprite.se3.m0,sprite.se3.m1,sprite.se3.m2},{1,0,0}),tex.width*sprite.size.x*half_pixel));
-            state.push_back(portal_word(safe_norm({sprite.se3.m4,sprite.se3.m5,sprite.se3.m6},{0,1,0}),tex.height*sprite.size.y*half_pixel));
+            state.push_back(portal_word(safe_norm({sprite.se3.m0,sprite.se3.m1,sprite.se3.m2},{1,0,0}),
+                            sprite.metres.x>0 ? sprite.metres.x*.5f : tex.width*sprite.size.x*half_pixel));
+            state.push_back(portal_word(safe_norm({sprite.se3.m4,sprite.se3.m5,sprite.se3.m6},{0,1,0}),
+                            sprite.metres.y>0 ? sprite.metres.y*.5f : tex.height*sprite.size.y*half_pixel));
             state.push_back(portal_word(linear_color(sprite.color),static_cast<float>(sprite.texture_id)));
         }
         const auto* region=id_valid(zone.static_region)?&cache.static_regions[zone.static_region]:nullptr;
@@ -512,7 +584,7 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
     // see walls lit by it, but direct transport needs its virtual position.
     // Retain the actual cuts for shadow tests rather than injecting an
     // unrestricted duplicate light into the receiver's world.
-    for (size_t source=0;source<zones.size();++source) {
+    for (size_t source=0;!raster && source<zones.size();++source) {
         const u32 begin=static_cast<u32>(state.size());
         std::array<u32,portal_max_crossings> path{};
         std::array<const Portal*,portal_max_crossings> route{};
@@ -607,7 +679,8 @@ static void update_portal_rendering(RenderState* renderer, const World* world, c
     cache.active_zone=0;
     rlBindShaderBuffer(cache.geometry_buffer,7);
     rlBindShaderBuffer(cache.state_buffer,8);
-    if (renderer->lighting.enabled && !renderer->pathtrace_comparison_enabled && !update_portal_light_field(renderer,cache,diffuse_signature)) return;
+    if (renderer->lighting.enabled && !renderer->fast_lighting && !renderer->pathtrace_comparison_enabled &&
+        !update_portal_light_field(renderer,cache,diffuse_signature)) return;
     renderer->portal_transport_signature = diffuse_signature;
 }
 
@@ -712,7 +785,7 @@ static void begin_portal_snapshots(RenderState* renderer,const Dimension& dim,Wo
     u64 key=radiance_hash_add(cache.state_signature,dim.instance_id);
     key=radiance_hash_add(key,std::bit_cast<u32>(renderer->fov));
     const auto& light=renderer->lighting;
-    const int settings[]={renderer->pathtrace_comparison_enabled,renderer->draw_physics_debug,
+    const int settings[]={renderer->pathtrace_comparison_enabled,renderer->draw_physics_debug,renderer->fast_lighting,
         renderer->depth_test_edges,renderer->shader_depth_edges,renderer->gpu_depth_edges,
         renderer->native_w,renderer->native_h,light.enabled,light.probe_extra_levels,light.cascade_iterations,
         light.indirect_samples,light.shadow_samples,light.temporal_frames,light.lighting_radius_chunks,
@@ -811,7 +884,7 @@ static void set_exit_clip(RenderState* renderer,Shader shader,const PortalPass* 
 
 static void draw_portal_views(RenderState* renderer,const Dimension* dim,const CameraView& view,const Camera3D& camera) {
     const PortalPass* pass=renderer->portal_pass;
-    if (!pass || !renderer->portal_transport_signature || !renderer->portal_shader_ready) return;
+    if (!pass || pass->reflection || !renderer->portal_transport_signature || !renderer->portal_shader_ready) return;
     const PortalRenderCache& cache=*renderer->portal_cache;
     const auto& zone=cache.zones[pass->zone];
     const Vector3 eye=world_delta_meters(view.anchor,zone.anchor,dim->chunk_size_m)+camera.position;
@@ -827,7 +900,14 @@ static void draw_portal_views(RenderState* renderer,const Dimension* dim,const C
         if (shader.id) EndShaderMode();
         shader=program;
         BeginShaderMode(shader);
-        bind_portal_textures(renderer);
+        if (shader.id != cache.composite.id) {
+            bind_portal_textures(renderer);
+            if (shader.id == cache.fast_view.id && cache.geometry_view) {
+                glActiveTexture(GL_TEXTURE5);
+                glBindTexture(GL_TEXTURE_BUFFER,cache.geometry_view);
+                glActiveTexture(GL_TEXTURE0);
+            }
+        }
         set_exit_clip(renderer,shader,pass);
         const int zones=static_cast<int>(cache.zones.size());
         uniform("PORTAL_ZONE_COUNT",&zones,SHADER_UNIFORM_INT);
@@ -847,8 +927,9 @@ static void draw_portal_views(RenderState* renderer,const Dimension* dim,const C
         if (image.low.x>=image.high.x || image.low.y>=image.high.y) continue;
         const int index=static_cast<int>(i), native=image.retained?2:static_cast<int>(image.texture!=0);
         const int depth_only=renderer->pathtrace_comparison_enabled && !native;
+        const Shader fallback = using_raster_portals(renderer) ? cache.fast_view : renderer->portal_shader;
         select_shader((native || depth_only || image.iris.y==0.f) && cache.composite.id ?
-            cache.composite : renderer->portal_shader);
+            cache.composite : fallback);
         uniform("DEPTH_ONLY",&depth_only,SHADER_UNIFORM_INT);
         uniform("LINK_INDEX",&index,SHADER_UNIFORM_INT);
         uniform("iris",&image.iris,SHADER_UNIFORM_VEC2);

@@ -11,6 +11,7 @@ uniform int premultiplied;
 uniform vec3 eyePosition;
 uniform vec2 fogRange; // start in metres, inverse length of fade
 uniform vec3 fogColor;
+#include "fast_lighting.glsl"
 
 void main() {
     if (beforeExit(gl_FragCoord.z)) discard;
@@ -21,7 +22,11 @@ void main() {
     material *= fragColor;
     vec3 color = material.rgb;
     if (lightingMode == 0) { finalColor = material; return; }
-    if (fragIrradiance.x >= 0.0) {
+    if (lightingMode == 3) {
+        float normalSize = length(fragIrradiance);
+        if (normalSize > 0.5)
+            color = fastShade(color, fragPosition, fragIrradiance / normalSize, max(0.0, normalSize-1.0));
+    } else if (fragIrradiance.x >= 0.0) {
         if (lightingMode == 1) color *= fragIrradiance;
         else {
             vec3 linear = pow(color, vec3(2.2)) * fragIrradiance;

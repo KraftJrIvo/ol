@@ -39,25 +39,22 @@ The items below still have limitations or need further implementation.
 
 ## World And Editing
 
-- Runtime creation/deletion of dimensions, chunks, meshes, sprites, materials, and
-  colliders by players. Data layout anticipates this, but there is no editor protocol
-  or UI.
+- [Studio](studio.md) creates areas and edits runtime objects. Area deletion,
+  arbitrary triangle editing and scripting full puzzle logic are still open.
 - General-purpose chunk streaming for arbitrary edited worlds. The procedural hills
   demo has velocity-directed prefetch and bounded incremental load/unload commits,
   but other dimensions still generate eagerly.
 - Cross-chunk object bounds. Objects are assigned by origin chunk only.
-- Saving arbitrary runtime geometry edits. Sessions currently persist dimension-relative poses, paint, Structure-X objects and puzzle progress.
+- Studio persists an ordered edit journal. Compaction and migration between
+  incompatible revisions of original layouts are still open.
 
 ## Physics
 
-- Full capsule/cylinder link collision. Link collision currently samples a few
-  spheres along the link, which is a practical approximation.
-- Rotated colliders have regression coverage. Complex moving contacts and
-  continuous collision detection still need broader testing.
+- Extend swept contact tests for rapidly rotating supports and complex moving contacts.
 - Box linking by corners/center. Not implemented.
 - Collision groups are present but need gameplay-level group definitions and tests.
-- Sleeping/islands and stable broadphase updates for large worlds. Current CPU hash
-  is simple and rebuilt every solver pass.
+- Large dynamic islands still need broader profiling. Static box queries use a
+  BVH with invalidation on edits. Resting contacts wake when support changes.
 - Compute shader physics. Deliberately deferred for authoritative simulation.
 - The controller handles stairs, crouching, head clearance and interpolated
   camera motion. Test more combinations of steps, moving props and sloping ground.
@@ -72,7 +69,8 @@ Structure-X actions. Full movement authority remains a design goal.
 - Server snapshots and interpolation for remote players.
 - Physics reconciliation after correction.
 - Session persistence across host disconnect/reconnect.
-- Networked interactive editing operations and conflict/permission rules.
+- Studio supports host-ordered revision checks and a session-wide edit lock.
+  Per-player roles and simultaneous presence indicators remain open.
 
 ## Memory And Assets
 

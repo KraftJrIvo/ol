@@ -1,4 +1,4 @@
-uniform int lightingMode; // 0 = path-tracer primary albedo, 1 = ambient only, 2 = radiance cascades
+uniform int lightingMode; // 0 = path-tracer primary albedo, 1 = ambient only, 2 = cascades, 3 = Fast
 uniform float ambient;
 uniform float diffuseFill;
 uniform vec3 skyTop;
@@ -14,6 +14,10 @@ out vec3 fragPosition;
 
 void rasterLighting(vec3 position, vec3 normal) {
     fragPosition = position;
+    if (lightingMode == 3) {
+        fragIrradiance = normal;
+        return;
+    }
     fragIrradiance = vec3(-1.0);
     if (lightingMode == 0 || dot(normal, normal) < 0.5) return;
     if (lightingMode == 1) {

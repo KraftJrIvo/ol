@@ -1717,7 +1717,7 @@ bool test_hills_prefetches_with_bounded_chunk_commits() {
     // center and radius. No request queued for the old footprint should survive.
     dim->render_radius_chunks = 16;
     ol::demo_update_landscape_streaming(app.get(), dim, player);
-    bounded = bounded && app->debug_landscape_chunks_loaded <= 2;
+    bool resize_bounded = app->debug_landscape_chunks_loaded <= 64 && app->debug_landscape_chunks_unloaded <= 64;
     ol::WorldPos new_feet = near_seam;
     new_feet.chunk.x += 8;
     move_test_player_to(dim, app->local_player_id, new_feet);
@@ -1725,7 +1725,7 @@ bool test_hills_prefetches_with_bounded_chunk_commits() {
     dim->render_radius_chunks = 4;
     for (int frame = 0; frame < 160; ++frame) {
         ol::demo_update_landscape_streaming(app.get(), dim, player);
-        bounded = bounded && app->debug_landscape_chunks_loaded <= 2 && app->debug_landscape_chunks_unloaded <= 2;
+        resize_bounded = resize_bounded && app->debug_landscape_chunks_loaded <= 64 && app->debug_landscape_chunks_unloaded <= 64;
     }
     int inside_radius = 0;
     int expected_count = 0;
@@ -1747,7 +1747,8 @@ bool test_hills_prefetches_with_bounded_chunk_commits() {
                "Hills streamer prefetches the velocity-facing neighbor before the seam") &&
            expect_true(preserved_meshes, "Activating hills colliders preserves resident terrain mesh identities") &&
            expect_true(bounded,
-               "Hills streamer commits at most two chunk loads and unloads per update") &&
+               "Hills prefetch commits at most two chunk loads and unloads per walking update") &&
+           expect_true(resize_bounded, "Interrupted Hills resize respects the bulk load budget") &&
            expect_true(correct_footprint && inside_radius == expected_count &&
                app->debug_landscape_chunks_loaded == 0 && app->debug_landscape_chunks_unloaded == 0,
                "Interrupted hills streaming settles to the new visual and collider radii without duplicate chunks");
@@ -8650,7 +8651,7 @@ bool test_hills_house_block_contact_keeps_floor_support() {
 } // namespace
 
 int audit_structure_interactions();
-int run_world_tour(bool interactions_only);
+int run_world_tour(bool interactions_only,bool fast=false);
 int run_portal_appearance_tests();
 int run_portal_session_lifecycle_tests();
 int run_portal_crossing_benchmark(bool smooth_turn, bool present, float lateral_offset);
@@ -8660,9 +8661,20 @@ int run_linked_world_tests();
 bool run_portcube_control_test();
 bool run_structure_puzzle_tests();
 
+int run_adapter_benchmark(bool fast,int scale,bool large);
+int run_editor_tests();
+int run_studio_tests();
+int run_controller_sweep();
 int main(int argc, char** argv) {
+    if (argc==2 && std::strcmp(argv[1],"--controller-sweep")==0) return run_controller_sweep();
+    if (argc==2 && std::strcmp(argv[1],"--studio")==0) return run_studio_tests();
+    if (argc==2 && std::strcmp(argv[1],"--editor")==0) return run_editor_tests();
+    if (argc>=2 && std::strcmp(argv[1],"--adapter")==0)
+        return run_adapter_benchmark(argc<3 || std::strcmp(argv[2],"cascades")!=0,argc>3 && std::strcmp(argv[3],"half")==0,
+                                     argc>4 && std::strcmp(argv[4],"large")==0);
     if (argc == 2 && std::strcmp(argv[1], "--interaction-audit") == 0) return audit_structure_interactions();
     if (argc == 2 && std::strcmp(argv[1], "--world-tour") == 0) return run_world_tour(false);
+    if (argc == 2 && std::strcmp(argv[1], "--world-tour-fast") == 0) return run_world_tour(false,true);
     if (argc == 2 && std::strcmp(argv[1], "--interaction-timing") == 0) return run_world_tour(true);
     if (argc == 2 && std::strcmp(argv[1], "--portal-session-lifecycle") == 0) return run_portal_session_lifecycle_tests();
     if (argc == 2 && std::strcmp(argv[1], "--portal-appearance") == 0) return run_portal_appearance_tests();

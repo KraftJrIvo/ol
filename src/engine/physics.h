@@ -79,6 +79,11 @@ struct BoxCollider {
     Color color = GRAY;
 };
 
+// Endpoints and displacements are in world axes relative to the box
+// center. Update the closest contact found so far on this segment.
+bool physics_sweep_box(const BoxCollider& box, Vector3 a, Vector3 b, Vector3 move_a,
+                       Vector3 move_b, float radius, TriangleContact& contact);
+
 struct PhysicsCell {
     i64 x = 0;
     i64 y = 0;
@@ -92,8 +97,9 @@ struct PhysicsBucket {
 };
 
 struct PhysicsHashRef {
-    u32 mass_id = invalid_id;
+    u32 order_index = invalid_id;
     u32 next = invalid_id;
+    u32 bucket = invalid_id;
 };
 
 struct SpatialHash {
@@ -103,11 +109,21 @@ struct SpatialHash {
     float cell_size = 1.5f;
 };
 
+// Each node bounds a subtree in depth-first order. Leaves name dense box
+// slots, so any change to the arena invalidates the index.
+struct BoxNode {
+    std::array<double, 3> low{}, high{};
+    u32 next = 0;
+    u32 slot = invalid_id;
+};
+
 struct PhysicsWorld {
     Arena<max_point_masses, PointMass> masses{};
     Arena<max_links, Link> links{};
     Arena<max_boxes, BoxCollider> boxes{};
     SpatialHash hash{};
+    mutable std::vector<BoxNode> box_index;
+    bool contacts_dirty = false;
     Vector3 gravity = {0.0f, -18.0f, 0.0f};
     u32 substeps = 4;
     u32 solver_iterations = 6;
@@ -117,7 +133,21 @@ void physics_init(PhysicsWorld* physics);
 u32 physics_add_point_mass(PhysicsWorld* physics, PointMass mass);
 u32 physics_add_link(PhysicsWorld* physics, Link link);
 u32 physics_add_box(PhysicsWorld* physics, BoxCollider box);
+bool physics_update_box(PhysicsWorld* physics, u32 box_id, BoxCollider box);
 bool physics_remove_box(PhysicsWorld* physics, u32 box_id);
+// Wake resting props in rooms whose supports were edited off screen.
+void physics_wake_contacts(PhysicsWorld* physics);
+
+class BoxQuery {
+    std::array<u32, max_boxes> slots;
+    u32 count = 0;
+public:
+    BoxQuery(const Dimension* dim, WorldPos origin, Vector3 low, Vector3 high, CollisionFilter filter = {});
+    // Vertical column for player floor, step and headroom checks.
+    BoxQuery(const Dimension* dim, WorldPos feet, float radius);
+    const u32* begin() const { return slots.data(); }
+    const u32* end() const { return slots.data() + count; }
+};
 
 Vector3 physics_mass_velocity(const PointMass* mass, float chunk_size, float dt);
 void physics_set_mass_velocity(PointMass* mass, Vector3 velocity, float chunk_size, float dt);

@@ -31,13 +31,12 @@ static bool cylinder_overlaps_box_y(const BoxCollider* box, Vector3 feet_rel, fl
     return ranges_overlap(feet_rel.y, feet_rel.y + height, -box->half.y, box->half.y);
 }
 
-static bool cylinder_overlaps_box(const BoxCollider* box, Vector3 feet_rel, float radius, float height) {
-    return cylinder_overlaps_box_xz(box, feet_rel, radius) &&
-           cylinder_overlaps_box_y(box, feet_rel, height);
+static bool upright(const BoxCollider& box) {
+    return box.axis_aligned || (std::abs(box.rotation.x)<1e-6f && std::abs(box.rotation.z)<1e-6f);
 }
 
 static bool player_deeply_penetrates_axis_aligned_wall(const Dimension* dim, const PlayerEntity* player, WorldPos feet, bool allow_step) {
-    for (u32 i = 0; i < dim->physics.boxes.count; ++i) {
+    for (u32 i : BoxQuery(dim, feet, player->body_radius)) {
         const BoxCollider* box = &dim->physics.boxes.data[i];
         if (!box->axis_aligned) continue;
         const Vector3 rel = world_delta_meters(feet, box->pos, dim->chunk_size_m);
@@ -73,7 +72,8 @@ static bool box_near_feet_xz(const Dimension* dim, const BoxCollider* box, World
 }
 
 static bool cylinder_blocks_box_side_y(const BoxCollider* box, Vector3 feet_rel, float height) {
-    constexpr float eps = 0.02f;
+    // Stay inside the centimetre of clearance used by player_can_use_height.
+    constexpr float eps = 0.009f;
     return feet_rel.y < box->half.y - eps &&
            feet_rel.y + height > -box->half.y + eps;
 }
@@ -119,32 +119,23 @@ static Vector3 box_top_normal_world(const BoxCollider* box) {
     return safe_norm(Vector3RotateByQuaternion({0.0f, 1.0f, 0.0f}, box->rotation), {0.0f, 1.0f, 0.0f});
 }
 
-static bool cylinder_overlaps_box_at_height(const Dimension* dim, const BoxCollider* box, WorldPos feet, float radius, float height) {
-    if (!box->axis_aligned) return false;
-    const Vector3 rel = world_delta_meters(feet, box->pos, dim->chunk_size_m);
-    return cylinder_overlaps_box(box, rel, radius, height);
-}
-
 static bool surface_has_immediate_clearance(const Dimension* dim, const PlayerEntity* player, WorldPos surface_feet, double surface_y, u32 ignore_box_slot) {
     WorldPos clearance_point = surface_feet;
     const BoxCollider* support = ignore_box_slot < dim->physics.boxes.count ? &dim->physics.boxes.data[ignore_box_slot] : nullptr;
-    if (support && support->axis_aligned) {
-        const Vector3 support_rel = world_delta_meters(surface_feet, support->pos, dim->chunk_size_m);
-        worldpos_add_delta(
-            &clearance_point,
-            {
-                clampf(support_rel.x, -support->half.x, support->half.x) - support_rel.x,
-                0.0f,
-                clampf(support_rel.z, -support->half.z, support->half.z) - support_rel.z
-            },
-            dim->chunk_size_m);
+    if (support && upright(*support)) {
+        auto rel = world_delta_meters(surface_feet, support->pos, dim->chunk_size_m);
+        if (!support->axis_aligned) rel = Vector3RotateByQuaternion(rel,QuaternionInvert(support->rotation));
+        Vector3 delta{clampf(rel.x,-support->half.x,support->half.x)-rel.x,0,
+                      clampf(rel.z,-support->half.z,support->half.z)-rel.z};
+        if (!support->axis_aligned) delta = Vector3RotateByQuaternion(delta,support->rotation);
+        worldpos_add_delta(&clearance_point,delta,dim->chunk_size_m);
     }
-    for (u32 slot = 0; slot < dim->physics.boxes.count; ++slot) {
+    for (u32 slot : BoxQuery(dim, clearance_point, .02f)) {
         if (slot == ignore_box_slot) continue;
         const BoxCollider* other = &dim->physics.boxes.data[slot];
-        if (!other->axis_aligned) continue;
-        if (!box_near_feet_xz(dim, other, clearance_point, 0.02f, 0.12f)) continue;
-        const Vector3 rel = world_delta_meters(clearance_point, other->pos, dim->chunk_size_m);
+        if (!upright(*other)) continue;
+        auto rel = world_delta_meters(clearance_point, other->pos, dim->chunk_size_m);
+        if (!other->axis_aligned) rel = Vector3RotateByQuaternion(rel,QuaternionInvert(other->rotation));
         constexpr float footprint_eps = 0.02f;
         if (std::fabs(rel.x) > other->half.x + footprint_eps) continue;
         if (std::fabs(rel.z) > other->half.z + footprint_eps) continue;
@@ -172,15 +163,7 @@ static bool box_top_surface_y(const Dimension* dim, const PlayerEntity* player, 
     if (std::fabs(local.z) > box->half.z + radius) return false;
 
     const double surface_y = world_y_meters(box->pos, dim->chunk_size_m) + static_cast<double>(rel_y);
-    WorldPos surface_feet = make_world_pos(
-        feet.dimension,
-        {
-            static_cast<float>(world_x_meters(feet, dim->chunk_size_m)),
-            static_cast<float>(surface_y),
-            static_cast<float>(world_z_meters(feet, dim->chunk_size_m))
-        },
-        dim->chunk_size_m
-    );
+    WorldPos surface_feet = worldpos_offset(feet, {0, rel_y - rel.y, 0}, dim->chunk_size_m);
     if (!surface_has_immediate_clearance(dim, player, surface_feet, surface_y, box_slot)) return false;
 
     *out_y = surface_y;
@@ -193,10 +176,11 @@ static bool find_walkable_surface(const Dimension* dim, const PlayerEntity* play
     bool found_center_slope = false;
     double best_y = -1.0e30;
     double best_center_slope_y = -1.0e30;
+    double best_center_flat_y = -1.0e30;
     Vector3 best_normal = {0.0f, 1.0f, 0.0f};
     Vector3 best_center_slope_normal = {0.0f, 1.0f, 0.0f};
     const float support_radius = player ? player->body_radius : 0.02f;
-    for (u32 i = 0; i < dim->physics.boxes.count; ++i) {
+    for (u32 i : BoxQuery(dim, feet, support_radius + .12f)) {
         double center_surface_y = 0.0;
         const bool center_supported = box_top_surface_y(dim, player, i, feet, 0.02f, &center_surface_y);
 
@@ -209,6 +193,8 @@ static bool find_walkable_surface(const Dimension* dim, const PlayerEntity* play
         const double delta = surface_y - feet_y;
         if (delta < -static_cast<double>(snap_down) || delta > static_cast<double>(snap_up)) continue;
         const Vector3 normal = box_top_normal_world(&dim->physics.boxes.data[i]);
+        if (center_supported && normal.y >= .999f)
+            best_center_flat_y = std::max(best_center_flat_y,surface_y);
         if (center_supported && normal.y < 0.999f && (!found_center_slope || surface_y > best_center_slope_y)) {
             best_center_slope_y = surface_y;
             best_center_slope_normal = normal;
@@ -234,7 +220,9 @@ static bool find_walkable_surface(const Dimension* dim, const PlayerEntity* play
             }
         }
     }
-    if (found_center_slope) {
+    // Prefer the ramp under the centre over a landing just touching the
+    // rim. Its lower extension must never pull the feet below a solid floor.
+    if (found_center_slope && best_center_flat_y <= best_center_slope_y) {
         *out_y = best_center_slope_y;
         if (out_normal) *out_normal = best_center_slope_normal;
         return true;
@@ -281,11 +269,11 @@ bool player_can_use_height(const Dimension* dim, const PlayerEntity* player, Wor
         if (physics_sweep_static_triangles(dim,feet_pos,{0,radius,0},{0,height-radius,0},
             {},{},std::max(0.0f,radius-.006f),&hit)) return false;
     }
-    for (u32 i = 0; i < dim->physics.boxes.count; ++i) {
+    for (u32 i : BoxQuery(dim, feet_pos, player->body_radius)) {
         const BoxCollider* box = &dim->physics.boxes.data[i];
-        if (!box->axis_aligned) continue;
-        if (!box_near_feet_xz(dim, box, feet_pos, player->body_radius, 0.08f)) continue;
-        const Vector3 rel = world_delta_meters(feet_pos, box->pos, dim->chunk_size_m);
+        if (!upright(*box)) continue;
+        auto rel = world_delta_meters(feet_pos, box->pos, dim->chunk_size_m);
+        if (!box->axis_aligned) rel = Vector3RotateByQuaternion(rel,QuaternionInvert(box->rotation));
         if (rel.y >= box->half.y - 0.01f) continue;
         if (rel.y + height <= -box->half.y + 0.01f) continue;
         if (cylinder_penetrates_box_xz(box, rel, player->body_radius)) {
@@ -317,7 +305,7 @@ bool player_find_spawn(const Dimension* dim, const PlayerEntity* player, WorldPo
 
 static void resolve_vertical(Dimension* dim, PlayerEntity* player, WorldPos previous_feet, WorldPos* feet, float* vertical_velocity) {
     player->on_ground = false;
-    for (u32 i = 0; i < dim->physics.boxes.count; ++i) {
+    for (u32 i : BoxQuery(dim, *feet, player->body_radius + .12f)) {
         const BoxCollider* box = &dim->physics.boxes.data[i];
         if (!box_near_feet_xz(dim, box, *feet, player->body_radius, 0.85f)) continue;
 
@@ -337,8 +325,9 @@ static void resolve_vertical(Dimension* dim, PlayerEntity* player, WorldPos prev
             }
         }
 
-        if (!box->axis_aligned) continue;
+        if (!upright(*box)) continue;
         Vector3 rel = world_delta_meters(*feet, box->pos, dim->chunk_size_m);
+        if (!box->axis_aligned) rel = Vector3RotateByQuaternion(rel,QuaternionInvert(box->rotation));
         Vector3 prev_rel = world_delta_meters(previous_feet, box->pos, dim->chunk_size_m);
         if (!cylinder_overlaps_box_xz(box, rel, player->body_radius)) continue;
         if (!cylinder_overlaps_box_y(box, rel, player->current_height)) continue;
@@ -380,7 +369,7 @@ static bool resolve_walkable_landing_crossing(Dimension* dim, PlayerEntity* play
     const double feet_y = world_y_meters(*feet, dim->chunk_size_m);
     bool landed = false;
     double best_y = -1.0e30;
-    for (u32 i = 0; i < dim->physics.boxes.count; ++i) {
+    for (u32 i : BoxQuery(dim, *feet, player->body_radius + .12f)) {
         double surface_y = 0.0;
         if (!box_top_surface_y(dim, player, i, *feet, player->body_radius, &surface_y)) continue;
         const bool crossed_from_above = prev_y >= surface_y - 0.02 && feet_y <= surface_y + 0.05;
@@ -426,7 +415,7 @@ static bool face_has_flush_neighbor(const Dimension* dim, u32 box_slot, WorldPos
     const double face = negative_face ? box_axis_min(box, dim->chunk_size_m, x_axis) : box_axis_max(box, dim->chunk_size_m, x_axis);
     constexpr double seam_eps = 0.035;
 
-    for (u32 slot = 0; slot < dim->physics.boxes.count; ++slot) {
+    for (u32 slot : BoxQuery(dim, feet, radius + .10f)) {
         if (slot == box_slot) continue;
         const BoxCollider* other = &dim->physics.boxes.data[slot];
         if (!other->axis_aligned) continue;
@@ -450,7 +439,7 @@ static bool side_can_step_onto_box(const Dimension* dim, const PlayerEntity* pla
 }
 
 static bool resolve_rotated_box_x_side(Dimension* dim, PlayerEntity* player, const BoxCollider* box, WorldPos previous_feet, WorldPos* feet, float* velocity_axis, bool allow_step) {
-    if (box->axis_aligned) return false;
+    if (upright(*box)) return false;
     if (!box_near_feet_xz(dim, box, *feet, player->body_radius, 0.85f)) return false;
 
     const Quaternion inv = QuaternionInvert(box->rotation);
@@ -485,7 +474,7 @@ static bool resolve_rotated_box_x_side(Dimension* dim, PlayerEntity* player, con
 }
 
 static bool resolve_rotated_box_side_penetration(Dimension* dim, PlayerEntity* player, const BoxCollider* box, WorldPos* feet, bool allow_step) {
-    if (box->axis_aligned) return false;
+    if (upright(*box)) return false;
 
     const u32 box_slot = static_cast<u32>(box - dim->physics.boxes.data.data());
     if (!box_near_feet_xz(dim, box, *feet, player->body_radius, 0.85f)) return false;
@@ -513,13 +502,48 @@ static bool resolve_rotated_box_side_penetration(Dimension* dim, PlayerEntity* p
 }
 
 static void resolve_rotated_box_side_penetrations(Dimension* dim, PlayerEntity* player, WorldPos* feet, bool allow_step) {
-    for (u32 i = 0; i < dim->physics.boxes.count; ++i) {
+    for (u32 i : BoxQuery(dim, *feet, player->body_radius + .85f)) {
         resolve_rotated_box_side_penetration(dim, player, &dim->physics.boxes.data[i], feet, allow_step);
     }
 }
 
+// Resolve the entire horizontal sweep against upright footprints, including
+// corners that can slip between the axis tests and newly closed doors.
+static void resolve_upright_motion(const Dimension* dim, PlayerEntity* player, WorldPos start,
+                                   WorldPos* feet, bool allow_step) {
+    auto remaining = world_delta_meters(*feet,start,dim->chunk_size_m);
+    const float radius = player->body_radius;
+    for (int pass = 0; pass < 4; ++pass) {
+        TriangleContact hit{};
+        bool blocked = false;
+        const float reach = std::max(std::abs(remaining.x),std::abs(remaining.z));
+        for (u32 slot : BoxQuery(dim,start,radius+reach)) {
+            const auto& box = dim->physics.boxes.data[slot];
+            if (!upright(box)) continue;
+            auto rel = world_delta_meters(start,box.pos,dim->chunk_size_m);
+            if (!cylinder_blocks_box_side_y(&box,rel,player->current_height)) continue;
+            if (allow_step && box.half.y-rel.y <= player_step_up_m) continue;
+            rel.y = 0;
+            auto footprint = box;
+            footprint.half.y = 1e10f;
+            blocked |= physics_sweep_box(footprint,rel,rel,remaining,remaining,radius,hit);
+        }
+        if (!blocked) {
+            if (pass) worldpos_add_delta(&start,remaining,dim->chunk_size_m);
+            else return;
+            break;
+        }
+        const auto normal = hit.normal;
+        worldpos_add_delta(&start,remaining*hit.time+normal*hit.penetration,dim->chunk_size_m);
+        remaining = remaining*(1-hit.time);
+        remaining -= normal*std::min(0.f,Vector3DotProduct(remaining,normal));
+        player->velocity -= normal*std::min(0.f,Vector3DotProduct(player->velocity,normal));
+    }
+    *feet = start;
+}
+
 static void resolve_axis(Dimension* dim, PlayerEntity* player, WorldPos previous_feet, WorldPos* feet, float* velocity_axis, bool x_axis, bool allow_step) {
-    for (u32 i = 0; i < dim->physics.boxes.count; ++i) {
+    for (u32 i : BoxQuery(dim, *feet, player->body_radius + .85f)) {
         const BoxCollider* box = &dim->physics.boxes.data[i];
         if (!box_near_feet_xz(dim, box, *feet, player->body_radius, 0.85f)) continue;
         if (!box->axis_aligned) {
@@ -562,7 +586,7 @@ static void resolve_axis(Dimension* dim, PlayerEntity* player, WorldPos previous
 }
 
 static void resolve_box_corners(Dimension* dim, PlayerEntity* player, WorldPos* feet, bool allow_step) {
-    for (u32 i = 0; i < dim->physics.boxes.count; ++i) {
+    for (u32 i : BoxQuery(dim, *feet, player->body_radius + .08f)) {
         const BoxCollider* box = &dim->physics.boxes.data[i];
         if (!box->axis_aligned) continue;
         if (!box_near_feet_xz(dim, box, *feet, player->body_radius, 0.08f)) continue;
@@ -691,7 +715,7 @@ static void resolve_triangle_motion(const Dimension* dim, PlayerEntity* player, 
 }
 
 void player_controller_step(Dimension* dim, PlayerEntity* player, const PlayerControllerInput& input, float dt) {
-    if (!dim || !player || dt <= 0.0f) return;
+    if (!dim || !player || !(dt > 0.0f) || !std::isfinite(dt)) return;
 
     WorldPos feet = player_feet_from_bottom(dim, player);
     const bool grounded_before = player->on_ground || (player->velocity.y <= 0.0f && has_ground_below(dim, player, feet));
@@ -800,6 +824,7 @@ void player_controller_step(Dimension* dim, PlayerEntity* player, const PlayerCo
         feet = previous_feet;
         player->velocity.z = 0.0f;
     }
+    resolve_upright_motion(dim,player,horizontal_start,&feet,grounded_before && player->velocity.y <= 0.f);
     resolve_rotated_box_side_penetrations(dim, player, &feet, grounded_before);
     resolve_triangle_motion(dim,player,horizontal_start,&feet,true,grounded_before);
     if (!player->on_ground) {

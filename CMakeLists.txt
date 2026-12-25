@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 
-project(OL VERSION 0.2.4 DESCRIPTION "small chunked 3d multiplayer engine prototype" LANGUAGES CXX C)
+project(OL VERSION 0.3.0 DESCRIPTION "OL multiplayer world engine" LANGUAGES CXX C)
 
 set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 include(cmake/EmbedResources.cmake)
@@ -56,6 +56,7 @@ embed_resources("${OL_SOURCE_DIR}/res" OL_EMBEDDED_SOURCES OL_RES EXCLUDE_EXTENS
 
 set(OL_ENGINE_SOURCES
   src/engine/world.cpp
+  src/engine/workshop.cpp
   src/engine/assets.cpp
   src/engine/wall_opening.cpp
   src/engine/scene_animation.cpp
@@ -83,6 +84,10 @@ target_link_libraries(ol_engine PUBLIC raylib Threads::Threads)
 target_compile_definitions(ol_engine PUBLIC RAYMATH_DISABLE_CPP_OPERATORS)
 
 add_library(ol_worlds STATIC
+  src/demo/editor.cpp
+  src/demo/editor_sync.cpp
+  src/demo/structure_x_catalogue.cpp
+  src/demo/room_templates.cpp
   src/demo/hub.cpp
   src/demo/school_worlds.cpp
   src/demo/structure_x.cpp
@@ -100,12 +105,19 @@ add_executable(ol_tests tests/engine_tests.cpp tests/linked_world_tests.cpp test
 target_sources(ol_tests PRIVATE tests/structure_x_interaction_audit.cpp tests/world_tour.cpp tests/school_tour.cpp
   tests/structure_x_puzzle_tests.cpp src/demo/menu.cpp src/demo/demo.cpp)
 target_link_libraries(ol_tests PRIVATE ol_worlds)
+target_sources(ol_tests PRIVATE tests/igpu_benchmark.cpp tests/editor_tests.cpp tests/studio_tests.cpp tests/controller_sweep.cpp)
 add_executable(ol_school_tests tests/school_exploration_tests.cpp)
 target_link_libraries(ol_school_tests PRIVATE ol_worlds)
 add_executable(ol_triangle_tests tests/static_triangle_tests.cpp)
 target_link_libraries(ol_triangle_tests PRIVATE ol_engine)
 
 enable_testing()
+add_test(NAME ol_tests_editor COMMAND ol_tests --editor)
+add_test(NAME ol_tests_studio COMMAND ol_tests --studio)
+add_test(NAME ol_tests_controller_sweep COMMAND ol_tests --controller-sweep)
+add_executable(ol_contact_tests tests/physics_contact_tests.cpp)
+target_link_libraries(ol_contact_tests PRIVATE ol_engine)
+add_test(NAME ol_tests_contacts COMMAND ol_contact_tests)
 add_test(NAME ol_tests_school_exploration COMMAND ol_school_tests)
 add_test(NAME ol_tests_static_triangles COMMAND ol_triangle_tests)
 add_executable(ol_portal_tests tests/portal_tests.cpp)

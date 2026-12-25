@@ -1,6 +1,7 @@
 #include "engine/render.h"
 
 #include <cmath>
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 
@@ -119,7 +120,15 @@ int main() {
     ok&=check(renderer->portal_shader_ready && renderer->radiance_cascade_shader_ready &&
               renderer->surface_lighting_shader_ready && renderer->pathtrace_comparison_shader_ready,"driver linked portal, cascade, surface, and reference shaders");
     ok&=check(renderer->debug_portal_native_views>0,"near aperture rendered by destination room path");
+    renderer->fast_lighting=true;
+    ok&=check(red(sample()) && renderer->debug_fast_shadow_passes==6,
+              "Fast renders a portal destination with its own lamp cubemap");
+    ok&=check(red(sample()) && !renderer->debug_fast_shadow_passes,
+              "a stationary Fast view reuses all six shadow faces");
     const u32 before_exit=add_box(dst,exit({40,0,2}),{4,4,0.2f},WHITE,false);
+    ok&=check(red(sample()) && renderer->debug_fast_shadow_passes==6,
+              "destination edits refresh cached shadows without moving the exit plane");
+    renderer->fast_lighting=false;
     ok&=check(red(sample()),"geometry between the virtual camera and flat exit is clipped");
     dimension_remove_mesh(dst,before_exit);
     ok&=check(!red(sample(59)),"outside aperture retains the source scene");
@@ -140,6 +149,9 @@ int main() {
     src->portals[id].shape=PortalShape::sphere;
     src->portals[id].destination.basis=src->portals[id].source.basis;
     ok&=check(red(sample()),"sphere aperture shows the translated destination");
+    renderer->fast_lighting=true;
+    ok&=check(red(sample()) && !red(sample(58)), "Fast sphere crop stays inside its aperture");
+    renderer->fast_lighting=false;
     src->portals[id].distance_animated=true;
     ok&=check(!red(sample()),"a dormant iris shrinks to its visible seed at five metres");
     view.anchor=source({0,0,1.3f});
@@ -177,6 +189,14 @@ int main() {
     src->portals[id].enabled=true;
     const Color open=sample();
     ok&=check(open.r>closed.r+25 && open.r>open.g+20,"destination light enters the source receiver through the aperture");
+    renderer->fast_lighting=true;
+    const Color indirect=sample();
+    ok&=check(indirect.r>closed.r+25 && indirect.r>indirect.g+20 && !renderer->debug_portal_zone_count,
+              "Fast transfers light through an offscreen opening without building the portal ray scene");
+    renderer->lighting.enabled=false;
+    ok&=check(!red(sample()) && !renderer->debug_fast_shadow_passes, "lighting off bypasses Fast");
+    renderer->lighting.enabled=true;
+    renderer->fast_lighting=false;
     renderer->pathtrace_comparison_enabled=true;
     sample();
     Image reference=LoadImageFromTexture(renderer->target.texture);
@@ -204,7 +224,12 @@ int main() {
     ok&=check(turned.g+25<rc_spot.g,"spot cone respects the transported direction");
     dst->punctual_lights[0].cone_cos=-1;
     ok&=check(sample().g>turned.g+25,"omni light survives a portal without a directional restriction");
+    renderer->fast_lighting=true;
+    const Color fast_light=sample();
+    ok&=check(fast_light.g>fast_light.r+30,"Fast transfers a remote point light");
     add_box(dst,exit({40,0,-1.5f}),{8,8,.25f},BLACK,false);
+    ok&=check(sample().g+25<fast_light.g,"destination geometry blocks Fast aperture illumination");
+    renderer->fast_lighting=false;
     ok&=check(sample().g+25<rc_spot.g,"destination geometry shadows the transported punctual light");
     std::printf("portal receiver closed %d %d %d, open %d %d %d\n",closed.r,closed.g,closed.b,open.r,open.g,open.b);
     // Three small doors are simultaneously visible; only two can get a
@@ -265,6 +290,21 @@ int main() {
     gallery->fog_color={0,0,255,255}; gallery->fog_end_m=1;
     gallery_frame();
     ok&=check(renderer->debug_portal_cached_views==0,"changing destination fog invalidates displayed snapshots");
+    // Beyond the Fast light's 48 m range there is no direct red highlight
+    // that could be mistaken for the reflection of the emitter.
+    const u32 hall=world_add_dimension(world.get(),"mirror",16,64);
+    src=world_get_dimension(world.get(),hall);
+    src->sky_top=src->sky_bottom=BLACK;
+    src->ambient=0;
+    src->quality_render_radius_chunks=src->render_radius_chunks=8;
+    const u32 mirror=add_box(src,make_world_pos(hall,{},16),{5,5,.125f},WHITE,false);
+    MaterialLayer glass{};
+    glass.has_reflectivity=true; glass.reflectivity=.96f;
+    material_stack_push(&arena_get(&src->meshes,mirror)->materials,glass);
+    add_box(src,make_world_pos(hall,{0,0,56},16),{24,24,.25f},{255,0,0,255},true);
+    view={make_world_pos(hall,{0,0,2},16),0,0,0};
+    renderer->fast_lighting=true;
+    ok&=check(red(sample()),"Fast planar mirror displays geometry behind the player");
     renderer_shutdown(renderer.get());
     CloseWindow();
     return ok?0:1;

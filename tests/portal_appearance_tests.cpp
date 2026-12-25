@@ -7,6 +7,16 @@
 
 using namespace ol;
 
+// Use the same presentation boundary as play. A hidden window still needs
+// to retire the previous frame when the next view swaps the whole scene.
+// Without presentation the warmup loop can queue hundreds of frames.
+static void appearance_frame(RenderState* renderer,Dimension* room,CameraView view,u32 player,World* world) {
+  renderer_render_dimension_to_target(renderer,room,view,player,world);
+  BeginDrawing();
+  renderer_draw_target_to_screen(renderer);
+  EndDrawing();
+}
+
 static bool preview_ready(const RenderState& renderer, const Dimension& room) {
   for (const auto& parked : renderer.inactive_dimensions)
     if (parked.dimension_instance == room.instance_id && !parked.alternate_view)
@@ -24,7 +34,7 @@ static Image capture(RenderState *renderer, World *world, Dimension *dim,
       std::atan2(direction.x, -direction.z),
       std::asin(clampf(direction.y, -1, 1))};
   for (int i = 0; i < frames; ++i)
-    renderer_render_dimension_to_target(renderer, dim, view, player, world);
+    appearance_frame(renderer,dim,view,player,world);
   if (settle_preview) {
     // At least one new face is admitted per frame even when the wall-clock
     // budget is exhausted. The corridor alone has over 750 candidate faces.
@@ -33,7 +43,7 @@ static Image capture(RenderState *renderer, World *world, Dimension *dim,
       if (parked.dimension_instance == settle_preview->instance_id && !parked.alternate_view)
         remaining = parked.resources.lighting_surfaces.size() + 1;
     for (size_t i = 0; i < remaining && !preview_ready(*renderer, *settle_preview); ++i)
-      renderer_render_dimension_to_target(renderer, dim, view, player, world);
+      appearance_frame(renderer,dim,view,player,world);
   }
   Image image = LoadImageFromTexture(renderer->target.texture);
   ImageFlipVertical(&image);
@@ -92,6 +102,7 @@ int run_portal_appearance_tests() {
   SetTraceLogLevel(LOG_WARNING);
   SetConfigFlags(FLAG_WINDOW_HIDDEN);
   InitWindow(480, 270, "matched portal lighting");
+  SetTargetFPS(120);
   auto app = std::make_unique<DemoApp>();
   std::snprintf(app->world_name, sizeof(app->world_name), "hub");
   app->in_game = true;
@@ -237,7 +248,7 @@ int run_portal_appearance_tests() {
   auto *steps = world_get_dimension(&app->world, app->structure_dimensions[3]);
   const auto step_frame = [&](Vector3 feet) {
     const auto pos = make_world_pos(app->structure_dimensions[3], feet, steps->chunk_size_m);
-    renderer_render_dimension_to_target(&app->renderer, steps, {pos,1.45f,-PI/2,0}, invalid_id, &app->world);
+    appearance_frame(&app->renderer, steps, {pos,1.45f,-PI/2,0}, invalid_id, &app->world);
     return app->renderer.radiance_scene_signature;
   };
   for (auto landing : {Vector3{16,-6,0}, Vector3{3.29f,0,0}}) {
@@ -260,7 +271,7 @@ int run_portal_appearance_tests() {
   } else {
     const auto hub_light = [&] {
       const auto pos = make_world_pos(app->hub_dimension, {0,0,2}, hub->chunk_size_m);
-      renderer_render_dimension_to_target(&app->renderer, hub, {pos,1.45f,0,0}, app->local_player_id, &app->world);
+      appearance_frame(&app->renderer, hub, {pos,1.45f,0,0}, app->local_player_id, &app->world);
       return app->renderer.portal_transport_signature;
     };
     hub_light();

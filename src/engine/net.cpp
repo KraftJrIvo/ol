@@ -32,6 +32,7 @@ static void net_clear_peers(NetSession* net) {
     net->received_paints.clear();
     for (auto& queue : net->pending_paints) queue.clear();
     net->structure_actions.clear();
+    net->build_messages.clear();
     net->received_structure_state.clear();
 }
 
@@ -344,12 +345,21 @@ static bool receive_structure_message(NetSession* net, u64 from, const void* dat
         return false;
     StructureHeader header;
     std::memcpy(&header, data, sizeof(header));
-    if (header.type != net_packet_structure_action && header.type != net_packet_structure_state)
+    const bool build=header.type==net_packet_build_request || header.type==net_packet_build_delta ||
+                     header.type==net_packet_build_reject;
+    if (!build && header.type != net_packet_structure_action && header.type != net_packet_structure_state)
         return false;
     const char* payload = static_cast<const char*>(data) + sizeof(header);
     const size_t size = bytes - sizeof(header);
     if (header.lobby_id != net->lobby_id)
         return true;
+    if (build) {
+        const bool request=header.type==net_packet_build_request;
+        if (header.level>=0 && net->lobby_owner==request && (request || from==net->host_peer_id) &&
+            size<=(request?400u:32768u) && net->build_messages.size()<256)
+            net->build_messages.push_back({from,header.type,header.level,std::string(payload,size)});
+        return true;
+    }
     if (header.type == net_packet_structure_state && !net->lobby_owner && from == net->host_peer_id &&
         size <= structure_snapshot_limit)
         net->received_structure_state.assign(payload, size);
@@ -675,7 +685,11 @@ bool net_send_structure_message(NetSession* net, u64 recipient, NetPacketType ty
     if (!net->in_lobby || !net->steam_available || !SteamNetworkingMessages() ||
         !net_find_peer(net, recipient, nullptr) || text.empty())
         return false;
-    if (type == net_packet_structure_action) {
+    if (type==net_packet_build_request) {
+        if (net->lobby_owner || recipient!=net->host_peer_id || text.size()>400) return false;
+    } else if (type==net_packet_build_delta || type==net_packet_build_reject) {
+        if (!net->lobby_owner || text.size()>32768) return false;
+    } else if (type == net_packet_structure_action) {
         if (net->lobby_owner || recipient != net->host_peer_id || text.size() > 512)
             return false;
     } else if (type != net_packet_structure_state || !net->lobby_owner ||

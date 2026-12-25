@@ -29,7 +29,7 @@ zone steps_carpet/collision carpet 2.0 1.0 1.5
 room liminal0 "Liminal space" 0 0 0
 audio default "amb_calm_sea" 0.02
 zone steps_water/collision shallow_water 3.375 1.0 4.75
-water water water_outline
+water water -
 room neu "Recursive portals" 0 0 0
 audio default "" 1
 room fs0 "Symbol puzzles" 0 0 0

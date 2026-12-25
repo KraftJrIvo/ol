@@ -42,18 +42,6 @@ def material_image(resource, *, opaque=False):
     if repeat:
         size = tuple(max(1, round(m * ppm)) for m in repeat)
         image = image.resize(size, Image.Resampling.LANCZOS)
-    palette = palettes.get(path, {})
-    if "tones" in palette:
-        # Map the source luminance to the authored ramp once, keeping the
-        # source tile's variations, transparency and physical texel density.
-        stops = np.array(palette["tones"])
-        luminance = np.array(image.convert("L"))
-        rgb = np.stack([np.interp(luminance, stops[:,0], c) for c in stops[:,1:].T], axis=-1)
-        for start, height, *color in palette.get("bands", []):
-            rgb[start:start+height] = color
-        graded = Image.fromarray(np.rint(rgb).astype(np.uint8))
-        graded.putalpha(image.getchannel("A"))
-        image = graded
     return image
 
 
@@ -106,8 +94,16 @@ def noise_texture(material):
     color = np.clip(near * 0.65 + base * 0.35, 0, 1)**(1/2.2)
     index = 140 + len(noise_textures)
     noise_textures[key] = index
-    image = Image.fromarray(np.round(color*255).astype(np.uint8))
-    image.resize((ppm, ppm), Image.Resampling.BOX).save(out/f"tex{index}.png", optimize=True)
+    image = Image.fromarray(np.round(color*255).astype(np.uint8)).resize((ppm, ppm), Image.Resampling.BOX)
+    palette = palettes.get(material["tex"].removeprefix("res://"), {})
+    if material["tex"] and "ink_gain" in palette:
+        # Thin black strokes disappear when a large tile is reduced to one
+        # metre. Reinforce their fractional coverage at the target density.
+        ink = Image.fromarray(np.max(pixels, axis=-1).astype(np.float32) < .25)
+        coverage = np.asarray(ink.convert("L").resize((ppm, ppm), Image.Resampling.BOX)) / 255.
+        scale = np.maximum(0, 1 - coverage * palette["ink_gain"])
+        image = Image.fromarray(np.rint(np.asarray(image) * scale[:,:,None]).astype(np.uint8))
+    image.save(out/f"tex{index}.png", optimize=True)
     return index
 
 
@@ -172,6 +168,8 @@ def mesh_parts(tag, surfaces, nodes):
         if path == "water":
             # The animated normal field is evaluated in metres in the shader.
             # The source plane has a convex boundary and no internal obstacles.
+            # Do not duplicate water as opaque ray geometry. That proxy casts
+            # a solid shadow over the submerged steps in the lit renderer.
             from scipy.spatial import ConvexHull
             pos = np.unique(np.array(surface["faces"])[:,:3], axis=0)
             boundary = pos[ConvexHull(pos[:,[0,2]]).vertices]
@@ -179,7 +177,6 @@ def mesh_parts(tag, surfaces, nodes):
             for i in range(1,len(fan)-1):
                 tri = fan[[0,i+1,i]]
                 grouped["water",(255,255,255,255),0,()].append(tri)
-                grouped["water_outline",(32,106,111,255),0,()].append(tri)
             continue
         if is_portal_surface(path) or "/dbg_mesh/" in path or "/rpos/" in path: continue
         # LED segments have independent emission. Keep their names so native button
@@ -306,7 +303,9 @@ def write_presentation(f, style, nodes):
     for n in lights:
         pose = np.array(n["transform"])
         axis = -pose[2] / np.linalg.norm(pose[2])
-        intensity = np.array(n["color"]) ** 2.2 * n["energy"]
+        # OL's lamps use inverse-square attenuation and a filmic display curve.
+        # Calibrate their exposure per environment without moving the source.
+        intensity = np.array(n["color"]) ** 2.2 * n["energy"] * style.get("punctual_gain", 1)
         cutoff = np.cos(np.deg2rad(n["angle"])) if "angle" in n else -1.
         f.write(struct.pack("<11f", *pose[3], *axis, *intensity, n["range"], cutoff))
 
@@ -355,8 +354,11 @@ for i,p in enumerate(sorted((source/"lvl/env/skybox").glob("*.png"))):
     image.thumbnail((1024,512),Image.Resampling.LANCZOS)
     image.save(out/f"sky{i}.png",optimize=True)
     if p.name == "nebula.png":
-        # The recursive room's Environment sets background_energy_multiplier = 0.25.
-        image.point([round(v * .25 ** (1 / 2.2)) for v in range(256)] * 3).save(out/"tex139.png", optimize=True)
+        # The compatibility renderer applies background_energy_multiplier
+        # directly to the LDR panorama. The panorama's azimuth origin is
+        # one quarter of a turn ahead of OL's.
+        panorama = np.roll(np.asarray(image), round(image.width / 4), axis=1)
+        Image.fromarray(np.rint(panorama * .25).astype(np.uint8)).save(out/"tex139.png", optimize=True)
     print("sky",180+i,p.name)
 
 from scipy.io import wavfile

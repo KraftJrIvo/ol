@@ -1,0 +1,48 @@
+OLASSETS 1
+# The row index is saved in builds. Keep existing rows in order and append new ones.
+# mesh "name" room root [more roots ...]
+mesh "Portal cube" lvl0 port_cube
+mesh "Twin console" test0 combiner/button_panel
+mesh "Code display" test0 combiner/7seg0 combiner/7seg1 combiner/7seg2
+mesh "Table switch" lvl0 combiner/CSGBox3D/CSGBox5/button
+mesh "Wall switch" test0 button_7seg_test
+mesh "Violet light" test0 button_for_space_cut/LED1
+mesh "White ball" lvl0 good
+mesh "Scarlet ball" lvl0 evil
+mesh "Red ball" test0 ball1
+mesh "Blue ball" test0 ball2
+mesh "Green ball" test0 ball3
+mesh "Violet box" test0 cube
+mesh "Red cone" test0 combiner/cone_roof/Cone
+mesh "Apartment rug" yn0 room/carpet
+mesh "Water column" liminal0 col1
+mesh "Dusk sphere" test0 portal1/mesh
+mesh "Stone sphere" fs0 bump
+# piece "name" board shape
+piece "Puzzle block" 0
+piece "Puzzle ball" 1
+piece "Puzzle disc" 2
+# sign / tile "name" texture width height (metres)
+sign "One" 850 1 1
+sign "Plus" 851 1 1
+sign "Two" 852 1 1
+sign "Equals" 853 1 1
+sign "Three" 854 1 1
+sign "Add" 855 0.5 0.5
+sign "Remove" 856 0.5 0.5
+sign "Arrow" 858 0.5 0.5
+sign "Double arrow" 859 0.5 0.5
+tile "Cross" 128 1 1
+tile "Violet chamber" 129 1 1
+tile "Apartment wall" 130 1 2
+tile "Apartment floor" 131 1 1
+tile "Concrete" 133 4 4
+tile "Pool checker" 134 8 8
+tile "Small checker" 135 1 1
+tile "Quilt" 137 0.5 0.5
+tile "Structure-X" 138 0.5 0.5
+tile "Corridor" 140 1 1
+tile "Slate" 141 1 1
+tile "Recursion" 142 1 1
+tile "Rust" 143 1 1
+tile "Button face" 179 0.75 0.75

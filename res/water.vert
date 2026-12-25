@@ -6,7 +6,8 @@ uniform vec3 relativeOrigin;
 out vec2 waterPosition;
 out vec3 surfacePosition;
 void main() {
-    surfacePosition = relativeOrigin + vertexPosition;
-    waterPosition = (transpose(mat3(waterBasis)) * vertexPosition).xz;
+    vec3 offset = mat3(waterBasis) * vertexPosition;
+    surfacePosition = relativeOrigin + offset;
+    waterPosition = offset.xz;
     gl_Position = viewProjection * vec4(surfacePosition,1);
 }

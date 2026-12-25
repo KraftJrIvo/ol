@@ -1,6 +1,16 @@
 // A zone is an exit chunk and a link maps a unit aperture between two zones.
 // Geometry and shading rays use the identical transition as the fixed tick.
+#if defined(FAST_VIEW) && !defined(FAST_SSBO)
+// A read-only view of the same 16-byte geometry words. Keep integer BVH
+// metadata bit-exact, including subnormal bit patterns on mobile drivers.
+layout(binding=5) uniform usamplerBuffer portalGeometry;
+vec4 geometryWord(int i) { return uintBitsToFloat(texelFetch(portalGeometry,i)); }
+int geometryWords() { return textureSize(portalGeometry); }
+#elif !defined(NATIVE_VIEW)
 layout(std430,binding=7) readonly buffer PortalGeometry { vec4 pg[]; };
+vec4 geometryWord(int i) { return pg[i]; }
+int geometryWords() { return pg.length(); }
+#endif
 layout(std430,binding=8) readonly buffer PortalState { vec4 ps[]; };
 uniform int PORTALS_ACTIVE;
 uniform vec3 PORTAL_ORIGIN_OFFSET;
@@ -70,6 +80,7 @@ float apertureDistance(int link,vec3 origin,vec3 direction) {
     return PORTAL_FAR;
 }
 
+#ifndef NATIVE_VIEW
 int nearestAperture(int zone,vec3 origin,vec3 direction,inout float limit) {
     if (!validPortalZone(zone)) return -1;
     ivec2 links=floatBitsToInt(ps[zone*5].xy);
@@ -149,16 +160,16 @@ int portalMeshHit(int zone,vec3 origin,vec3 direction,inout PortalHit hit,
     if (nodeCount<=0) return -1;
     // Each zone packs 7 vec4s per triangle followed by 3 per BVH node.
     // Check spans without multiplying untrusted counts or crossing a zone.
-    if (offsets.x<0 || offsets.y<offsets.x || offsets.y>pg.length() ||
-        nodeCount>(pg.length()-offsets.y)/3) return -1;
+    if (offsets.x<0 || offsets.y<offsets.x || offsets.y>geometryWords() ||
+        nodeCount>(geometryWords()-offsets.y)/3) return -1;
     int triangles=(offsets.y-offsets.x)/7;
     vec3 invDir=mix(vec3(1),vec3(-1),lessThan(direction,vec3(0)))/max(abs(direction),vec3(1e-12));
     int index=0,best=-1;
     while (index<nodeCount) {
         int node=offsets.y+index*3;
-        vec3 t0=(pg[node].xyz-origin)*invDir,t1=(pg[node+1].xyz-origin)*invDir;
+        vec3 t0=(geometryWord(node).xyz-origin)*invDir,t1=(geometryWord(node+1).xyz-origin)*invDir;
         vec3 lower=min(t0,t1),upper=max(t0,t1);
-        ivec2 meta=floatBitsToInt(pg[node+2].zw);
+        ivec2 meta=floatBitsToInt(geometryWord(node+2).zw);
         bool inside=min(min(upper.x,upper.y),upper.z)>=max(max(max(lower.x,lower.y),lower.z),0.0)
                     && max(max(lower.x,lower.y),lower.z)<hit.t;
         if (!inside && meta.y==0) {
@@ -172,11 +183,11 @@ int portalMeshHit(int zone,vec3 origin,vec3 direction,inout PortalHit hit,
         for (int j=0;j<meta.y;++j) {
             int tri=offsets.x+(meta.x+j)*7;
             float t; vec2 uv; vec3 normal;
-            if (!portalTriangle(origin,direction,pg[tri].xyz,pg[tri+1].xyz,pg[tri+2].xyz,hit.t,t,uv,normal)) continue;
-            vec4 textureC=pg[tri+6];
+            if (!portalTriangle(origin,direction,geometryWord(tri).xyz,geometryWord(tri+1).xyz,geometryWord(tri+2).xyz,hit.t,t,uv,normal)) continue;
+            vec4 textureC=geometryWord(tri+6);
             int textureId=int(textureC.z);
             if(textureId>=32 && textureId<1024) {
-                vec4 textureAB=pg[tri+5];
+                vec4 textureAB=geometryWord(tri+5);
                 vec2 coords=textureAB.xy*(1.0-uv.x-uv.y)+textureAB.zw*uv.x+textureC.xy*uv.y;
                 if(contentTexel(textureId,coords).a<0.5) continue;
             }
@@ -354,13 +365,21 @@ vec3 remotePunctual(int zone,vec3 p,vec3 n) {
         int k=start+1+3*i;
         vec3 d; float t;
         vec3 incident=punctualSample(ps[k],ps[k+1],ps[k+2].rgb,p,n,d,t);
+#ifdef FAST_VIEW
+        result+=incident;
+#else
         if(any(greaterThan(incident,vec3(0))) && !remoteOccluded(zone,p,d,t-PORTAL_EPS)) result+=incident;
+#endif
     }
     return result;
 }
 
 vec3 remoteDiffuse(int zone,vec3 p,vec3 normal,float samplePhase) {
     vec3 result=remotePunctual(zone,p,normal);
+#ifdef FAST_VIEW
+    vec3 hemi=mix(ps[zone*5+2].rgb,ps[zone*5+1].rgb,0.5+0.5*normal.y);
+    result+=hemi*(0.38+0.23*normal.y+0.58*max(0.0,dot(normal,normalize(vec3(0.4375,1,0.25)))));
+#else
     vec3 u=normalize(cross(abs(normal.y)<0.99?vec3(0,1,0):vec3(1,0,0),normal)),v=cross(normal,u);
     for(int i=0;i<4;++i) {
         float r=sqrt((float(i)+0.5)/4.0),angle=6.2831853*fract(float(i)*0.61803399+samplePhase);
@@ -368,6 +387,7 @@ vec3 remoteDiffuse(int zone,vec3 p,vec3 normal,float samplePhase) {
         if((d.y>0.0 || floatBitsToInt(ps[zone*5+4].z)>=32) && !remoteOccluded(zone,p,d,PORTAL_FAR))
             result+=0.25*portalSky(zone,d,false);
     }
+#endif
     ivec2 lights=floatBitsToInt(ps[zone*5+3].xy);
     lights.y=portalSpanCount(lights,6);
     for(int i=0;i<lights.y;) {
@@ -380,7 +400,11 @@ vec3 remoteDiffuse(int zone,vec3 p,vec3 normal,float samplePhase) {
         float squared=max(dot(delta,delta),0.00001),dist=sqrt(squared);
         vec3 d=delta/dist;
         float measure=max(dot(d,normal),0.0)*max(dot(-d,ps[lamp+5].xyz),0.0);
-        if(measure>0.0 && !remoteOccluded(zone,p,d,dist-PORTAL_EPS))
+        if(measure>0.0
+#ifndef FAST_VIEW
+            && !remoteOccluded(zone,p,d,dist-PORTAL_EPS)
+#endif
+        )
             result+=ps[lamp+3].rgb*(24.0*measure*ps[lamp+4].w/(3.14159265*squared));
     }
     return result;
@@ -453,10 +477,10 @@ vec3 portalTrace(int firstLink,float entry,vec3 origin,vec3 direction,float samp
         vec2 uv;
         int tri=portalMeshHit(zone,origin,direction,hit,false,uv);
         if(tri>=0) {
-            vec4 uvAB=pg[tri+5],uvC=pg[tri+6];
+            vec4 uvAB=geometryWord(tri+5),uvC=geometryWord(tri+6);
             vec2 coords=uvAB.xy*(1.0-uv.x-uv.y)+uvAB.zw*uv.x+uvC.xy*uv.y;
-            hit.albedo=pg[tri+3].rgb*pow(portalTexture(int(uvC.z),coords).rgb,vec3(2.2));
-            hit.reflectivity=pg[tri+3].w;
+            hit.albedo=geometryWord(tri+3).rgb*pow(portalTexture(int(uvC.z),coords).rgb,vec3(2.2));
+            hit.reflectivity=geometryWord(tri+3).w;
         }
         ivec2 lights=floatBitsToInt(ps[zone*5+3].xy);
     lights.y=portalSpanCount(lights,6);
@@ -500,6 +524,10 @@ vec3 portalTrace(int firstLink,float entry,vec3 origin,vec3 direction,float samp
             emitterVisible=false;
         }
         if(++bounces>=bounceLimit) return accumulated;
+#elif defined(FAST_VIEW)
+        if(any(greaterThan(hit.emission,vec3(0)))) return hit.emission;
+        return hit.albedo*(vec3(portalDiffuseFill(zone)+0.08*ps[zone*5+2].w)+
+                          remoteDiffuse(zone,origin+direction*hit.t,hit.normal,samplePhase));
 #else
         if(any(greaterThan(hit.emission,vec3(0)))) return throughput*hit.emission;
         origin+=direction*hit.t+hit.normal*(PORTAL_EPS*3.0);
@@ -622,3 +650,4 @@ vec3 portalIrradiance(vec3 surface,vec3 normal) {
     return result+rootPortalPoints(surface,normal);
 }
 #endif
+#endif // !NATIVE_VIEW

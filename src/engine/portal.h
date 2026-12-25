@@ -30,6 +30,7 @@ struct Portal {
     // A full cell boundary translates to its opposite edge in the same
     // dimension. The outward axis of each frame points into the cell.
     bool periodic = false;
+    u32 build_id = 0;
 };
 
 constexpr int portal_max_crossings = 3;
@@ -39,6 +40,8 @@ float portal_iris_openness(const Portal& portal, float local_distance);
 float portal_iris_light(const Portal& portal, float local_distance);
 bool portal_valid(const Portal& portal);
 u32 dimension_add_portal(Dimension* dim, const Portal& portal);
+// Opposite faces share one full cell. Frame normals point into the cell.
+bool dimension_add_loop(Dimension* dim, WorldPos center, Vector3 size, bool repeat_x, bool repeat_z, u32 owner = 0);
 Matrix portal_linear_transform(const Portal& portal);
 Vector3 portal_map_vector(const Portal& portal, Vector3 vector);
 WorldPos portal_map_position(const Portal& portal, WorldPos point, float source_chunk_size, float destination_chunk_size);

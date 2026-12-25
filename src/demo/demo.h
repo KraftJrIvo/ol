@@ -1,6 +1,7 @@
 #pragma once
 
 #include "demo/menu.h"
+#include "demo/editor.h"
 #include "demo/structure_x.h"
 #include <string>
 #include "engine/net.h"
@@ -93,6 +94,9 @@ struct SavedSessionState {
     std::array<u64, max_dimensions> captured_paint_revisions{};
     u64 captured_paint_revision = 0;
     std::string structure_progress;
+    std::string edits;
+    u32 saved_revisions=0;
+    bool shared_build=true;
 };
 
 struct DemoProfile {
@@ -107,6 +111,7 @@ struct DemoProfile {
     bool fullscreen = false;
     bool show_fps = false;
     bool head_bob = true;
+    bool fast_lighting = true;
     u32 session_count = 0;
     std::array<SavedSessionState, max_saved_sessions> sessions{};
 };
@@ -137,6 +142,7 @@ struct LandscapeChunkUnload {
 };
 
 struct DemoApp {
+    EditorState editor{};
     StructureXState structure_x{};
     u64 captured_structure_revision = 0;
     std::array<u64,max_players> peer_structure_revision{};
@@ -225,6 +231,7 @@ struct DemoApp {
 };
 
 bool demo_travel_to(DemoApp* app, u32 dimension_id, Vector3 feet, float yaw, float pitch);
+WorldPos demo_spawn(const DemoApp* app,u32 dimension_id,float chunk_size);
 bool demo_respawn_player(DemoApp* app);
 float demo_camera_eye_height(const DemoApp* app, const PlayerEntity* player);
 CameraView demo_player_view(const DemoApp* app, const Dimension* dim, const PlayerEntity* player);

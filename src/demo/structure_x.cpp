@@ -1,5 +1,6 @@
 #include "demo/structure_x.h"
 #include "demo/demo.h"
+#include "demo/structure_x_catalogue.h"
 #include "demo/structure_x_puzzles.h"
 #include "engine/audio_bank.h"
 #include "engine/portal.h"
@@ -23,6 +24,7 @@ namespace ol {
 namespace {
 
 void sync_room(DemoApp *app, int level);
+const SceneControl* control_for(int level, std::string_view path);
 void update_items(DemoApp* app, Dimension* dim, int level, float dt);
 void install_warp(DemoApp *app);
 std::span<const unsigned char> resource(const std::string& name) {
@@ -290,6 +292,11 @@ Vector3 meters(WorldPos pos, float chunk) {
     origin.dimension = pos.dimension;
     return world_delta_meters(pos, origin, chunk);
 }
+bool control_face(int level, std::string_view path) {
+    if (!path.ends_with("/button")) return false;
+    const auto* control = control_for(level, path);
+    return control && path.substr(control->path.size()) == "/button";
+}
 void instantiate(Dimension *dim, StructureMeshRef &ref, int level, const DemoApp *app, Vector3 offset) {
     MeshInstance m{};
     std::snprintf(m.name, sizeof(m.name), "SX %s", ref.path.c_str());
@@ -299,6 +306,9 @@ void instantiate(Dimension *dim, StructureMeshRef &ref, int level, const DemoApp
     m.color = ref.tint;
     m.texture_id = ref.texture;
     m.ray_only = ref.ray_only;
+    // Keep the small control caps and their printed icons legible even
+    // when the console is in shadow. The surrounding housing stays lit.
+    m.lit = !control_face(level, ref.path);
     // Autoplay tracks change the pose every tick. Keep their actual triangles
     // in the moving shadow set so the room's static lightmaps stay reusable.
     m.dynamic = ref.prop_id >= 0 || (ref.track && ref.clip->autoplay);
@@ -349,21 +359,24 @@ WorldPos wp(const DemoApp *app, int level, Vector3 pos) {
     const auto* dim = world_get_dimension(&app->world,id);
     return make_world_pos(id, pos, dim->chunk_size_m);
 }
-PortalFrame authored_frame(const DemoApp *app, int level, Matrix m) {
-    const Vector3 pos = position(m);
-    m.m12 = m.m13 = m.m14 = 0;
-    return {wp(app, level, pos), m};
+Portal authored_portal(const RoomAsset::Gate& src, u32 id, float chunk) {
+    auto frame = [&](Matrix m) {
+        const Vector3 pos = position(m);
+        m.m12 = m.m13 = m.m14 = 0;
+        return PortalFrame{make_world_pos(id, pos, chunk), m};
+    };
+    Portal p{};
+    p.source = frame(src.source);
+    p.destination = frame(src.destination);
+    p.shape = src.sphere ? PortalShape::sphere : PortalShape::flat;
+    p.distance_animated = src.sphere;
+    p.enabled = src.enabled;
+    return p;
 }
 void scene_portals(DemoApp *app, Dimension *dim, int level, const RoomAsset &asset) {
     auto &room = app->structure_x.rooms[level];
     for (size_t i = 0; i < asset.gates.size() && i < room.portals.size(); ++i) {
-        const auto& src = asset.gates[i];
-        Portal p{};
-        p.source = authored_frame(app,level,src.source);
-        p.destination = authored_frame(app,level,src.destination);
-        p.shape = src.sphere ? PortalShape::sphere : PortalShape::flat;
-        p.distance_animated = src.sphere;
-        p.enabled = src.enabled;
+        const Portal p = authored_portal(asset.gates[i], item_dimension(app, level), dim->chunk_size_m);
         auto &id = room.portals[i];
         if (id < dim->portals.size())
             dim->portals[id] = p;
@@ -421,6 +434,38 @@ void structure_x_build_lights(DemoApp *app, Dimension *dim, int level) {
         }
     }
 }
+static void room_surfaces(Dimension* dim, u32 id, int level, const RoomAsset& asset) {
+    if (auto surface=asset.transforms.find(rooms()[level].water_surface); surface!=asset.transforms.end()) {
+        Matrix pose = surface->second;
+        const Vector3 source = position(pose);
+        dim->water.origin = make_world_pos(id, source, dim->chunk_size_m);
+        pose.m12 = pose.m13 = pose.m14 = 0;
+        dim->water.basis = pose;
+        const Matrix inverse = MatrixInvert(pose);
+        for (const auto &part : asset.parts)
+            if (part.path == rooms()[level].water_surface) {
+                const auto &g = part.geometry;
+                for (u32 i = 0; i < g.triangle_count; ++i)
+                    for (u16 v : {g.triangles[i].a, g.triangles[i].b, g.triangles[i].c}) {
+                        Vector3 p = part.center + g.vertices[v] - source;
+                        dim->water.vertices.push_back(Vector3Transform(p, inverse));
+                    }
+            }
+    }
+    for (auto b : asset.boxes) {
+        b.pos = make_world_pos(id, b.pos.local, dim->chunk_size_m);
+        b.axis_aligned = std::fabs(b.rotation.w) > 0.99999f;
+        physics_add_box(&dim->physics, b);
+    }
+    for (const auto &tri : asset.triangles)
+        dimension_add_static_triangle(dim, make_world_pos(id, {}, dim->chunk_size_m), tri[0], tri[1], tri[2]);
+}
+static void room_defaults(StructureXState& sx) {
+    const auto channels = channels_for(sx);
+    for (const auto& info : rooms())
+        for (const auto& [name, value] : info.defaults)
+            if (const auto* channel = room_channel(channels, name)) channel->set(value);
+}
 void structure_x_build(DemoApp *app, Dimension *dim, int level) {
     if (!app || !dim || level < 0 || level >= 6)
         return;
@@ -435,10 +480,7 @@ void structure_x_build(DemoApp *app, Dimension *dim, int level) {
         sx.initialized = true;
         sx.cube_level = device().scene;
         sx.cube_position = position(transform(room_asset(device().scene), device().root));
-        const auto channels = channels_for(sx);
-        for (const auto& info : rooms())
-            for (const auto& [name, value] : info.defaults)
-                if (const auto* channel = room_channel(channels,name)) channel->set(value);
+        room_defaults(sx);
         for (int i = 0; i < int(props().size()); ++i) {
             auto &item = sx.items[i];
             item.level = props()[i].scene;
@@ -454,22 +496,6 @@ void structure_x_build(DemoApp *app, Dimension *dim, int level) {
     for (const auto &part : asset.parts)
         if (part.path != rooms()[level].water_surface)
             add_part(app, dim, level, level, part);
-    if (auto surface=asset.transforms.find(rooms()[level].water_surface); surface!=asset.transforms.end()) {
-        Matrix pose = surface->second;
-        const Vector3 source = position(pose);
-        dim->water.origin = wp(app, level, source);
-        pose.m12 = pose.m13 = pose.m14 = 0;
-        dim->water.basis = pose;
-        for (const auto &part : asset.parts)
-            if (part.path == rooms()[level].water_surface) {
-                const auto &g = part.geometry;
-                for (u32 i = 0; i < g.triangle_count; ++i)
-                    for (u16 v : {g.triangles[i].a, g.triangles[i].b, g.triangles[i].c}) {
-                        Vector3 p = part.center + g.vertices[v] - source;
-                        dim->water.vertices.push_back(p);
-                    }
-            }
-    }
     for (int model_level = 0; model_level < int(rooms().size()); ++model_level)
         if (model_level != level &&
             (model_level == device().scene ||
@@ -478,13 +504,7 @@ void structure_x_build(DemoApp *app, Dimension *dim, int level) {
                 if (item_for(model_level,part.path) >= 0 || (model_level == device().scene && under(part.path, device().root)))
                     add_part(app, dim, level, model_level, part);
         }
-    for (auto b : asset.boxes) {
-        b.pos = wp(app, level, b.pos.local);
-        b.axis_aligned = std::fabs(b.rotation.w) > 0.99999f;
-        physics_add_box(&dim->physics, b);
-    }
-    for (const auto &tri : asset.triangles)
-        dimension_add_static_triangle(dim, wp(app, level, {}), tri[0], tri[1], tri[2]);
+    room_surfaces(dim, item_dimension(app, level), level, asset);
     scene_portals(app, dim, level, asset);
     // The first portal view and first physical visit share one set of props.
     // Gravity can settle them on their authored support while the player approaches.
@@ -539,10 +559,11 @@ void sync_room(DemoApp *app, int level) {
             room.cube_collider = invalid_id;
         }
     } else {
-        auto *collider = arena_get(&dim->physics.boxes, room.cube_collider);
-        if (collider)
-            collider->pos = wp(app, level, s.cube_position);
-        else {
+        if (const auto *collider = arena_get(&dim->physics.boxes, room.cube_collider)) {
+            BoxCollider updated = *collider;
+            updated.pos = wp(app, level, s.cube_position);
+            physics_update_box(&dim->physics, room.cube_collider, updated);
+        } else {
             BoxCollider b{};
             b.pos = wp(app, level, s.cube_position);
             b.half = device().collider_half;
@@ -715,6 +736,83 @@ void update_items(DemoApp *app, Dimension *dim, int level, float dt) {
     }
 }
 } // namespace
+
+std::vector<StructureXPartView> structure_x_parts(int level, std::span<const std::string> roots) {
+    std::vector<StructureXPartView> result;
+    if (level < 0 || level >= int(rooms().size())) return result;
+    const auto& info = rooms()[level];
+    StructureXState initial;
+    room_defaults(initial);
+    const auto channels = channels_for(initial);
+    for (const auto& part : room_asset(level).parts) {
+        if (part.path == info.water_surface || part.path == info.water_proxy) continue;
+        if (!roots.empty() && std::none_of(roots.begin(), roots.end(), [&](const auto& path) { return under(part.path, path); }))
+            continue;
+        const int prop = item_for(level, part.path);
+        Color color = prop >= 0 ? props()[prop].tint : part.color;
+        float emission = control_face(level, part.path) ? .7f : 0.f;
+        bool visible = true;
+        for (const auto& out : info.outputs) {
+            if (!under(part.path, out.path)) continue;
+            if (out.kind == RoomOutput::indicator) {
+                const bool on = !roots.empty() || room_condition(channels, out.signal);
+                color = on ? out.tint : BLACK;
+                emission = on ? 1.f : 0.f;
+            } else if (out.kind == RoomOutput::visibility && roots.empty()) {
+                visible = room_condition(channels, out.signal) && room_condition(channels, out.condition);
+            }
+        }
+        if (!visible) continue;
+        if (seg_index(part.path) >= 0 && part.path.rfind('/') + 2 == part.path.size()) {
+            if (!std::strchr(segments[0], part.path.back())) continue;
+            color = {255, 120, 0, 255};
+            emission = 1;
+        }
+        result.push_back({&part.geometry, part.path.c_str(), part.center, color, part.texture, emission, part.radius});
+    }
+    return result;
+}
+
+void structure_x_build_template(Dimension* dim, u32 id, int level) {
+    if (!dim || level < 0 || level >= int(rooms().size())) return;
+    const auto& asset = room_asset(level);
+    dim->center_entry_lighting = true;
+    set_room_environment(dim, level);
+    room_surfaces(dim, id, level, asset);
+    auto pos = [&](Vector3 p) { return make_world_pos(id, p, dim->chunk_size_m); };
+    // Never attach template objects to the session's item, puzzle or
+    // transport state. The source batch order also defines stable mesh IDs.
+    for (const auto& part : structure_x_parts(level, {})) {
+        MeshInstance mesh;
+        std::snprintf(mesh.name, sizeof(mesh.name), "SX %s", part.name);
+        mesh.origin = pos(part.center);
+        mesh.geometry = dimension_add_geometry(dim, *part.geometry);
+        if (auto* g = arena_get(&dim->geometries, mesh.geometry)) g->lod_geometry = mesh.geometry;
+        mesh.color = part.color;
+        mesh.texture_id = part.texture;
+        mesh.lit = part.emission == 0;
+        mesh.draw_edges = false;
+        mesh.bounds_radius = part.radius;
+        dimension_add_mesh(dim, mesh);
+    }
+    auto fixed_prop = [&](const std::string& path, Vector3 half) {
+        BoxCollider box{};
+        box.pos = pos(position(transform(asset, path)));
+        box.half = half;
+        physics_add_box(&dim->physics, box);
+    };
+    if (device().scene == level) fixed_prop(device().root, device().collider_half);
+    for (const auto& p : props())
+        if (p.scene == level) fixed_prop(p.path, {p.radius, p.radius, p.radius});
+    for (auto light : asset.lights) {
+        light.position = pos(light.position.local);
+        dim->punctual_lights.push_back(light);
+    }
+    for (const auto& gate : asset.gates)
+        if (gate.enabled) dimension_add_portal(dim, authored_portal(gate, id, dim->chunk_size_m));
+    if (level == structure_x_puzzle_level()) structure_x_puzzle_template(dim, id);
+}
+
 int structure_x_item_location(const DemoApp* app, u32 dimension_id) {
     const int room = level_for(app, dimension_id);
     return room >= 0 ? room : dimension_id < max_dimensions ? 6 + int(dimension_id) : -1;

@@ -9,6 +9,7 @@
 namespace ol {
 
 static u64 next_paint_revision = 1;
+void dimension_touch_paint(Dimension* dim) {dim->paint_revision=++next_paint_revision;}
 
 static void copy_name(char* dst, size_t dst_size, const char* src) {
     if (!dst || dst_size == 0) return;
@@ -41,6 +42,10 @@ u32 world_add_dimension(World* world, const char* name, float chunk_size_m, floa
     dim->painted_pixels.clear();
     dim->portals.clear();
     dim->geometry_overrides.clear();
+    dim->build_geometry.fill(invalid_id);
+    dim->build_asset_geometry.clear();
+    dim->water = {};
+    dim->diffuse_fill = 0;
     dim->portal_meshes_immutable = false;
     dim->punctual_lights.clear();
     dim->static_triangles.clear();

@@ -105,6 +105,8 @@ struct SpriteInstance {
     u32 fragment_shader_id = invalid_id;
     BillboardType billboard = billboard_full_3d;
     bool visible = true;
+    bool lit = true;
+    Vector2 metres{};
 };
 
 struct PaintedPixel {
@@ -185,6 +187,7 @@ struct PunctualLight {
     Vector3 intensity{1,1,1};
     float range = 10;
     float cone_cos = -1;
+    u32 build_id = 0;
 };
 
 struct WaterSurface {
@@ -194,6 +197,8 @@ struct WaterSurface {
     float time = 0.0f;
 };
 struct Dimension {
+    std::array<u32,3> build_geometry{invalid_id, invalid_id, invalid_id};
+    std::unordered_map<u32,std::vector<u32>> build_asset_geometry;
     struct GeometryOverride {
         u32 original, replacement;
         WorldPos origin;
@@ -266,6 +271,7 @@ u32 dimension_add_sprite(Dimension* dim, SpriteInstance sprite);
 bool dimension_remove_sprite(Dimension* dim, u32 sprite_id);
 MeshGeometry make_sphere_geometry();
 bool dimension_paint_pixel(Dimension* dim, PaintedPixel pixel);
+void dimension_touch_paint(Dimension* dim);
 u32 dimension_erase_pixels(Dimension* dim, const PaintedPixel& target, float radius_pixels);
 bool dimension_remove_mesh(Dimension* dim, u32 mesh_id);
 u32 dimension_add_player(Dimension* dim, const char* name, Color color, WorldPos feet_pos, bool local);

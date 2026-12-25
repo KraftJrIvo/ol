@@ -11,6 +11,8 @@ CRT = ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll")
 def package(args, executable, steam):
     files = {"ol.exe": executable, "README.md": ROOT / "README.md",
              "docs/licenses/raylib.txt": args.raylib_license}
+    files["docs/studio.md"] = ROOT / "docs/studio.md"
+    files["docs/interactive-worlds.md"] = ROOT / "docs/interactive-worlds.md"
     files.update({f"docs/licenses/{p.name}": p for p in (ROOT / "docs/licenses").iterdir() if p.is_file()})
     files.update({name: args.crt / name for name in CRT})
     if steam:

@@ -161,16 +161,25 @@ GridLayout layout(const Board& b, const std::vector<int>& cells) {
         l.center += b.initial_origin - cell_layout(b, b.initial).center;
     return l;
 }
-u32 board_sprite(DemoApp* app, Dimension* dim, int i, Vector3 center, Vector2 size, u32 texture, Color tint) {
+// A freshly imported board has its own drawing state. It must not write
+// any handles into the playable puzzle room or reuse its current solution.
+struct BoardTarget {
+    StructureXState& state;
+    u32 id;
+    BoardTarget(DemoApp* app) : state(app->structure_x), id(app->structure_dimensions[structure_x_puzzle_level()]) {}
+    BoardTarget(StructureXState& state, u32 id) : state(state), id(id) {}
+};
+u32 board_sprite(BoardTarget target, Dimension* dim, int i, Vector3 center, Vector2 size, u32 texture, Color tint) {
     Matrix pose = board_pose(i);
     SpriteInstance sprite{};
     sprite.origin =
-        make_world_pos(app->structure_dimensions[structure_x_puzzle_level()], Vector3Transform(center, pose), dim->chunk_size_m);
+        make_world_pos(target.id, Vector3Transform(center, pose), dim->chunk_size_m);
     pose.m12 = pose.m13 = pose.m14 = 0;
     sprite.se3 = pose;
     sprite.size = size * (dim->pixels_per_meter / 96.f);
     sprite.texture_id = texture;
     sprite.color = tint;
+    sprite.lit = false;
     sprite.billboard = billboard_none;
     return dimension_add_sprite(dim, sprite);
 }
@@ -180,14 +189,14 @@ void remove_sprites(Dimension* dim, std::vector<u32>& ids) {
             dimension_remove_sprite(dim, id);
     ids.clear();
 }
-u32 add_board_mesh(DemoApp* app, Dimension* dim, int i, int shape, Vector3 center, Vector3 sizes, Color color,
+u32 add_board_mesh(BoardTarget target, Dimension* dim, int i, int shape, Vector3 center, Vector3 sizes, Color color,
                    u32 texture = invalid_id) {
     Matrix pose = board_pose(i);
     const auto origin = Vector3Transform(center, pose);
     pose.m12 = pose.m13 = pose.m14 = 0;
     MeshInstance m{};
-    m.geometry = app->structure_x.puzzle_geometry[shape];
-    m.origin = make_world_pos(app->structure_dimensions[structure_x_puzzle_level()], origin, dim->chunk_size_m);
+    m.geometry = target.state.puzzle_geometry[shape];
+    m.origin = make_world_pos(target.id, origin, dim->chunk_size_m);
     m.se3 = MatrixMultiply(MatrixScale(sizes.x, sizes.y, sizes.z), pose);
     m.color = color;
     m.lit = false;
@@ -248,7 +257,7 @@ void remove_meshes(Dimension* dim, std::vector<u32>& ids) {
             dimension_remove_mesh(dim, id);
     ids.clear();
 }
-u32 symbol_mesh(DemoApp* app, Dimension* dim, int i, int uid, Vector3 center, float width, float step) {
+u32 symbol_mesh(BoardTarget target, Dimension* dim, int i, int uid, Vector3 center, float width, float step) {
     const int base = uid % 10000;
     const auto size = symbol_board_footprint(boards()[i], uid);
     constexpr float diameters[] = {.864f, .5f, .585f, .9f, .8f};
@@ -258,7 +267,7 @@ u32 symbol_mesh(DemoApp* app, Dimension* dim, int i, int uid, Vector3 center, fl
     // Use the same unlit material as the grid and rule swatches. The pieces
     // are only a couple of world texels wide, so a lightmap per facet both
     // obscures the identifying colour and creates hundreds of tiny targets.
-    const auto id = add_board_mesh(app, dim, i, shape, center, extent, symbol_color(uid), 857);
+    const auto id = add_board_mesh(target, dim, i, shape, center, extent, symbol_color(uid), 857);
     if (base == 4 && size.w > size.h)
         if (auto* m = arena_get(&dim->meshes, id)) {
             Matrix pose = board_pose(i);
@@ -268,8 +277,8 @@ u32 symbol_mesh(DemoApp* app, Dimension* dim, int i, int uid, Vector3 center, fl
         }
     return id;
 }
-void update_pieces(DemoApp* app, Dimension* dim, int i) {
-    auto& s = app->structure_x;
+void update_pieces(BoardTarget target, Dimension* dim, int i) {
+    auto& s = target.state;
     const auto& cells = s.puzzle_cells[i];
     if (s.drawn_puzzle_cells[i] == cells)
         return;
@@ -292,22 +301,22 @@ void update_pieces(DemoApp* app, Dimension* dim, int i) {
                                             (z + (uid % 10000 >= 13 ? 0.f : .5f)) * b.step};
         const int base = uid % 10000;
         if (base >= 13 && base <= 17)
-            sprites[index] = board_sprite(app, dim, i, center, {w * .9f, b.step * .9f}, 850 + base - 13,
+            sprites[index] = board_sprite(target, dim, i, center, {w * .9f, b.step * .9f}, 850 + base - 13,
                                           symbol_color(uid));
         else
-            pieces[index] = symbol_mesh(app, dim, i, uid, center, w, b.step);
+            pieces[index] = symbol_mesh(target, dim, i, uid, center, w, b.step);
     }
     s.drawn_puzzle_cells[i] = cells;
 }
-void frame(DemoApp* app, Dimension* dim, int i, Vector3 p, float w, float h, float thick, Color col,
+void frame(BoardTarget target, Dimension* dim, int i, Vector3 p, float w, float h, float thick, Color col,
            std::vector<u32>& ids) {
     for (float x : {0.f, w})
-        ids.push_back(add_board_mesh(app, dim, i, 0, p + Vector3{x, h * .5f, 0}, {thick, h, thick}, col));
+        ids.push_back(add_board_mesh(target, dim, i, 0, p + Vector3{x, h * .5f, 0}, {thick, h, thick}, col));
     for (float y : {0.f, h})
-        ids.push_back(add_board_mesh(app, dim, i, 0, p + Vector3{w * .5f, y, 0}, {w, thick, thick}, col));
+        ids.push_back(add_board_mesh(target, dim, i, 0, p + Vector3{w * .5f, y, 0}, {w, thick, thick}, col));
 }
-void refresh_highlight(DemoApp* app, Dimension* dim, int board, const std::vector<PuzzleMove>& moves) {
-    auto& s = app->structure_x;
+void refresh_highlight(BoardTarget target, Dimension* dim, int board, const std::vector<PuzzleMove>& moves) {
+    auto& s = target.state;
     if (s.highlight_board == board && s.highlight_cell == s.puzzle_cursor &&
         s.highlight_rule == s.puzzle_rule && s.highlight_revision == s.revision)
         return;
@@ -323,16 +332,16 @@ void refresh_highlight(DemoApp* app, Dimension* dim, int board, const std::vecto
     const auto& r = b.rules[m.rule];
     const auto l = layout(b, s.puzzle_cells[board]);
     const Vector3 start = l.center + Vector3{l.x[m.x], m.y * b.step, b.step * .08f};
-    frame(app, dim, board, start, l.x[m.x + r.cw] - l.x[m.x], r.ch * b.step, .007f, group_colors[r.group % 7],
+    frame(target, dim, board, start, l.x[m.x + r.cw] - l.x[m.x], r.ch * b.step, .007f, group_colors[r.group % 7],
           s.puzzle_highlight);
     if (r.cw != r.rw || r.ch != r.rh) {
         const int rx = m.x + (r.rw > r.cw ? -r.ax : r.ax), ry = m.y + (r.rh > r.ch ? -r.ay : r.ay);
-        frame(app, dim, board, l.center + Vector3{l.x[rx], ry * b.step, b.step * .12f},
+        frame(target, dim, board, l.center + Vector3{l.x[rx], ry * b.step, b.step * .12f},
               l.x[rx + r.rw] - l.x[rx], r.rh * b.step, .004f, WHITE, s.puzzle_highlight);
     }
 }
-void make_panel(DemoApp* app, Dimension* dim, int i) {
-    auto& s = app->structure_x;
+void make_panel(BoardTarget target, Dimension* dim, int i) {
+    auto& s = target.state;
     auto& panel = s.puzzle_panels[i];
     remove_meshes(dim, panel);
     auto& sprites = s.puzzle_panel_sprites[i];
@@ -347,26 +356,26 @@ void make_panel(DemoApp* app, Dimension* dim, int i) {
         const auto color=group_colors[rule.group%7];
         auto draw = [&](const std::vector<int>& cells,int width,int height,const PanelGrid& grid) {
             const auto origin=grid.origin+offset;
-            frame(app,dim,i,origin,grid.step.x*width,grid.step.y*height,.002f,color,panel);
+            frame(target,dim,i,origin,grid.step.x*width,grid.step.y*height,.002f,color,panel);
             for(int j=0;j<int(cells.size());++j) {
                 const int uid=cells[j];
                 if(uid<0) continue;
                 const auto p=origin+Vector3{(j%width+.5f)*grid.step.x,(j/width+.5f)*grid.step.y,.25f*grid.step.y};
                 const int base=uid%10000;
                 if(base>=13 && base<=17)
-                    sprites.push_back(board_sprite(app,dim,i,p,{grid.step.x,grid.step.y*.9f},850+base-13,symbol_color(uid)));
-                else panel.push_back(symbol_mesh(app,dim,i,uid,p,grid.step.x,grid.step.y));
+                    sprites.push_back(board_sprite(target,dim,i,p,{grid.step.x,grid.step.y*.9f},850+base-13,symbol_color(uid)));
+                else panel.push_back(symbol_mesh(target,dim,i,uid,p,grid.step.x,grid.step.y));
             }
         };
         draw(rule.check,rule.cw,rule.ch,rule.panels[0]);
         draw(rule.result,rule.rw,rule.rh,rule.panels[1]);
         const auto& arrow=rule.panels[2];
-        sprites.push_back(board_sprite(app,dim,i,arrow.origin+offset+Vector3{arrow.step.x*.5f,arrow.step.y*.5f,0},
+        sprites.push_back(board_sprite(target,dim,i,arrow.origin+offset+Vector3{arrow.step.x*.5f,arrow.step.y*.5f,0},
             arrow.step*.9f,858+int(rule.reversible),color));
     }
 }
-void make_controls(DemoApp* app, Dimension* dim, int i) {
-    auto& s = app->structure_x;
+void make_controls(BoardTarget target, Dimension* dim, int i) {
+    auto& s = target.state;
     auto& ids = s.puzzle_controls[i];
     remove_sprites(dim, ids);
     const auto& b = boards()[i];
@@ -376,7 +385,7 @@ void make_controls(DemoApp* app, Dimension* dim, int i) {
     for (int side = 0; side < int(b.buttons.size()); ++side) {
         const Vector3 center = b.buttons[side] + l.center - b.initial_origin;
         const bool open = side ? s.second_toggle[i] : s.panel_open[i];
-        ids.push_back(board_sprite(app, dim, i, center, {.09f, .09f}, 855 + int(open),
+        ids.push_back(board_sprite(target, dim, i, center, {.12f, .12f}, 855 + int(open),
                                    open ? Color{255, 0, 0, 255} : Color{0, 255, 0, 255}));
     }
 }
@@ -435,7 +444,7 @@ BoardHit pick(DemoApp* app, const InteractionRay& hit) {
 }
 } // namespace
 namespace {
-void add_grid_ticks(DemoApp* app, Dimension* dim, int board, const GridLayout& l) {
+void add_grid_ticks(BoardTarget target, Dimension* dim, int board, const GridLayout& l) {
     const auto& b = boards()[board];
     MeshGeometry batch{};
     auto flush = [&] {
@@ -448,7 +457,7 @@ void add_grid_ticks(DemoApp* app, Dimension* dim, int board, const GridLayout& l
         MeshInstance m{};
         m.geometry = id;
         m.origin =
-            make_world_pos(app->structure_dimensions[structure_x_puzzle_level()], Vector3Transform(l.center, pose), dim->chunk_size_m);
+            make_world_pos(target.id, Vector3Transform(l.center, pose), dim->chunk_size_m);
         m.se3 = pose;
         m.se3.m12 = m.se3.m13 = m.se3.m14 = 0;
         m.lit = false;
@@ -489,32 +498,42 @@ void add_grid_ticks(DemoApp* app, Dimension* dim, int board, const GridLayout& l
     flush();
 }
 } // namespace
-void structure_x_puzzles_build(DemoApp* app, Dimension* dim) {
-    auto& s = app->structure_x;
+MeshGeometry structure_x_puzzle_piece(u32 shape) {
+    if (shape == 1) return checker_uvs(make_sphere_geometry(), true);
+    if (shape == 2) return checker_uvs(cylinder_piece(), false);
+    return checker_uvs(make_box_geometry("symbol tile", {1, 1, 1}), false);
+}
+static void build_boards(BoardTarget target, Dimension* dim) {
+    auto& s = target.state;
     structure_x_puzzles_init(&s);
-    s.puzzle_geometry = {
-        dimension_add_geometry(dim, checker_uvs(make_box_geometry("symbol tile", {1, 1, 1}), false)),
-        dimension_add_geometry(dim, checker_uvs(make_sphere_geometry(), true)),
-        dimension_add_geometry(dim, checker_uvs(cylinder_piece(), false))};
+    for (u32 i = 0; i < s.puzzle_geometry.size(); ++i)
+        s.puzzle_geometry[i] = dimension_add_geometry(dim, structure_x_puzzle_piece(i));
     for (auto id : s.puzzle_geometry)
         arena_get(&dim->geometries, id)->lod_geometry = id;
     for (int i = 0; i < int(boards().size()); ++i) {
         const auto& b = boards()[i];
         auto l = layout(b, s.puzzle_cells[i]);
         if (b.tics)
-            add_grid_ticks(app, dim, i, l);
+            add_grid_ticks(target, dim, i, l);
         s.puzzle_symbol_meshes[i].clear();
         s.drawn_puzzle_cells[i].clear();
         s.puzzle_panels[i].clear();
         s.puzzle_controls[i].clear();
         s.puzzle_panel_sprites[i].clear();
         s.puzzle_symbol_sprites[i].clear();
-        update_pieces(app, dim, i);
-        make_controls(app, dim, i);
-        make_panel(app, dim, i);
+        update_pieces(target, dim, i);
+        make_controls(target, dim, i);
+        make_panel(target, dim, i);
     }
     s.puzzle_highlight.clear();
     s.highlight_board = -1;
+}
+void structure_x_puzzles_build(DemoApp* app, Dimension* dim) {
+    build_boards(app, dim);
+}
+void structure_x_puzzle_template(Dimension* dim, u32 id) {
+    StructureXState initial;
+    build_boards({initial, id}, dim);
 }
 bool structure_puzzle_validate_target(DemoApp* app, int level, const std::string& action,
                                       const InteractionRay& ray) {

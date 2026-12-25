@@ -126,6 +126,7 @@ Vector3 structure_x_spawn(int index);
 const char* structure_x_step_bank(int level, Vector3 feet);
 void register_structure_x_textures(RenderState *renderer);
 void structure_x_build(DemoApp *app, Dimension *dim, int level);
+void structure_x_build_template(Dimension* dim, u32 id, int level);
 void structure_x_build_lights(DemoApp *app, Dimension *dim, int level);
 int structure_x_item_location(const DemoApp* app, u32 dimension_id);
 void structure_x_move_held(DemoApp* app, Dimension* dim, int level, Ray ray, bool release, bool throwing);

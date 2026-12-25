@@ -54,6 +54,13 @@ static void shutdown_radiance_background(DimensionRenderResources* renderer, Ren
 static u64 dimension_texture_bytes(Texture2D texture);
 static void shutdown_water_rendering(RenderState* renderer);
 static void shutdown_portal_rendering(RenderState* renderer);
+static void shutdown_fast_lighting(RenderState* renderer);
+static bool using_fast_lighting(const RenderState* renderer) {
+    return renderer->lighting.enabled && renderer->fast_lighting && !renderer->pathtrace_comparison_enabled;
+}
+static bool using_raster_portals(const RenderState* renderer) {
+    return (!renderer->lighting.enabled || renderer->fast_lighting) && !renderer->pathtrace_comparison_enabled;
+}
 static void init_mesh_instancing(RenderState* renderer);
 static bool begin_raster_material(RenderState* renderer, const Dimension* dim, const CameraView& view, bool premultiplied = false);
 static void set_raster_material_uniforms(RenderState* renderer, Shader shader, const Dimension* dim, const CameraView& view, bool premultiplied);
@@ -129,12 +136,17 @@ static void expand_light_includes(std::string& source) {
     expand("#include \"punctual_visibility.glsl\"", res_punctual_visibility_glsl, res_punctual_visibility_glsl_len);
 }
 
+enum class PortalViewShader { standard, composite, fast, fast_ssbo };
 static Shader load_embedded_fragment_shader(const unsigned char* data, unsigned long long length, bool* out_ready,
-                                           const unsigned char* vertex = nullptr, bool portals = false, bool native_view = false) {
+                                           const unsigned char* vertex = nullptr, bool portals = false,
+                                           PortalViewShader view = PortalViewShader::standard) {
     if (out_ready) *out_ready = false;
     if (!data || length == 0) return {};
     std::string source(reinterpret_cast<const char*>(data), static_cast<size_t>(length));
-    if (native_view) source.insert(source.find('\n') + 1, "#define NATIVE_VIEW\n");
+    if (view == PortalViewShader::composite) source.insert(source.find('\n') + 1, "#define NATIVE_VIEW\n");
+    if (view == PortalViewShader::fast || view == PortalViewShader::fast_ssbo)
+        source.insert(source.find('\n') + 1, "#define FAST_VIEW\n");
+    if (view == PortalViewShader::fast_ssbo) source.insert(source.find('\n') + 1, "#define FAST_SSBO\n");
     constexpr char content_include[] = "#include \"content_texture.glsl\"";
     const size_t content = source.find(content_include);
     if (content != std::string::npos) source.replace(content, sizeof(content_include) - 1,
@@ -177,9 +189,8 @@ static void set_pixel_mipmap_filter(Texture2D texture) {
         GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER,
         texture.mipmaps > 1 ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    if (GLAD_GL_EXT_texture_filter_anisotropic) {
-        glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, 8.0f);
-    }
+    // Anisotropic filtering can force bilinear magnification even with
+    // GL_NEAREST. Keep close texels crisp and mip-filter distant surfaces.
     glBindTexture(GL_TEXTURE_2D, 0);
 }
 
@@ -766,6 +777,7 @@ void renderer_shutdown(RenderState* renderer) {
     rlDisableFramebuffer();
     shutdown_water_rendering(renderer);
     shutdown_portal_rendering(renderer);
+    shutdown_fast_lighting(renderer);
     if (renderer->sky_shader.id) UnloadShader(renderer->sky_shader);
     renderer->sky_shader = {};
     for (auto& entry : renderer->content_textures) UnloadTexture(entry.second);
@@ -1024,15 +1036,17 @@ static Vector2 measure_engine_text(RenderState* renderer, const char* text, floa
 struct RasterMaterial {
     Color tint;
     u32 texture_id;
-    bool lit;
+    // Unit normals represent diffuse surfaces. In Fast mode use their
+    // magnitude to carry reflectivity through both submission paths.
+    float normal_scale;
 };
 
 static RasterMaterial mesh_raster_material(const RenderState* renderer, const Dimension* dim,
                                           const MeshInstance* mesh, float chunk_distance) {
-    RasterMaterial material{resolve_mesh_color(mesh), mesh->texture_id, mesh->lit};
+    RasterMaterial material{resolve_mesh_color(mesh), mesh->texture_id, mesh->lit ? 1.f : 0.f};
     if (renderer->pathtrace_comparison_enabled) return material;
     if (!renderer->mesh_raster_shader.id) {
-        if (material.lit) material.tint = color_scaled(material.tint, dim->ambient);
+        if (material.normal_scale) material.tint = color_scaled(material.tint, dim->ambient);
         material.tint = mix_color(material.tint, dim->fog_color, fog_factor(dim, chunk_distance));
     } else if (renderer->lighting.enabled && mesh->materials.count) {
         const Vector3 emission = resolve_mesh_emission(mesh);
@@ -1044,7 +1058,9 @@ static RasterMaterial mesh_raster_material(const RenderState* renderer, const Di
             };
             material.tint = {display(emission.x), display(emission.y), display(emission.z), material.tint.a};
             material.texture_id = invalid_id;
-            material.lit = false;
+            material.normal_scale = 0;
+        } else if (using_fast_lighting(renderer) && mesh->lit) {
+            material.normal_scale += resolve_mesh_reflectivity(mesh);
         }
     }
     return material;
@@ -2257,7 +2273,11 @@ static Shader load_mesh_raster_shader(const unsigned char* vertex, size_t length
         reinterpret_cast<const char*>(res_content_texture_glsl), res_content_texture_glsl_len - 1);
     expand_light_includes(source);
     std::string fragment(reinterpret_cast<const char*>(res_mesh_raster_frag));
-    expand_portal_clip(fragment);
+    constexpr char fast_include[] = "#include \"fast_lighting.glsl\"";
+    const size_t fast = fragment.find(fast_include);
+    if (fast != std::string::npos) fragment.replace(fast,sizeof(fast_include)-1,
+        reinterpret_cast<const char*>(res_fast_lighting_glsl),res_fast_lighting_glsl_len-1);
+    expand_light_includes(fragment);
     const Shader shader = LoadShaderFromMemory(source.c_str(),fragment.c_str());
     if (shader.id == rlGetShaderIdDefault()) return {};
     if (!IsShaderValid(shader)) {
@@ -2344,7 +2364,7 @@ static void prepare_instance_batch(RenderState* renderer, Dimension* dim, const 
             {dim->pixels_per_meter / std::max(texture.width, 1),
              dim->pixels_per_meter / std::max(texture.height, 1),
              geometry->has_uvs ? -1.0f : (world_tiled_material(mesh.texture_id) ? 1.0f / grid_period_meters : 0.0f),
-             material.lit ? 1.0f : 0.0f},
+             material.normal_scale},
             mesh_grid_phase(mesh, dim->chunk_size_m)});
     }
 }
@@ -2436,7 +2456,7 @@ static void prepare_mesh_instance(RenderState* renderer, Dimension* dim, const C
         prepared.b = b;
         prepared.c = c;
         prepared.color = material.tint;
-        prepared.lighting_normal = material.lit ? n : Vector3{};
+        prepared.lighting_normal = n * material.normal_scale;
         prepared.texture_id = material.texture_id;
         const MaterialUvProjection mapping = material_uv_projection(
             mesh->texture_id, grid_phase, n, dim->pixels_per_meter, texture);
@@ -2516,7 +2536,7 @@ static void draw_mesh_instance_direct(RenderState* renderer, Dimension* dim, con
             const Vector2 uv_c = geometry->has_uvs ? geometry->triangle_uvs[i].uv[2] : mapping.uv(local[tri.c]);
             rlSetTexture(texture.id);
             rlBegin(RL_TRIANGLES);
-            const Vector3 lighting_normal = material.lit ? n : Vector3{};
+            const Vector3 lighting_normal = n * material.normal_scale;
             rlNormal3f(lighting_normal.x, lighting_normal.y, lighting_normal.z);
             rlColor4ub(material.tint.r, material.tint.g, material.tint.b, material.tint.a);
             rlTexCoord2f(uv_a.x, uv_a.y); rlVertex3f(a.x, a.y, a.z);
@@ -2682,8 +2702,8 @@ static SpriteQuad make_sprite_quad(const SpriteInstance* sprite, Vector3 center,
 
     const float ppm = fmaxf(1.0f, pixels_per_meter);
     const Vector2 world_size = {
-        static_cast<float>(texture.width) / ppm * sprite->size.x,
-        static_cast<float>(texture.height) / ppm * sprite->size.y
+        sprite->metres.x>0 ? sprite->metres.x : static_cast<float>(texture.width) / ppm * sprite->size.x,
+        sprite->metres.y>0 ? sprite->metres.y : static_cast<float>(texture.height) / ppm * sprite->size.y
     };
     const Vector3 half_right = right * (world_size.x * 0.5f);
     const Vector3 half_up = up * (world_size.y * 0.5f);
@@ -2695,7 +2715,7 @@ static SpriteQuad make_sprite_quad(const SpriteInstance* sprite, Vector3 center,
     };
 }
 
-static void draw_textured_sprite_quad(Texture2D texture, Rectangle source, const SpriteQuad& quad, Color tint) {
+static void draw_textured_sprite_quad(Texture2D texture, Rectangle source, const SpriteQuad& quad, Color tint, bool lit = true) {
     if (!IsTextureValid(texture)) return;
 
     const float u0 = source.x / static_cast<float>(texture.width);
@@ -2706,6 +2726,10 @@ static void draw_textured_sprite_quad(Texture2D texture, Rectangle source, const
     rlDisableBackfaceCulling();
     rlSetTexture(texture.id);
     rlBegin(RL_QUADS);
+        // Paper cutouts receive diffuse sky and nearby lights from above.
+        // Looking around the billboard must not turn its illumination.
+        // A zero normal selects the same unlit path as a display mesh.
+        rlNormal3f(0,lit ? 1.f : 0.f,0);
         rlColor4ub(tint.r, tint.g, tint.b, tint.a);
         rlTexCoord2f(u0, v1); rlVertex3f(quad.bottom_left.x, quad.bottom_left.y, quad.bottom_left.z);
         rlTexCoord2f(u1, v1); rlVertex3f(quad.bottom_right.x, quad.bottom_right.y, quad.bottom_right.z);
@@ -2806,13 +2830,6 @@ static void prepare_sprite_paint(RenderState* renderer, const Dimension* dim) {
 }
 
 static void draw_sprites(RenderState* renderer, Dimension* dim, const CameraView& view, const Camera3D& camera, const Chunk* chunk) {
-    if (chunk->sprite_count == 0) return;
-    if (renderer->sprite_alpha_shader_ready) {
-        BeginShaderMode(renderer->sprite_alpha_shader);
-    } else {
-        rlDisableDepthMask();
-    }
-
     for (u32 i = 0; i < chunk->sprite_count; ++i) {
         const SpriteInstance* sprite = arena_get(&dim->sprites, chunk->sprites[i]);
         if (!sprite || !sprite->visible) continue;
@@ -2840,14 +2857,9 @@ static void draw_sprites(RenderState* renderer, Dimension* dim, const CameraView
             source.x=source.width;
             source.width=-source.width;
         }
-        draw_textured_sprite_quad(texture, source, quad, sprite_tint);
+        draw_textured_sprite_quad(texture, source, quad, sprite_tint, sprite->lit);
     }
 
-    if (renderer->sprite_alpha_shader_ready) {
-        EndShaderMode();
-    } else {
-        rlEnableDepthMask();
-    }
 }
 
 static void push_player_ring_edges(RenderState* renderer, const Camera3D& camera, const Matrix& view_matrix, const Matrix& projection_matrix, float near_plane, ScreenEdgeList* edge_list, Vector3 center, float radius, Color color) {
@@ -4161,7 +4173,7 @@ static void build_pathtrace_static_scene(
     WorldPos anchor,
     std::vector<GpuPathtraceTriangle>* out_triangles,
     std::vector<GpuRadianceBvhNode>* out_bvh_nodes,
-    bool* out_truncated) {
+    bool* out_truncated, int radius_limit = 0) {
     // This is a comparison/debug renderer, but keeping a finite guard prevents
     // an accidentally malformed streamed world from allocating an unbounded
     // SSBO. The normal authored worlds remain far below this ceiling.
@@ -4169,7 +4181,7 @@ static void build_pathtrace_static_scene(
     out_triangles->clear();
     out_bvh_nodes->clear();
     bool truncated = false;
-    const float radius = static_cast<float>(std::max(1, dim->render_radius_chunks));
+    const float radius = static_cast<float>(std::max(1, radius_limit ? radius_limit : dim->render_radius_chunks));
 
     struct Candidate { u32 mesh_id = invalid_id; float distance = 0.0f; };
     std::vector<Candidate> candidates{};
@@ -4245,9 +4257,9 @@ static void build_pathtrace_static_scene(
 
 static u64 calculate_pathtrace_static_scene_signature(
     const Dimension* dim,
-    WorldPos anchor, u64* diffuse = nullptr) {
+    WorldPos anchor, u64* diffuse = nullptr, int radius_limit = 0) {
     u64 signature = 1469598103934665603ull;
-    const float radius = static_cast<float>(std::max(1, dim->render_radius_chunks));
+    const float radius = static_cast<float>(std::max(1, radius_limit ? radius_limit : dim->render_radius_chunks));
     u32 mesh_count = 0;
     for_each_radiance_chunk(dim, anchor.chunk, radius, [&](const Chunk& chunk) {
         for (u32 mesh_index = 0; mesh_index < chunk.mesh_count; ++mesh_index) {
@@ -5229,6 +5241,7 @@ static std::array<Vector3, 4> radiance_level_volume_mins(
 }
 
 #include "engine/portal_render.inl"
+#include "engine/render_fast.inl"
 
 static void set_punctual_lights(RenderState* renderer, Shader shader, const Dimension* dim, WorldPos anchor) {
     const int count = static_cast<int>(std::min<size_t>(8, dim->punctual_lights.size()));
@@ -5832,8 +5845,10 @@ static void set_mesh_fog_uniforms(RenderState* renderer, Shader shader, const Di
 
 static void set_raster_material_uniforms(RenderState* renderer, Shader shader, const Dimension* dim,
                                         const CameraView& view, bool premultiplied) {
-    const int mode = renderer->pathtrace_comparison_enabled ? 0 : (renderer->lighting.enabled ? 2 : 1);
+    const int mode = renderer->pathtrace_comparison_enabled ? 0 : !renderer->lighting.enabled ? 1 :
+                     using_fast_lighting(renderer) ? 3 : 2;
     const int paint = premultiplied ? 1 : 0;
+    bind_raster_shadow_maps(renderer, mode == 3);
     const auto location = [&](const char* name) { return cached_shader_location(renderer, shader, name); };
     SetShaderValue(shader, location("lightingMode"), &mode, SHADER_UNIFORM_INT);
     SetShaderValue(shader, location("premultiplied"), &paint, SHADER_UNIFORM_INT);
@@ -5842,6 +5857,10 @@ static void set_raster_material_uniforms(RenderState* renderer, Shader shader, c
     SetShaderValue(shader, location("ambient"), &dim->ambient, SHADER_UNIFORM_FLOAT);
     SetShaderValue(shader, location("diffuseFill"), &dim->diffuse_fill, SHADER_UNIFORM_FLOAT);
     if (mode == 1) return;
+    if (mode == 3) {
+        bind_fast_lighting(renderer, shader, dim, view);
+        return;
+    }
     set_punctual_lights(renderer,shader,dim,view.anchor);
     const int panorama = static_cast<int>(dim->sky_texture_id);
     SetShaderValue(shader, location("panoramaId"), &panorama, SHADER_UNIFORM_INT);
@@ -7026,7 +7045,8 @@ static void update_radiance_lighting(
     const Camera3D& camera,
     const Matrix& view_matrix,
     const Matrix& projection_matrix,
-    float near_plane) {
+    float near_plane,
+    const World* world) {
     renderer->debug_radiance_surface_updates = 0;
     renderer->debug_radiance_surface_allocations = 0;
     renderer->debug_radiance_surface_texels_submitted = 0;
@@ -7073,6 +7093,10 @@ static void update_radiance_lighting(
     renderer->debug_radiance_neighbor_target_distance_m = 0.0f;
     renderer->debug_radiance_neighbor_auto_surface_prewarm = false;
     ++renderer->radiance_frame;
+    if (using_fast_lighting(renderer)) {
+        prepare_fast_lighting(renderer, dim, view, world);
+        return;
+    }
     if (!renderer->lighting.enabled || !renderer->radiance_cascade_shader_ready ||
         !renderer->surface_lighting_shader_ready ||
         !renderer->surface_shadow_composite_shader_ready) return;
@@ -7873,7 +7897,8 @@ static void update_radiance_lighting(
 }
 
 static void draw_lighting_surfaces(RenderState* renderer, const Dimension* dim, const CameraView& view) {
-    if (!renderer || !dim || !renderer->lighting.enabled || !renderer->surface_shadow_composite_shader_ready) return;
+    if (!renderer || !dim || !renderer->lighting.enabled || using_fast_lighting(renderer) ||
+        !renderer->surface_shadow_composite_shader_ready) return;
     const float ppm = fmaxf(dim->pixels_per_meter, 1.0f);
     rlDrawRenderBatchActive();
     // These are colour replacements for already-rasterized mesh faces. Keep
@@ -8065,13 +8090,14 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
     select_dimension_resources(renderer, world, dim, view, pass && pass->depth > 1);
     const bool preview=pass && pass->depth>0;
     const bool mirrored=preview && MatrixDeterminant(pass->view_matrix)<0;
-    if (pass) {
+    if (pass && !pass->reflection) {
         auto& cache=*renderer->portal_cache;
         cache.active_zone=pass->zone;
         rlBindShaderBuffer(cache.geometry_buffer,7);
         rlBindShaderBuffer(cache.state_buffer,8);
         renderer->portal_transport_signature=cache.zones[pass->zone].links.empty()?0:cache.zones[pass->zone].lighting_key;
-        if (renderer->portal_transport_signature && renderer->lighting.enabled && !renderer->pathtrace_comparison_enabled &&
+        if (renderer->portal_transport_signature && renderer->lighting.enabled && !renderer->fast_lighting &&
+            !renderer->pathtrace_comparison_enabled &&
             !update_portal_light_field(renderer,cache,renderer->portal_transport_signature))
             renderer->portal_transport_signature=0;
     }
@@ -8189,11 +8215,11 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
             renderer->pathtrace_comparison_failed = true;
             update_radiance_lighting(
                 renderer, dim, view, camera, view_matrix, projection_matrix,
-                near_plane);
+                near_plane, world);
         }
     } else {
         update_radiance_lighting(
-            renderer, dim, view, camera, view_matrix, projection_matrix, near_plane);
+            renderer, dim, view, camera, view_matrix, projection_matrix, near_plane, world);
     }
     renderer->debug_lighting_update_ms = (GetTime() - lighting_update_start) * 1000.0;
 
@@ -8356,8 +8382,14 @@ static void render_dimension_scene(RenderState* renderer, Dimension* dim, const 
         }
     }
 
-    for (const Chunk* chunk : sprite_chunks) {
-        draw_sprites(renderer, dim, view, camera, chunk);
+    if (!sprite_chunks.empty()) {
+        const bool fast = using_fast_lighting(renderer) && begin_raster_material(renderer, dim, view);
+        if (!fast && renderer->sprite_alpha_shader_ready) BeginShaderMode(renderer->sprite_alpha_shader);
+        else if (!fast) rlDisableDepthMask();
+        for (const Chunk* chunk : sprite_chunks)
+            draw_sprites(renderer, dim, view, camera, chunk);
+        if (fast || renderer->sprite_alpha_shader_ready) EndShaderMode();
+        else rlEnableDepthMask();
     }
 
     if (renderer->depth_test_edges) {
@@ -8481,6 +8513,7 @@ static ChunkCoord portal_landing_lighting_chunk(const Portal& link, const Dimens
 
 static bool admit_portal_preview(RenderState* renderer, const Portal& portal, const Dimension& destination,
                                  bool approaching,bool dominant) {
+    if (using_raster_portals(renderer)) return true;
     auto& cache = *renderer->portal_cache;
     u64 key = portal_frame_key(destination.instance_id, portal.source);
     key = portal_frame_key(key, portal.destination);
@@ -8655,6 +8688,8 @@ void renderer_render_dimension_to_target(RenderState* renderer,Dimension* dim,co
     renderer->debug_portal_zone_count=0;
     renderer->debug_portal_native_views=0;
     renderer->debug_portal_cached_views=0;
+    renderer->debug_fast_shadow_passes=0;
+    renderer->debug_fast_lights=0;
     renderer->player_view_chunk = radiance_anchor(dim,view).chunk;
     auto& visited = renderer->player_dimension_instances;
     const bool crossed=visited[0] && visited[0]!=dim->instance_id;
@@ -8662,14 +8697,6 @@ void renderer_render_dimension_to_target(RenderState* renderer,Dimension* dim,co
         visited[1] = visited[0];
         visited[0] = dim->instance_id;
     }
-    const double start=GetTime();
-    update_portal_rendering(renderer,world,dim,view);
-    renderer->debug_portal_prepare_ms=(GetTime()-start)*1000.0;
-    if (!renderer->portal_transport_signature || !renderer->portal_shader_ready) {
-        render_dimension_scene(renderer,dim,view,player,world);
-        return;
-    }
-    renderer->portal_cache->targets.resize(2*portal_max_crossings);
     PortalPass root{};
     root.avatar_feet=view.anchor;
     const auto* avatar=arena_get(&dim->players,player);
@@ -8679,6 +8706,15 @@ void renderer_render_dimension_to_target(RenderState* renderer,Dimension* dim,co
     const float height=std::tan(renderer->fov*DEG2RAD*0.5f);
     root.right=right*(height*renderer->native_w/renderer->native_h);
     root.up=Vector3CrossProduct(right,root.forward)*height;
+    const double start=GetTime();
+    update_portal_rendering(renderer,world,dim,view,root);
+    renderer->debug_portal_prepare_ms=(GetTime()-start)*1000.0;
+    if (using_fast_lighting(renderer)) render_fast_mirror(renderer, dim, view, world, root);
+    if (!renderer->portal_transport_signature || !renderer->portal_shader_ready) {
+        render_dimension_scene(renderer,dim,view,player,world);
+        return;
+    }
+    renderer->portal_cache->targets.resize(2*portal_max_crossings);
     auto& schedule = *renderer->portal_cache;
     std::swap(schedule.previous_previews, schedule.current_previews);
     schedule.current_previews.clear();

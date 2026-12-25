@@ -2,6 +2,7 @@
 
 #include "engine/world.h"
 
+#include <algorithm>
 #include <cmath>
 
 namespace ol {
@@ -57,32 +58,37 @@ static u32 hash_get_or_add_bucket(SpatialHash* hash, PhysicsCell cell) {
 }
 
 static void spatial_hash_clear(SpatialHash* hash) {
-    for (PhysicsBucket& bucket : hash->buckets) {
-        bucket.used = false;
-        bucket.first = invalid_id;
-    }
+    for (u32 i = 0; i < hash->ref_count; ++i)
+        hash->buckets[hash->refs[i].bucket].used = false;
     hash->ref_count = 0;
 }
 
-static void spatial_hash_insert(SpatialHash* hash, PhysicsCell cell, u32 mass_id) {
+static void spatial_hash_insert(SpatialHash* hash, PhysicsCell cell, u32 index) {
     if (hash->ref_count >= physics_hash_refs) return;
     const u32 bucket_id = hash_get_or_add_bucket(hash, cell);
     if (!id_valid(bucket_id)) return;
 
     const u32 ref_id = hash->ref_count++;
-    hash->refs[ref_id].mass_id = mass_id;
+    hash->refs[ref_id].bucket = bucket_id;
+    hash->refs[ref_id].order_index = index;
     hash->refs[ref_id].next = hash->buckets[bucket_id].first;
     hash->buckets[bucket_id].first = ref_id;
 }
 
-static void rebuild_spatial_hash(Dimension* dim) {
+static void rebuild_spatial_hash(Dimension* dim, const u32* order, u32 count) {
     SpatialHash* hash = &dim->physics.hash;
     spatial_hash_clear(hash);
-    for (u32 slot = 0; slot < dim->physics.masses.count; ++slot) {
-        const u32 id = arena_id_at_slot(&dim->physics.masses, slot);
-        const PointMass* mass = &dim->physics.masses.data[slot];
-        if (!mass->collideable) continue;
-        spatial_hash_insert(hash, physics_cell_for_pos(mass->pos, dim->chunk_size_m, hash->cell_size), id);
+    // Bodies whose sweeps can meet must finish in the same or adjacent
+    // cells. Include travel in addition to the largest collision radius.
+    hash->cell_size = 1.5f;
+    for (u32 i = 0; i < count; ++i) {
+        const auto& mass = dim->physics.masses.data[order[i]];
+        const float travel = Vector3Length(world_delta_meters(mass.pos,mass.prev,dim->chunk_size_m));
+        hash->cell_size = std::max(hash->cell_size,2*(mass.radius+travel));
+    }
+    for (u32 i = 0; i < count; ++i) {
+        const auto& mass = dim->physics.masses.data[order[i]];
+        spatial_hash_insert(hash, physics_cell_for_pos(mass.pos, dim->chunk_size_m, hash->cell_size), i);
     }
 }
 
@@ -90,6 +96,8 @@ void physics_init(PhysicsWorld* physics) {
     arena_clear(&physics->masses);
     arena_clear(&physics->links);
     arena_clear(&physics->boxes);
+    physics->box_index.clear();
+    physics->contacts_dirty = false;
     spatial_hash_clear(&physics->hash);
     physics->hash.cell_size = 1.5f;
     physics->gravity = {0.0f, -18.0f, 0.0f};
@@ -114,11 +122,12 @@ u32 physics_add_link(PhysicsWorld* physics, Link link) {
     return arena_acquire(&physics->links, link);
 }
 
-u32 physics_add_box(PhysicsWorld* physics, BoxCollider box) {
+static BoxCollider canonical_box(BoxCollider box) {
     if (!box.axis_aligned) {
         // Quarter-turns and axis permutations still describe world-aligned boxes.
         // Store their world extents so all broadphase and character tests agree.
-        const Matrix axes = QuaternionToMatrix(QuaternionNormalize(box.rotation));
+        box.rotation = QuaternionNormalize(box.rotation);
+        const Matrix axes = QuaternionToMatrix(box.rotation);
         const Vector3 x{std::abs(axes.m0), std::abs(axes.m1), std::abs(axes.m2)};
         const Vector3 y{std::abs(axes.m4), std::abs(axes.m5), std::abs(axes.m6)};
         const Vector3 z{std::abs(axes.m8), std::abs(axes.m9), std::abs(axes.m10)};
@@ -129,11 +138,119 @@ u32 physics_add_box(PhysicsWorld* physics, BoxCollider box) {
             box.axis_aligned = true;
         }
     }
-    return arena_acquire(&physics->boxes, box);
+    return box;
+}
+
+void physics_wake_contacts(PhysicsWorld* physics) {
+    physics->contacts_dirty = true;
+}
+
+static void boxes_changed(PhysicsWorld* physics) {
+    physics->box_index.clear();
+    physics_wake_contacts(physics);
+}
+
+u32 physics_add_box(PhysicsWorld* physics, BoxCollider box) {
+    const u32 id = arena_acquire(&physics->boxes, canonical_box(box));
+    if (id_valid(id)) boxes_changed(physics);
+    return id;
+}
+
+bool physics_update_box(PhysicsWorld* physics, u32 box_id, BoxCollider box) {
+    auto* old = physics ? arena_get(&physics->boxes, box_id) : nullptr;
+    if (!old) return false;
+    box = canonical_box(box);
+    if (old->pos.dimension != box.pos.dimension || !chunk_equal(old->pos.chunk, box.pos.chunk) ||
+        Vector3DistanceSqr(old->pos.local, box.pos.local) != 0 || Vector3DistanceSqr(old->half, box.half) != 0 ||
+        old->axis_aligned != box.axis_aligned || old->rotation.x != box.rotation.x ||
+        old->rotation.y != box.rotation.y || old->rotation.z != box.rotation.z || old->rotation.w != box.rotation.w)
+        boxes_changed(physics);
+    else if (old->filter.mask != box.filter.mask || old->filter.group != box.filter.group)
+        physics_wake_contacts(physics); // Door state changes leave the indexed bounds intact.
+    *old = box;
+    return true;
 }
 
 bool physics_remove_box(PhysicsWorld* physics, u32 box_id) {
-    return physics ? arena_remove(&physics->boxes, box_id) : false;
+    if (!physics || !arena_remove(&physics->boxes, box_id)) return false;
+    boxes_changed(physics);
+    return true;
+}
+
+static std::array<double, 3> box_coordinates(WorldPos p, float size) {
+    return {world_axis_meters(p.chunk.x, p.local.x, size),
+            world_axis_meters(p.chunk.y, p.local.y, size),
+            world_axis_meters(p.chunk.z, p.local.z, size)};
+}
+
+static void build_box_tree(std::vector<BoxNode>& tree, BoxNode* first, BoxNode* last) {
+    tree.push_back(*first);
+    auto& node = tree.back();
+    if (last - first > 1) {
+        node.slot = invalid_id;
+        for (auto* b = first + 1; b != last; ++b) {
+            for (int axis = 0; axis < 3; ++axis) {
+                node.low[axis] = std::min(node.low[axis], b->low[axis]);
+                node.high[axis] = std::max(node.high[axis], b->high[axis]);
+            }
+        }
+        int split = 0;
+        for (int axis = 1; axis < 3; ++axis)
+            if (node.high[axis]-node.low[axis] > node.high[split]-node.low[split]) split = axis;
+        auto* mid = first + (last-first)/2;
+        std::nth_element(first,mid,last,[split](const BoxNode& a, const BoxNode& b) {
+            return a.low[split]+a.high[split] < b.low[split]+b.high[split];
+        });
+        build_box_tree(tree,first,mid);
+        build_box_tree(tree,mid,last);
+    }
+    node.next = static_cast<u32>(tree.size());
+}
+
+static void index_boxes(const Dimension* dim) {
+    const auto& boxes = dim->physics.boxes;
+    std::vector<BoxNode> leaves(boxes.count);
+    for (u32 slot = 0; slot < boxes.count; ++slot) {
+        const auto& box = boxes.data[slot];
+        Vector3 half = box.half;
+        if (!box.axis_aligned) {
+            const auto m = QuaternionToMatrix(box.rotation);
+            half = {std::abs(m.m0)*box.half.x + std::abs(m.m4)*box.half.y + std::abs(m.m8)*box.half.z,
+                    std::abs(m.m1)*box.half.x + std::abs(m.m5)*box.half.y + std::abs(m.m9)*box.half.z,
+                    std::abs(m.m2)*box.half.x + std::abs(m.m6)*box.half.y + std::abs(m.m10)*box.half.z};
+        }
+        const auto [x,y,z] = box_coordinates(box.pos,dim->chunk_size_m);
+        leaves[slot] = {{x-half.x,y-half.y,z-half.z},{x+half.x,y+half.y,z+half.z},0,slot};
+    }
+    auto& tree = dim->physics.box_index;
+    tree.reserve(2*boxes.count-1);
+    build_box_tree(tree,leaves.data(),leaves.data()+leaves.size());
+}
+
+BoxQuery::BoxQuery(const Dimension* dim, WorldPos origin, Vector3 low, Vector3 high, CollisionFilter filter) {
+    if (!dim->physics.boxes.count) return;
+    const auto& tree = dim->physics.box_index;
+    if (tree.empty()) index_boxes(dim);
+    const auto [x,y,z] = box_coordinates(origin,dim->chunk_size_m);
+    constexpr double pad = .001;
+    for (u32 i = 0; i < tree.size();) {
+        const auto& node = tree[i];
+        if (x+low.x > node.high[0]+pad || x+high.x < node.low[0]-pad ||
+            y+low.y > node.high[1]+pad || y+high.y < node.low[1]-pad ||
+            z+low.z > node.high[2]+pad || z+high.z < node.low[2]-pad) {
+            i = node.next;
+            continue;
+        }
+        if (id_valid(node.slot) && collision_filters_match(filter,dim->physics.boxes.data[node.slot].filter))
+            slots[count++] = node.slot;
+        ++i;
+    }
+    // Keep the same solver order after a rebuild and across platforms.
+    if (count > 1) std::sort(slots.begin(), slots.begin()+count);
+}
+
+BoxQuery::BoxQuery(const Dimension* dim, WorldPos feet, float radius)
+    : BoxQuery(dim,feet,{-radius,-1e30f,-radius},{radius,1e30f,radius}) {
 }
 
 Vector3 physics_mass_velocity(const PointMass* mass, float chunk_size, float dt) {
@@ -161,12 +278,10 @@ static void integrate_masses(Dimension* dim, float dt) {
             continue;
         }
 
-        mass->acceleration += dim->physics.gravity;
         const Vector3 displacement = world_delta_meters(mass->pos, mass->prev, dim->chunk_size_m);
         WorldPos old_pos = mass->pos;
-        worldpos_add_delta(&mass->pos, displacement + mass->acceleration * (dt * dt), dim->chunk_size_m);
+        worldpos_add_delta(&mass->pos, displacement + (mass->acceleration + dim->physics.gravity) * (dt * dt), dim->chunk_size_m);
         mass->prev = old_pos;
-        mass->acceleration = Vector3Zero();
     }
 }
 
@@ -187,7 +302,7 @@ static void solve_links(Dimension* dim, float dt) {
         Link* link = &dim->physics.links.data[slot];
         PointMass* a = arena_get(&dim->physics.masses, link->a);
         PointMass* b = arena_get(&dim->physics.masses, link->b);
-        if (!a || !b) continue;
+        if (!a || !b || (a->fixed && b->fixed)) continue;
 
         Vector3 delta = world_delta_meters(b->pos, a->pos, dim->chunk_size_m);
         float dist = safe_len(delta);
@@ -224,191 +339,302 @@ static Vector3 closest_point_aabb(Vector3 p, Vector3 half) {
     };
 }
 
-static bool sphere_box_correction(Vector3 sphere_center, float radius, Vector3 half, Vector3* correction, Vector3* normal) {
-    const Vector3 closest = closest_point_aabb(sphere_center, half);
-    Vector3 diff = sphere_center - closest;
-    float dist = safe_len(diff);
-
-    if (dist > 0.00001f) {
-        const float penetration = radius - dist;
-        if (penetration <= 0.0f) return false;
-        *normal = diff / dist;
-        *correction = *normal * penetration;
-        return true;
+// The squared distance from a segment to a box is quadratic between each
+// crossing of its six planes. Minimize on those intervals to cover the entire
+// link, even a thin support between the usual endpoint and midpoint tests.
+static float closest_box_fraction(Vector3 a, Vector3 b, Vector3 half) {
+    const Vector3 axis = b-a;
+    if (Vector3LengthSqr(axis) < 1e-12f) return 0;
+    std::array<float,8> split{0,1};
+    int count = 2;
+    const auto add_axis = [&](float p, float v, float h) {
+        if (std::abs(v) < 1e-8f) return;
+        for (float plane : {-h,h}) {
+            const float t = (plane-p)/v;
+            if (t > 0 && t < 1) split[count++] = t;
+        }
+    };
+    add_axis(a.x,axis.x,half.x);
+    add_axis(a.y,axis.y,half.y);
+    add_axis(a.z,axis.z,half.z);
+    std::sort(split.begin(),split.begin()+count);
+    float best = 0, distance = 1e30f;
+    for (int i = 1; i < count; ++i) {
+        const float mid = .5f*(split[i-1]+split[i]);
+        const Vector3 p = a+axis*mid;
+        const Vector3 diff = p-closest_point_aabb(p,half);
+        const Vector3 v{diff.x != 0 ? axis.x : 0, diff.y != 0 ? axis.y : 0, diff.z != 0 ? axis.z : 0};
+        const float speed = Vector3LengthSqr(v);
+        const float t = speed > 1e-12f ?
+            clampf(mid-Vector3DotProduct(diff,v)/speed,split[i-1],split[i]) : mid;
+        const float d = Vector3LengthSqr(diff+v*(t-mid));
+        if (d < distance || (d == distance && std::abs(t-.5f)<std::abs(best-.5f))) {
+            distance = d;
+            best = t;
+        }
     }
+    return best;
+}
 
-    const float px = half.x - std::fabs(sphere_center.x);
-    const float py = half.y - std::fabs(sphere_center.y);
-    const float pz = half.z - std::fabs(sphere_center.z);
+bool physics_sweep_box(const BoxCollider& box, Vector3 a, Vector3 b, Vector3 da, Vector3 db,
+                       float radius, TriangleContact& best) {
+    if (!box.axis_aligned) {
+        const auto inv = QuaternionInvert(box.rotation);
+        a = Vector3RotateByQuaternion(a,inv);
+        b = Vector3RotateByQuaternion(b,inv);
+        da = Vector3RotateByQuaternion(da,inv);
+        db = Vector3RotateByQuaternion(db,inv);
+    }
+    // Advance to the separating plane of the closest pair. Using the
+    // faster end's approach bounds contact time even for a rotating link.
+    float t = 0;
+    constexpr float epsilon = .00002f;
+    for (int i = 0; i < 24 && t <= best.time; ++i) {
+        const auto pa = a+da*t, pb = b+db*t;
+        const float along = closest_box_fraction(pa,pb,box.half);
+        const auto p = pa+(pb-pa)*along;
+        const auto diff = p-closest_point_aabb(p,box.half);
+        const float distance = Vector3Length(diff);
+        float gap = distance-radius;
+        Vector3 normal{};
+        if (distance > .000001f) normal = diff/distance;
+        else {
+            // An edit can enclose an existing body. Use the nearest face.
+            const float x = box.half.x-std::abs(p.x);
+            const float y = box.half.y-std::abs(p.y);
+            const float z = box.half.z-std::abs(p.z);
+            if (x <= y && x <= z) normal.x = std::copysign(1.f,p.x);
+            else if (y <= z) normal.y = std::copysign(1.f,p.y);
+            else normal.z = std::copysign(1.f,p.z);
+            gap = -radius-std::min({x,y,z});
+        }
+        const float closing = -std::min(Vector3DotProduct(da,normal),Vector3DotProduct(db,normal));
+        if (gap <= epsilon) {
+            if (t == 0 && gap >= -epsilon && closing <= epsilon) return false;
+            const float depth = std::max(0.f,-gap);
+            if (t == best.time && depth < best.penetration) return false;
+            if (!box.axis_aligned) normal = Vector3RotateByQuaternion(normal,box.rotation);
+            best = {t,depth,along,normal};
+            return true;
+        }
+        if (closing <= epsilon) return false;
+        t += gap/closing;
+    }
+    return false;
+}
 
-    if (px <= py && px <= pz) {
-        *normal = {sphere_center.x < 0.0f ? -1.0f : 1.0f, 0.0f, 0.0f};
-        *correction = *normal * (px + radius);
-    } else if (py <= px && py <= pz) {
-        *normal = {0.0f, sphere_center.y < 0.0f ? -1.0f : 1.0f, 0.0f};
-        *correction = *normal * (py + radius);
+static bool sweep_surface(const Dimension* dim, WorldPos origin, Vector3 axis, Vector3 da, Vector3 db,
+                          float radius, CollisionFilter filter, TriangleContact& hit, const BoxCollider*& box) {
+    bool found = collision_filters_match(filter,{}) &&
+        physics_sweep_static_triangles(dim,origin,{},axis,da,db,radius,&hit);
+    box = nullptr;
+    const Vector3 pad{radius,radius,radius};
+    const auto low = Vector3Min(Vector3Min({},axis),Vector3Min(da,axis+db))-pad;
+    const auto high = Vector3Max(Vector3Max({},axis),Vector3Max(da,axis+db))+pad;
+    for (u32 slot : BoxQuery(dim,origin,low,high,filter)) {
+        const auto& candidate = dim->physics.boxes.data[slot];
+        const Vector3 a = world_delta_meters(origin,candidate.pos,dim->chunk_size_m);
+        if (physics_sweep_box(candidate,a,a+axis,da,db,radius,hit)) {
+            box = &candidate;
+            found = true;
+        }
+    }
+    return found;
+}
+
+static void collide_mass_world(Dimension* dim, PointMass& mass, float dt, bool sweep) {
+    const float size = dim->chunk_size_m;
+    auto at = sweep ? mass.prev : mass.pos;
+    auto velocity = world_delta_meters(mass.pos,mass.prev,size);
+    float remaining = sweep ? 1.f : 0.f;
+    for (int pass = 0; pass < 5; ++pass) {
+        const Vector3 travel = velocity*remaining;
+        TriangleContact hit{};
+        const BoxCollider* box;
+        if (!sweep_surface(dim,at,{},travel,travel,mass.radius,mass.filter,hit,box)) {
+            if (!pass) return;
+            worldpos_add_delta(&at,travel,size);
+            break;
+        }
+        worldpos_add_delta(&at,travel*hit.time+hit.normal*hit.penetration,size);
+        remaining *= 1-hit.time;
+        const float impact = -Vector3DotProduct(velocity,hit.normal);
+        if (impact > 0) {
+            // Express impulses in Verlet displacements. Pure depenetration
+            // never becomes extra launch velocity, even after an edit.
+            const auto slide = velocity+hit.normal*impact;
+            const float speed = Vector3Length(slide);
+            const float bounce = impact > .2f*dt ? clampf(std::max(mass.bounce,box ? box->bounce : 0.f),0,1) : 0;
+            const float friction = std::max(0.f,mass.friction*(box ? box->friction : 1.f));
+            const float drag = friction*(1+bounce)*impact;
+            velocity = hit.normal*(bounce*impact);
+            if (speed > drag) velocity += slide*(1-drag/speed);
+        }
+        if (hit.normal.y > .45f) mass.touched_ground = true;
+    }
+    mass.pos = at;
+    mass.prev = worldpos_offset(at,-velocity,size);
+}
+
+static bool collide_mass_mass(Dimension* dim, PointMass* a, PointMass* b, bool sweep) {
+    if (!a->collideable || !b->collideable || (a->fixed && b->fixed)) return false;
+    if (!collision_filters_match(a->filter,b->filter)) return false;
+    const float size = dim->chunk_size_m;
+    const auto delta = world_delta_meters(b->pos,a->pos,size);
+    const float radius = a->radius+b->radius;
+    const auto va = world_delta_meters(a->pos,a->prev,size);
+    const auto vb = world_delta_meters(b->pos,b->prev,size);
+    const auto closing = va-vb;
+    const auto start = sweep ? delta+closing : delta;
+    const float gap = Vector3LengthSqr(start)-radius*radius;
+    float contact_time = sweep ? 0.f : 1.f;
+    Vector3 normal{};
+    if (gap > 0) {
+        if (!sweep) return false;
+        // First root of |start - closing*t| = radius. This form avoids
+        // cancellation near contact. Two fast bodies can have disjoint
+        // endpoints and still cross each other within a single substep.
+        const float b_dot = Vector3DotProduct(start,closing);
+        if (b_dot <= 0) return false;
+        const float discriminant = b_dot*b_dot-Vector3LengthSqr(closing)*gap;
+        if (discriminant <= 0) return false;
+        contact_time = gap/(b_dot+std::sqrt(discriminant));
+        if (contact_time > 1) return false;
+        normal = safe_norm(start-closing*contact_time);
     } else {
-        *normal = {0.0f, 0.0f, sphere_center.z < 0.0f ? -1.0f : 1.0f};
-        *correction = *normal * (pz + radius);
+        normal = safe_norm(start,safe_norm(delta,{1,0,0}));
+        if (Vector3DotProduct(delta,normal) >= radius) return false;
     }
+    const float approach = std::max(0.f,Vector3DotProduct(closing,normal));
+    const float rebound = approach*clampf(std::max(a->bounce,b->bounce),0,1);
+    const float penetration = std::max(0.f,radius-Vector3DotProduct(delta,normal)) + rebound*(1-contact_time);
+    // Propagate vertical support up a resting stack. Splitting each correction
+    // equally would push the lower bodies back into the floor on every pass.
+    float share = mass_share(a,b);
+    if (normal.y > .999f && !b->fixed && (a->fixed || a->touched_ground)) {
+        share = 0;
+        b->touched_ground = true;
+    } else if (normal.y < -.999f && !a->fixed && (b->fixed || b->touched_ground)) {
+        share = 1;
+        a->touched_ground = true;
+    }
+    move_mass(a,-normal*(penetration*share),size);
+    move_mass(b,normal*(penetration*(1-share)),size);
+    const float impulse = approach+rebound;
+    if (!a->fixed) a->prev = worldpos_offset(a->pos,normal*(impulse*share)-va,size);
+    if (!b->fixed) b->prev = worldpos_offset(b->pos,-normal*(impulse*(1-share))-vb,size);
     return true;
 }
 
-static void collide_mass_box(Dimension* dim, PointMass* mass, const BoxCollider* box) {
-    if (!mass || mass->fixed || !mass->collideable) return;
-    if (!collision_filters_match(mass->filter, box->filter)) return;
-
-    Vector3 rel = world_delta_meters(mass->pos, box->pos, dim->chunk_size_m);
-    if (!box->axis_aligned) {
-        rel = Vector3RotateByQuaternion(rel, QuaternionInvert(box->rotation));
+static bool collide_pairs(Dimension* dim, const u32* order, u32 count, bool sweep) {
+    if (count < 2) return false;
+    auto& masses = dim->physics.masses;
+    bool changed = false;
+    // A handful of loose items cost less to test directly than 27 hash
+    // probes per body. Large groups use a grid sized for the widest body.
+    if (count <= 16) {
+        for (u32 i=0; i<count; ++i)
+            for (u32 j=i+1; j<count; ++j)
+                changed |= collide_mass_mass(dim,&masses.data[order[i]],&masses.data[order[j]],sweep);
+        return changed;
     }
-
-    Vector3 correction{};
-    Vector3 normal{};
-    if (!sphere_box_correction(rel, mass->radius, box->half, &correction, &normal)) return;
-
-    if (!box->axis_aligned) {
-        correction = Vector3RotateByQuaternion(correction, box->rotation);
-        normal = Vector3RotateByQuaternion(normal, box->rotation);
-    }
-
-    move_mass(mass, correction * (1.0f - mass->bounce * box->bounce), dim->chunk_size_m);
-    if (normal.y > 0.45f) mass->touched_ground = true;
-
-    Vector3 velocity = physics_mass_velocity(mass, dim->chunk_size_m, 1.0f / 60.0f);
-    Vector3 tangential = velocity - normal * Vector3DotProduct(velocity, normal);
-    mass->prev = worldpos_offset(mass->prev, tangential * (mass->friction * box->friction * 0.012f), dim->chunk_size_m);
-}
-
-static void collide_mass_mass(Dimension* dim, PointMass* a, PointMass* b) {
-    if (!a || !b || !a->collideable || !b->collideable) return;
-    if (a->fixed && b->fixed) return;
-    if (!collision_filters_match(a->filter, b->filter)) return;
-
-    const Vector3 delta = world_delta_meters(b->pos, a->pos, dim->chunk_size_m);
-    const float dist = safe_len(delta);
-    const float min_dist = a->radius + b->radius;
-    if (dist <= 0.00001f || dist >= min_dist) return;
-
-    const Vector3 n = delta / dist;
-    const float penetration = min_dist - dist;
-    const float share_a = mass_share(a, b);
-    const float share_b = 1.0f - share_a;
-    move_mass(a, -n * penetration * share_a, dim->chunk_size_m);
-    move_mass(b, n * penetration * share_b, dim->chunk_size_m);
-}
-
-static void collide_link_box(Dimension* dim, Link* link, const BoxCollider* box) {
-    if (!link->collideable) return;
-    if (!collision_filters_match(link->filter, box->filter)) return;
-    PointMass* a = arena_get(&dim->physics.masses, link->a);
-    PointMass* b = arena_get(&dim->physics.masses, link->b);
-    if (!a || !b) return;
-
-    const float samples[] = {0.25f, 0.5f, 0.75f};
-    for (float t : samples) {
-        WorldPos sample = a->pos;
-        Vector3 ab = world_delta_meters(b->pos, a->pos, dim->chunk_size_m);
-        worldpos_add_delta(&sample, ab * t, dim->chunk_size_m);
-        Vector3 rel = world_delta_meters(sample, box->pos, dim->chunk_size_m);
-        if (!box->axis_aligned) rel = Vector3RotateByQuaternion(rel, QuaternionInvert(box->rotation));
-
-        Vector3 correction{};
-        Vector3 normal{};
-        if (!sphere_box_correction(rel, link->radius, box->half, &correction, &normal)) continue;
-        if (!box->axis_aligned) {
-            correction = Vector3RotateByQuaternion(correction, box->rotation);
-            normal = Vector3RotateByQuaternion(normal, box->rotation);
-        }
-
-        move_mass(a, correction * (1.0f - t), dim->chunk_size_m);
-        move_mass(b, correction * t, dim->chunk_size_m);
-        if (normal.y > 0.45f) {
-            a->touched_ground = true;
-            b->touched_ground = true;
-        }
-    }
-}
-
-static void collide_all(Dimension* dim) {
-    for (u32 mass_slot = 0; mass_slot < dim->physics.masses.count; ++mass_slot) {
-        const u32 mass_id = arena_id_at_slot(&dim->physics.masses, mass_slot);
-        PointMass* mass = &dim->physics.masses.data[mass_slot];
-        if (!mass->collideable) continue;
-
-        for (u32 box_slot = 0; box_slot < dim->physics.boxes.count; ++box_slot) {
-            collide_mass_box(dim, mass, &dim->physics.boxes.data[box_slot]);
-        }
-        if (!mass->fixed && !dim->static_triangles.empty() && collision_filters_match(mass->filter, {})) {
-            const Vector3 step = world_delta_meters(mass->pos, mass->prev, dim->chunk_size_m);
-            TriangleContact hit{};
-            if (physics_sweep_static_triangles(dim, mass->prev, {}, {}, step, step, mass->radius, &hit)) {
-                const float inward = std::min(0.0f, Vector3DotProduct(step, hit.normal));
-                move_mass(mass, hit.normal * (hit.penetration - inward*(1.0f-hit.time)), dim->chunk_size_m);
-                const Vector3 velocity = step - hit.normal * (inward*(1.0f+mass->bounce));
-                mass->prev = worldpos_offset(mass->pos, -velocity, dim->chunk_size_m);
-                if (hit.normal.y > .45f) mass->touched_ground = true;
-            }
-        }
-
-        const PhysicsCell c = physics_cell_for_pos(mass->pos, dim->chunk_size_m, dim->physics.hash.cell_size);
-        for (i64 dz = -1; dz <= 1; ++dz) {
-            for (i64 dy = -1; dy <= 1; ++dy) {
-                for (i64 dx = -1; dx <= 1; ++dx) {
-                    PhysicsCell nc{c.x + dx, c.y + dy, c.z + dz};
-                    const u32 bucket_id = hash_find_bucket(&dim->physics.hash, nc);
-                    if (!id_valid(bucket_id)) continue;
-                    for (u32 ref = dim->physics.hash.buckets[bucket_id].first; id_valid(ref); ref = dim->physics.hash.refs[ref].next) {
-                        const u32 other_id = dim->physics.hash.refs[ref].mass_id;
-                        if (other_id <= mass_id) continue;
-                        PointMass* other = arena_get(&dim->physics.masses, other_id);
-                        collide_mass_mass(dim, mass, other);
-                    }
-                }
+    rebuild_spatial_hash(dim,order,count);
+    auto& hash = dim->physics.hash;
+    for (u32 i = 0; i < count; ++i) {
+        auto& mass = masses.data[order[i]];
+        const auto c = physics_cell_for_pos(mass.pos,dim->chunk_size_m,hash.cell_size);
+        for (i64 z=c.z-1;z<=c.z+1;++z) for (i64 y=c.y-1;y<=c.y+1;++y) for (i64 x=c.x-1;x<=c.x+1;++x) {
+            const u32 bucket_id = hash_find_bucket(&hash,{x,y,z});
+            if (!id_valid(bucket_id)) continue;
+            for (u32 ref = hash.buckets[bucket_id].first; id_valid(ref); ref = hash.refs[ref].next) {
+                const u32 other = hash.refs[ref].order_index;
+                if (other > i) changed |= collide_mass_mass(dim,&mass,&masses.data[order[other]],sweep);
             }
         }
     }
+    return changed;
+}
 
-    for (u32 link_slot = 0; link_slot < dim->physics.links.count; ++link_slot) {
-        Link* link = &dim->physics.links.data[link_slot];
-        if (!link->collideable) continue;
-        for (u32 box_slot = 0; box_slot < dim->physics.boxes.count; ++box_slot) {
-            collide_link_box(dim, link, &dim->physics.boxes.data[box_slot]);
-        }
-        if (dim->static_triangles.empty() || !collision_filters_match(link->filter, {})) continue;
-        auto* a = arena_get(&dim->physics.masses, link->a);
-        auto* b = arena_get(&dim->physics.masses, link->b);
+static void collide_links(Dimension* dim, bool sweep) {
+    for (u32 slot = 0; slot < dim->physics.links.count; ++slot) {
+        const auto& link = dim->physics.links.data[slot];
+        if (!link.collideable) continue;
+        auto* a = arena_get(&dim->physics.masses,link.a);
+        auto* b = arena_get(&dim->physics.masses,link.b);
         if (!a || !b || (a->fixed && b->fixed)) continue;
-        const Vector3 axis = world_delta_meters(b->prev,a->prev,dim->chunk_size_m);
+        const auto start = sweep ? a->prev : a->pos;
+        const Vector3 axis = world_delta_meters(sweep ? b->prev : b->pos,start,dim->chunk_size_m);
         const Vector3 da = world_delta_meters(a->pos,a->prev,dim->chunk_size_m);
         const Vector3 db = world_delta_meters(b->pos,b->prev,dim->chunk_size_m);
         TriangleContact hit{};
-        if (!physics_sweep_static_triangles(dim,a->prev,{},axis,da,db,link->radius,&hit)) continue;
+        const BoxCollider* box;
+        if (!sweep_surface(dim,start,axis,sweep ? da : Vector3{},sweep ? db : Vector3{},
+                           link.radius,link.filter,hit,box)) continue;
         const float t = hit.axis_fraction;
         const float wa = a->fixed ? 0 : a->inv_mass*(1-t), wb = b->fixed ? 0 : b->inv_mass*t;
         const float denominator = (1-t)*wa+t*wb;
         if (denominator <= 1e-8f) continue;
         const float inward = std::min(0.0f,Vector3DotProduct(da*(1-t)+db*t,hit.normal));
-        const Vector3 push = hit.normal * ((hit.penetration - inward*(1-hit.time)) / denominator);
+        const Vector3 push = hit.normal * ((hit.penetration - inward*(sweep ? 1-hit.time : 0.f)) / denominator);
         move_mass(a,push*wa,dim->chunk_size_m);
         move_mass(b,push*wb,dim->chunk_size_m);
+        // Preserve tangential motion while cancelling normal velocity at the contact.
+        const auto shift = push+hit.normal*(inward/denominator);
+        if (!a->fixed) worldpos_add_delta(&a->prev,shift*wa,dim->chunk_size_m);
+        if (!b->fixed) worldpos_add_delta(&b->prev,shift*wb,dim->chunk_size_m);
         if (hit.normal.y > .45f) a->touched_ground = b->touched_ground = true;
     }
 }
 
 void physics_step(Dimension* dim, float dt) {
-    if (!dim || dt <= 0.0f) return;
-    const u32 substeps = dim->physics.substeps ? dim->physics.substeps : 1;
-    const float sdt = dt / static_cast<float>(substeps);
-
+    if (!dim || !(dt > 0) || !std::isfinite(dt)) return;
+    auto& physics = dim->physics;
+    physics.contacts_dirty = false;
+    bool moving = false, constrained = false;
+    std::array<u32,max_point_masses> order;
+    u32 count = 0;
+    for (u32 i = 0; i < physics.masses.count; ++i) {
+        auto& mass = physics.masses.data[i];
+        if (mass.fixed) {
+            mass.prev = mass.pos;
+            mass.acceleration = {};
+            mass.touched_ground = false;
+        } else moving = true;
+        if (mass.collideable) order[count++] = i;
+    }
+    if (!moving) return;
+    // Solve from the floor up, independent of prop insertion/removal order.
+    if (count > 1) std::sort(order.begin(),order.begin()+count,[&](u32 i, u32 j) {
+        const auto& a = physics.masses.data[i].pos;
+        const auto& b = physics.masses.data[j].pos;
+        if (a.chunk.y != b.chunk.y) return a.chunk.y < b.chunk.y;
+        if (a.local.y != b.local.y) return a.local.y < b.local.y;
+        return i < j;
+    });
+    for (u32 i = 0; i < physics.links.count; ++i) {
+        const auto& link = physics.links.data[i];
+        const auto* a = arena_get(&physics.masses,link.a);
+        const auto* b = arena_get(&physics.masses,link.b);
+        if (a && b && (!a->fixed || !b->fixed)) { constrained = true; break; }
+    }
+    const u32 substeps = std::max(1u,physics.substeps);
+    const float sdt = dt/static_cast<float>(substeps);
     for (u32 sub = 0; sub < substeps; ++sub) {
-        integrate_masses(dim, sdt);
-        for (u32 i = 0; i < dim->physics.solver_iterations; ++i) {
-            solve_links(dim, sdt);
-            rebuild_spatial_hash(dim);
-            collide_all(dim);
+        integrate_masses(dim,sdt);
+        for (u32 i = 0; i < physics.solver_iterations; ++i) {
+            // A collision rewrites prev to encode the *outgoing* velocity.
+            // Only the first pass can use it as the start of a swept path.
+            const bool sweep = i == 0;
+            if (constrained) solve_links(dim,sdt);
+            for (u32 j = 0; j < physics.masses.count; ++j) {
+                auto& mass = physics.masses.data[j];
+                if (!mass.fixed && mass.collideable) collide_mass_world(dim,mass,sdt,sweep);
+            }
+            if (constrained) collide_links(dim,sweep);
+            if (!collide_pairs(dim,order.data(),count,sweep) && !constrained) break;
         }
     }
+    for (u32 i = 0; i < physics.masses.count; ++i) physics.masses.data[i].acceleration = {};
 }
 
 void physics_step_world(World* world, u32 active, float dt, MassPortalCallback on_cross, void* context) {
@@ -419,7 +645,7 @@ void physics_step_world(World* world, u32 active, float dt, MassPortalCallback o
     std::vector<Start> tracks;
     for (u32 slot = 0; slot < world->dimensions.count; ++slot) {
         auto& dim = world->dimensions.data[slot];
-        bool simulate = arena_id_at_slot(&world->dimensions, slot) == active;
+        bool simulate = dim.physics.contacts_dirty || arena_id_at_slot(&world->dimensions, slot) == active;
         for (u32 n = 0; n < dim.physics.masses.count; ++n) {
             const auto& body = dim.physics.masses.data[n];
             if (body.fixed) continue;

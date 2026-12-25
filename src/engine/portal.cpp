@@ -69,6 +69,30 @@ u32 dimension_add_portal(Dimension* dim, const Portal& portal) {
     return id;
 }
 
+bool dimension_add_loop(Dimension* dim, WorldPos center, Vector3 size, bool repeat_x, bool repeat_z, u32 owner) {
+    if (!dim || (!repeat_x && !repeat_z) || !id_valid(center.dimension) ||
+        !std::isfinite(Vector3LengthSqr(size)) || size.x < 1 || size.y < 1 || size.z < 1) return false;
+    const auto pair = [&](Vector3 normal, float span, float period) {
+        const auto edge = [&](float sign) {
+            const Vector3 n = normal * sign;
+            Matrix b = MatrixIdentity();
+            b.m0 = n.z * span * .5f; b.m2 = -n.x * span * .5f;
+            b.m5 = size.y * .5f;
+            b.m8 = n.x; b.m10 = n.z;
+            return PortalFrame{worldpos_offset(center, n * (-.5f * period), dim->chunk_size_m), b};
+        };
+        Portal p{PortalShape::flat,edge(1),edge(-1)};
+        p.periodic = true;
+        p.build_id = owner;
+        dimension_add_portal(dim,p);
+        std::swap(p.source,p.destination);
+        dimension_add_portal(dim,p);
+    };
+    if (repeat_x) pair({1,0,0},size.z,size.x);
+    if (repeat_z) pair({0,0,1},size.x,size.z);
+    return true;
+}
+
 Matrix portal_linear_transform(const Portal& portal) {
     if (portal.periodic) return MatrixIdentity();
     Matrix map = MatrixInvert(portal.source.basis);

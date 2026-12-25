@@ -27,7 +27,10 @@ enum NetPacketType : u32 {
     net_packet_paint_pixel = 7,
     net_packet_structure_action = 8,
     net_packet_structure_state = 9,
-    net_packet_paint_batch = 10
+    net_packet_paint_batch = 10,
+    net_packet_build_request = 11,
+    net_packet_build_delta = 12,
+    net_packet_build_reject = 13
 };
 
 struct NetPlayerState {
@@ -98,6 +101,13 @@ struct NetStructureAction {
     std::string text;
 };
 
+struct NetBuildMessage {
+    u64 peer;
+    NetPacketType type;
+    int sequence;
+    std::string data;
+};
+
 struct NetSession {
     NetMode mode = net_offline;
     bool steam_available = false;
@@ -122,6 +132,7 @@ struct NetSession {
     NetPlayerState restore_player{};
     bool restore_player_valid = false;
     std::deque<NetStructureAction> structure_actions;
+    std::deque<NetBuildMessage> build_messages;
     std::string received_structure_state;
     std::deque<NetPaintPixel> received_paints;
     std::array<std::deque<NetPaintPixel>,max_players> pending_paints;

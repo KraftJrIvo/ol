@@ -1,5 +1,7 @@
 #include "engine/material_uv.h"
 #include "demo/demo.h"
+#include "demo/room_templates.h"
+#include <memory>
 #include "demo/menu.h"
 #include "demo/hub.h"
 #include "demo/structure_x_puzzles.h"
@@ -157,7 +159,7 @@ static constexpr const char* world_playground_name = "playground";
 static constexpr const char* world_hills_name = "hills";
 static constexpr const char* world_cave_name = "cave";
 static constexpr const char* world_choices[] = {
-    "hub", "Structure-X", world_playground_name, world_hills_name, world_cave_name, "school-flat207", "school-hub", "school-well", "school-white", "school-isle",
+    "hub", "studio", "Structure-X", world_playground_name, world_hills_name, world_cave_name, "school-flat207", "school-hub", "school-well", "school-white", "school-isle",
 };
 static constexpr u32 world_choice_count = static_cast<u32>(sizeof(world_choices) / sizeof(world_choices[0]));
 
@@ -232,6 +234,7 @@ static void apply_profile_lighting_settings(DemoApp* app) {
     if (!app) return;
     app->profile.lighting = sanitized_lighting_settings(app->profile.lighting);
     app->renderer.lighting = app->profile.lighting;
+    app->renderer.fast_lighting = app->profile.fast_lighting;
 }
 
 static void copy_world_name(char* dst, size_t cap, const char* src) {
@@ -537,6 +540,8 @@ void demo_load_profile(DemoApp* app) {
         } else if (std::strcmp(cmd, "render_radius") == 0) {
             const char* value = std::strtok(nullptr, " \t\r\n");
             if (value) app->profile.render_radius_chunks = clamped_render_radius(std::atoi(value));
+        } else if (std::strcmp(cmd, "fast_lighting") == 0) {
+            app->profile.fast_lighting=parse_profile_bool(std::strtok(nullptr," \t\r\n"),true);
         } else if (std::strcmp(cmd, "lighting_enabled") == 0) {
             app->profile.lighting.enabled = parse_profile_bool(std::strtok(nullptr, " \t\r\n"), app->profile.lighting.enabled);
         } else if (std::strcmp(cmd, "lighting_probe_extra_levels") == 0) {
@@ -576,6 +581,13 @@ void demo_load_profile(DemoApp* app) {
             if (current) {
                 copy_world_name(current->world_name, sizeof(current->world_name), world[0] ? world : world_playground_name);
             }
+        } else if (std::strcmp(cmd,"build")==0 && current) {
+            if (const char* line=std::strtok(nullptr,"\r\n"); line && current->edits.size()<32*1024*1024) {
+                current->edits+=line;
+                current->edits+='\n';
+            }
+        } else if (std::strcmp(cmd,"shared_build")==0 && current) {
+            current->shared_build=parse_profile_bool(std::strtok(nullptr," \t\r\n"),true);
         } else if (std::strcmp(cmd, "sx") == 0 && current) {
             if (const char* payload = std::strtok(nullptr, " \t\r\n")) current->structure_progress += payload;
         } else if (std::strcmp(cmd, "end") == 0) {
@@ -682,6 +694,7 @@ static void sync_profile_from_app(DemoApp* app) {
     app->profile.fov = static_cast<int>(clampf(floorf(app->renderer.fov + 0.5f), 60.0f, 120.0f));
     app->profile.scale_power = static_cast<int>(clampf(static_cast<float>(app->renderer.scale_power), 0.0f, 4.0f));
     app->profile.lighting = sanitized_lighting_settings(app->renderer.lighting);
+    app->profile.fast_lighting = app->renderer.fast_lighting;
     if (visible_window_ready()) {
         app->profile.fullscreen = IsWindowFullscreen();
     }
@@ -716,6 +729,7 @@ static bool write_profile_snapshot(const DemoProfile& profile) {
     std::fprintf(file, "head_bob %d\n", profile.head_bob ? 1 : 0);
     std::fprintf(file, "fps_counter %d\n", profile.show_fps ? 1 : 0);
     std::fprintf(file, "lighting_enabled %d\n", profile.lighting.enabled ? 1 : 0);
+    std::fprintf(file,"fast_lighting %d\n",profile.fast_lighting?1:0);
     std::fprintf(file, "lighting_probe_extra_levels %d\n", profile.lighting.probe_extra_levels);
     std::fprintf(file, "lighting_cascade_iterations %d\n", profile.lighting.cascade_iterations);
     std::fprintf(file, "lighting_indirect_samples %d\n", profile.lighting.indirect_samples);
@@ -737,6 +751,13 @@ static bool write_profile_snapshot(const DemoProfile& profile) {
         std::fprintf(file, "begin %s %s\n", encoded, encoded_world);
         for (size_t pos = 0; pos < session.structure_progress.size(); pos += 128)
             std::fprintf(file, "sx %.128s\n", session.structure_progress.c_str() + pos);
+        std::fprintf(file,"shared_build %d\n",session.shared_build?1:0);
+        for (size_t start=0;start<session.edits.size();) {
+            const size_t end=session.edits.find('\n',start);
+            if (end==std::string::npos) break;
+            std::fprintf(file,"build %.*s\n",int(end-start),session.edits.data()+start);
+            start=end+1;
+        }
         for (u32 p = 0; p < session.player_count; ++p) {
             const SavedPlayerState& player = session.players[p];
             if (!player.valid) continue;
@@ -964,6 +985,11 @@ static float landscape_tile_height(float x, float z, float chunk_size) {
 }
 
 static WorldPos default_player_spawn(const DemoApp* app, u32 dimension_id, float chunk_size) {
+    Vector3 custom{};
+    if (app && build_spawn(app->editor.scene,dimension_id,custom))
+        return demo_pos(dimension_id,custom+Vector3{0,.05f,0},chunk_size);
+    if (app && dimension_id<max_dimensions && app->editor.scene.templates[dimension_id])
+        return demo_pos(dimension_id,room_template_spawn(app->editor.scene.templates[dimension_id]),chunk_size);
     if (app && app->linked_worlds) {
         for (size_t i = 0; i < app->structure_dimensions.size(); ++i)
             if (app->structure_dimensions[i] == dimension_id) return demo_pos(dimension_id, structure_x_spawn(static_cast<int>(i)), chunk_size);
@@ -978,8 +1004,15 @@ static WorldPos default_player_spawn(const DemoApp* app, u32 dimension_id, float
     if (app && dimension_id == app->cave_dimension) {
         return demo_pos(dimension_id, {8.0f, 0.0f, 27.0f}, chunk_size);
     }
+    if (app) {
+        auto* area=world_get_dimension(&app->world,dimension_id);
+        if (area && id_valid(area->build_geometry[0]) && std::strcmp(area->name,"default"))
+            return demo_pos(dimension_id,{0,.04f,3},chunk_size);
+    }
     return demo_pos(dimension_id, {0.0f, 0.0f, 8.0f}, chunk_size);
 }
+
+WorldPos demo_spawn(const DemoApp* app,u32 id,float size) {return default_player_spawn(app,id,size);}
 
 static void reset_remote_players(DemoApp* app) {
     app->remote_peer_ids.fill(0);
@@ -1449,7 +1482,7 @@ static void ensure_landscape_chunks_around(DemoApp* app, Dimension* dim, WorldPo
         plan_landscape_streaming(app, center.chunk, radius);
         if (radius_changed) {
             app->landscape_bulk_resize = !initial_fill &&
-                std::max(app->pending_chunk_loads.size(), app->pending_chunk_unloads.size()) > 1024;
+                std::max(app->pending_chunk_loads.size(), app->pending_chunk_unloads.size()) > 128;
         }
         app->landscape_stream_radius = radius;
         app->landscape_stream_center_valid = true;
@@ -1733,9 +1766,7 @@ static void add_local_player_to_generated_world(DemoApp* app, Dimension* dim, bo
     }
 }
 
-static void generate_playground_world(DemoApp* app) {
-    app->dimension_id = world_add_dimension(&app->world, "default", 16.0f, 64.0f);
-    Dimension* dim = world_get_dimension(&app->world, app->dimension_id);
+static void populate_playground(DemoApp* app, Dimension* dim) {
     dim->render_radius_chunks = 7;
     dim->quality_render_radius_chunks = 4;
     dim->ambient = 0.38f;
@@ -1830,12 +1861,7 @@ static void generate_playground_world(DemoApp* app) {
 
 }
 
-static void generate_cave_world(DemoApp* app) {
-    app->dimension_id = world_add_dimension(&app->world, "cave", 16.0f, 64.0f);
-    app->cave_dimension = app->dimension_id;
-    Dimension* dim = world_get_dimension(&app->world, app->dimension_id);
-    if (!dim) return;
-
+static void populate_cave(DemoApp* app, Dimension* dim) {
     dim->render_radius_chunks = 4;
     dim->quality_render_radius_chunks = 3;
     dim->ambient = 0.01f;
@@ -1993,12 +2019,7 @@ static MeshGeometry make_window_wall(MeshGeometry wall) {
     return wall;
 }
 
-static void generate_hills_world(DemoApp* app) {
-    app->landscape_streaming = true;
-    app->dimension_id = world_add_dimension(&app->world, "hills", 16.0f, 64.0f);
-    app->hills_dimension = app->dimension_id;
-    Dimension* dim = world_get_dimension(&app->world, app->dimension_id);
-    if (!dim) return;
+static void populate_hills(DemoApp* app, Dimension* dim) {
     dim->portal_meshes_immutable = true;
 
     dim->render_radius_chunks = 5;
@@ -2026,7 +2047,54 @@ static void generate_hills_world(DemoApp* app) {
     app->landscape_cube_geom = dimension_add_geometry(dim, cube);
     app->landscape_window_geom = dimension_add_geometry(dim, make_window_wall(cube));
     arena_get(&dim->geometries, app->landscape_window_geom)->lod_geometry = app->landscape_window_geom;
+}
 
+static void generate_playground_world(DemoApp* app) {
+    app->dimension_id = world_add_dimension(&app->world, "default", 16.0f, 64.0f);
+    if (auto* dim = world_get_dimension(&app->world, app->dimension_id)) populate_playground(app, dim);
+}
+
+static void generate_cave_world(DemoApp* app) {
+    app->dimension_id = world_add_dimension(&app->world, "cave", 16.0f, 64.0f);
+    app->cave_dimension = app->dimension_id;
+    if (auto* dim = world_get_dimension(&app->world, app->dimension_id)) populate_cave(app, dim);
+}
+
+static void generate_hills_world(DemoApp* app) {
+    app->landscape_streaming = true;
+    app->dimension_id = world_add_dimension(&app->world, "hills", 16.0f, 64.0f);
+    app->hills_dimension = app->dimension_id;
+    if (auto* dim = world_get_dimension(&app->world, app->dimension_id)) populate_hills(app, dim);
+}
+
+Vector3 demo_template_spawn(DemoTemplate kind) {
+    if (kind == DemoTemplate::cave) return {8, 0, 27};
+    if (kind == DemoTemplate::hills) return {0, landscape_tile_height(0, 8, 16) + .08f, 8};
+    return {0, 0, 8};
+}
+
+void build_demo_template(DemoApp& app, u32 dimension, DemoTemplate kind) {
+    auto* dim = world_get_dimension(&app.world, dimension);
+    if (!dim) return;
+    // Both the moving lights and the streaming generator keep handles on
+    // their owner. Use an isolated builder so the live worlds keep theirs.
+    auto builder = std::make_unique<DemoApp>();
+    builder->dimension_id = dimension;
+    builder->profile.render_radius_chunks = app.profile.render_radius_chunks;
+    if (kind == DemoTemplate::playground) {
+        populate_playground(builder.get(), dim);
+    } else if (kind == DemoTemplate::cave) {
+        populate_cave(builder.get(), dim);
+    } else {
+        populate_hills(builder.get(), dim);
+        // The patch stays resident and editable. Traversal never unloads
+        // its collisions or reallocates a source mesh referenced by a save.
+        for (int z = -4; z <= 4; ++z)
+            for (int x = -4; x <= 4; ++x) {
+                StreamedWorldChunk chunk{};
+                generate_landscape_chunk(builder.get(), dim, &chunk, {x, 0, z}, true);
+            }
+    }
 }
 
 static bool in_structure(const DemoApp* app) {
@@ -2035,6 +2103,7 @@ static bool in_structure(const DemoApp* app) {
 }
 
 void demo_generate_world(DemoApp* app) {
+    app->editor={};
     const bool direct_start=app->explicit_world_start;
     app->explicit_world_start=false;
     app->actions = {};
@@ -2045,7 +2114,8 @@ void demo_generate_world(DemoApp* app) {
     copy_world_name(normalized, sizeof(normalized), app->world_name);
     copy_text(app->world_name, sizeof(app->world_name), normalized);
     const char* family = session_family(normalized);
-    const bool hub = std::strcmp(family, "hub") == 0;
+    const bool studio=std::strcmp(family,"studio")==0;
+    const bool hub = studio || std::strcmp(family, "hub") == 0;
     const bool structure = hub || std::strcmp(family, "Structure-X") == 0;
     const bool school = hub || std::strcmp(family, "school") == 0;
     // Keep the stable dimension numbers from the first linked-world release.
@@ -2108,21 +2178,31 @@ void demo_generate_world(DemoApp* app) {
             link_school_worlds(&app->world, app->school_dimensions.data());
         }
         if (hub) build_portal_hub(app, hills_floor);
-        if (const auto* saved = find_current_session_player_state(app,local_player_peer_id(app)))
-            if (!direct_start && world_get_dimension(&app->world,saved->dimension_id)) entry = saved->dimension_id;
-        for (u32 slot=0;slot<app->world.dimensions.count;++slot) {
-            app->dimension_id = arena_id_at_slot(&app->world.dimensions,slot);
-            auto* dim=world_get_dimension(&app->world,app->dimension_id);
-            apply_profile_render_radius(app,dim);
-            restore_current_session_paint(app,dim);
+        if (studio) {
+            entry=world_add_dimension(&app->world,"Studio",16,64);
+            build_start_floor(*world_get_dimension(&app->world,entry),entry);
         }
         app->dimension_id = entry;
     } else {
         if (is_landscape_world(normalized)) generate_hills_world(app);
         else if (is_cave_world(normalized)) generate_cave_world(app);
         else generate_playground_world(app);
-        restore_current_session_paint(app,world_get_dimension(&app->world,app->dimension_id));
     }
+    auto* session=network_guest(app)?nullptr:find_session(&app->profile,app->session_name);
+    if (session && !same_world_layout(session->world_name,normalized)) session=nullptr;
+    app->editor.shared=!session || session->shared_build;
+    editor_restore(*app,session?std::string_view(session->edits):std::string_view{});
+    if (session) session->saved_revisions=u32(app->editor.scene.journal.size());
+    u32 entry=app->dimension_id;
+    if (const auto* saved=find_current_session_player_state(app,local_player_peer_id(app)))
+        if (!direct_start && world_get_dimension(&app->world,saved->dimension_id)) entry=saved->dimension_id;
+    for (u32 slot=0;slot<app->world.dimensions.count;++slot) {
+        app->dimension_id=arena_id_at_slot(&app->world.dimensions,slot);
+        auto* area=world_get_dimension(&app->world,app->dimension_id);
+        apply_profile_render_radius(app,area);
+        restore_current_session_paint(app,area);
+    }
+    app->dimension_id=entry;
     app->landscape_streaming = app->dimension_id == app->hills_dimension;
     auto* dim = world_get_dimension(&app->world,app->dimension_id);
     add_local_player_to_generated_world(app,dim,direct_start);
@@ -2354,6 +2434,10 @@ static void host_game(DemoApp* app) {
     demo_save_profile(app);
     net_host(&app->net, app->session_name, app->world_name);
     enter_game(app);
+    if (!std::strcmp(app->world_name,"studio")) {
+        auto* dim=world_get_dimension(&app->world,app->dimension_id);
+        editor_enter(*app,demo_player_view(app,dim,local_player(app,dim)));
+    }
 }
 
 static void join_game(DemoApp* app) {
@@ -2692,8 +2776,8 @@ static SpriteRayQuad make_sprite_ray_quad(const DemoApp* app, const Dimension* d
     }
     const Vector2 pixels = demo_texture_pixel_size(app, sprite->texture_id);
     const float ppm = fmaxf(dim->pixels_per_meter, 1.0f);
-    quad.width = pixels.x / ppm * sprite->size.x;
-    quad.height = pixels.y / ppm * sprite->size.y;
+    quad.width = sprite->metres.x>0 ? sprite->metres.x : pixels.x / ppm * sprite->size.x;
+    quad.height = sprite->metres.y>0 ? sprite->metres.y : pixels.y / ppm * sprite->size.y;
     return quad;
 }
 
@@ -3135,6 +3219,8 @@ void demo_fixed_step(DemoApp* app, float dt) {
     auto* dim = world_get_dimension(&app->world, app->dimension_id);
     if (!dim)
         return;
+    editor_use_switch(*app);
+    if (app->editor.scene.water_owner[app->dimension_id] || app->editor.scene.templates[app->dimension_id]) dim->water.time+=dt;
     if (app->net.lobby_owner)
         structure_x_service_remote(app, dt);
     if (id_valid(app->structure_dimensions.front())) {
@@ -3310,6 +3396,17 @@ void demo_record_world_state(DemoApp* app) {
     }
     if (!session) return;
 
+    auto& editor=app->editor;
+    const auto& journal=editor.scene.journal;
+    while (session->saved_revisions<journal.size()) {
+        session->edits+=journal[session->saved_revisions++];
+        session->edits+='\n';
+        changed=true;
+    }
+    if (session->shared_build!=editor.shared) {
+        session->shared_build=editor.shared;
+        changed=true;
+    }
     for (u32 slot=0; slot<app->world.dimensions.count; ++slot) {
         const u32 paint_dim = arena_id_at_slot(&app->world.dimensions,slot);
         const auto* source = world_get_dimension(&app->world,paint_dim);
@@ -3831,7 +3928,7 @@ static bool update_joining_screen(DemoApp* app, Dimension* dim, PlayerEntity* pl
     demo_update_network_state(app);
     dim = world_get_dimension(&app->world, app->dimension_id);
     player = dim ? local_player(app, dim) : nullptr;
-    if (app->net.in_lobby && dim && player && app->joining_restore_applied && app->joining_paint_history_complete) {
+    if (app->net.in_lobby && dim && player && app->editor.synced && app->joining_restore_applied && app->joining_paint_history_complete) {
         demo_update_landscape_streaming(app, dim, player);
         if (GetTime() - app->joining_started >= 0.35) {
             app->joining_screen_active = false;
@@ -3858,6 +3955,11 @@ static void update_pause_menu(DemoApp* app, Dimension* dim) {
             resume_game(app);
             return;
         }
+        if (hit.control == pause_control_editor) {
+            resume_game(app);
+            editor_enter(*app,demo_player_view(app,dim,local_player(app,dim)));
+            return;
+        }
         if (hit.control == pause_control_first_menu) {
             exit_to_first_menu(app);
             return;
@@ -3875,8 +3977,15 @@ static void update_pause_menu(DemoApp* app, Dimension* dim) {
             set_fps_counter_enabled(app, !app->profile.show_fps, true);
             return;
         }
-        if (hit.control == pause_control_lighting_enabled) {
-            app->renderer.lighting.enabled = !app->renderer.lighting.enabled;
+        if (hit.control == pause_control_lighting_enabled || hit.control==pause_control_fast ||
+            hit.control==pause_control_cascades) {
+            auto& r=app->renderer;
+            if (hit.control==pause_control_lighting_enabled) r.lighting.enabled=!r.lighting.enabled;
+            else {
+                r.lighting.enabled=true;
+                r.fast_lighting=hit.control==pause_control_fast;
+            }
+            app->paused_scene_ready=false;
             mark_profile_dirty(app);
             return;
         }
@@ -4122,9 +4231,16 @@ bool demo_update_network_state(DemoApp* app) {
         net_set_local_player(&app->net, make_net_player_state(app, dim, player));
     }
 
+    editor_sync(*app);
+    if (network_guest(app) && !app->editor.synced) {
+        // Board state is independent. Defer restores and paint until the
+        // editor has created every referenced area and surface.
+        sync_structure_progress(app);
+        return rebuilt_world;
+    }
     NetPlayerState restore{};
     if (net_take_player_restore(&app->net, &restore)) {
-        if (app->linked_worlds && restore.dimension_id != app->dimension_id) {
+        if (restore.dimension_id != app->dimension_id) {
             if (auto* dest = world_get_dimension(&app->world, restore.dimension_id)) {
                 const WorldPos wp{restore.dimension_id, restore.chunk, restore.local};
                 if (travel_to_position(app, wp, restore.yaw, restore.pitch)) {
@@ -4154,11 +4270,64 @@ static void update_game(DemoApp* app) {
 
     if (update_host_left_screen(app)) return;
     if (update_joining_screen(app, dim, player)) return;
+    // EndDrawing also polls input. Present the new view on transitions so
+    // the key or click that changed modes cannot fire in the next mode.
+    const auto present_play=[&] {
+        auto* room=world_get_dimension(&app->world,app->dimension_id);
+        if (auto* avatar=room?local_player(app,room):nullptr)
+            draw_game_scene(app,room,avatar,false,true);
+    };
+    const bool focused=!visible_window_ready() || IsWindowFocused();
+    if (!focused && app->editor.active) {
+        auto& e=app->editor;
+        if (e.looking) EnableCursor();
+        e.looking=e.dragging=e.ghost=false;
+        app->suppress_primary_until_release=true;
+    }
+    const bool walking=app->editor.active && app->editor.first_person;
+    if (!app->paused && !app->editor.active && IsKeyPressed(KEY_F2) && !structure_x_modal(app)) {
+        editor_enter(*app,demo_player_view(app,dim,player));
+        editor_first_person(*app,true);
+    } else if (app->editor.active && !walking && focused) {
+        editor_update(*app);
+        if (!app->editor.active) {present_play();return;}
+    }
+    if (app->editor.active) {
+        // The walk editor uses the same input, fixed steps, interpolation
+        // and portal crossings as play. Only the pointer actions differ.
+        if (walking && focused) {
+            collect_input(app,player);
+            editor_use_switch(*app);
+        } else app->input={};
+        app->actions={};
+        app->frame_input={};
+        tick_game_simulation(app,GetFrameTime());
+        dim=world_get_dimension(&app->world,app->dimension_id);
+        player=dim?local_player(app,dim):nullptr;
+        if (!player) return;
+        demo_update_landscape_streaming(app,dim,player);
+        player->aim_ray_active=false;
+        editor_follow_player(*app);
+        if (walking && focused) {
+            editor_update(*app);
+            auto& e=app->editor;
+            if (e.first_person && e.ghost && e.preview.dimension==app->dimension_id) {
+                player->aim_ray_active=true;
+                player->aim_ray_start=e.camera.anchor;
+                player->aim_ray_end=make_world_pos(app->dimension_id,e.preview.center,dim->chunk_size_m);
+            }
+        }
+        demo_update_network_state(app);
+        if (app->editor.active) editor_draw(*app);
+        else present_play();
+        return;
+    }
     if (!app->paused && app->frame_input.escape_pressed && !(in_structure(app) && structure_x_modal(app))) {
         pause_game(app);
     } else if (app->paused) {
         update_pause_menu(app, dim);
         if (!app->in_game) return;
+        if (app->editor.active) {editor_draw(*app);return;}
     }
     if (app->paused) {
         app->input = {};

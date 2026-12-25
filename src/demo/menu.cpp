@@ -60,6 +60,8 @@ struct PauseLayout {
     Rectangle fullscreen_button{};
     Rectangle fps_counter_button{};
     Rectangle head_bob_button{};
+    Rectangle editor_button{};
+    Rectangle fast_button{}, cascades_button{};
     Rectangle lighting_enabled_button{};
     Rectangle lighting_jitter_button{};
     Rectangle lighting_corner_button{};
@@ -125,6 +127,9 @@ static PauseLayout make_pause_layout() {
     layout.render_radius_slider = scaled_rect(layout.origin, layout.scale, {70.0f, 300.0f, 400.0f, 8.0f});
     layout.fullscreen_button = scaled_rect(layout.origin, layout.scale, {70.0f, 385.0f, 190.0f, 52.0f});
     layout.head_bob_button = scaled_rect(layout.origin, layout.scale, {70.0f, 455.0f, 190.0f, 52.0f});
+    layout.editor_button = scaled_rect(layout.origin, layout.scale, {280.0f, 455.0f, 190.0f, 52.0f});
+    layout.fast_button = scaled_rect(layout.origin, layout.scale, {70.0f, 555.0f, 190.0f, 52.0f});
+    layout.cascades_button = scaled_rect(layout.origin, layout.scale, {280.0f, 555.0f, 190.0f, 52.0f});
     layout.fps_counter_button = scaled_rect(layout.origin, layout.scale, {280.0f, 385.0f, 190.0f, 52.0f});
 
     layout.lighting_probe_slider = scaled_rect(layout.origin, layout.scale, {630.0f, 90.0f, 400.0f, 8.0f});
@@ -586,9 +591,11 @@ static void draw_pause_controls(const PauseScreen& pause) {
         scaled_point(layout.origin, layout.scale, {70.0f, 25.0f}),
         24.0f * layout.scale,
         sage);
+    const bool fast=pause.renderer && pause.renderer->fast_lighting;
+    draw_ui_text(pause.renderer,"LIGHTING MODE",scaled_point(layout.origin,layout.scale,{70,520}),22*layout.scale,sage);
     draw_ui_text(
         pause.renderer,
-        "RADIANCE CASCADES",
+        fast || !pause.lighting.enabled ? "CASCADE SETTINGS   /   INACTIVE" : "RADIANCE CASCADES",
         scaled_point(layout.origin, layout.scale, {630.0f, 25.0f}),
         24.0f * layout.scale,
         sage);
@@ -666,7 +673,10 @@ static void draw_pause_controls(const PauseScreen& pause) {
     draw_toggle_button(pause.renderer, layout.fullscreen_button, "Fullscreen", pause.fullscreen, point_in_rect(mouse, layout.fullscreen_button));
     draw_toggle_button(pause.renderer, layout.head_bob_button, "Head bob", pause.head_bob, point_in_rect(mouse, layout.head_bob_button));
     draw_toggle_button(pause.renderer, layout.fps_counter_button, "FPS", pause.show_fps, point_in_rect(mouse, layout.fps_counter_button));
-    draw_toggle_button(pause.renderer, layout.lighting_enabled_button, "Light", pause.lighting.enabled, point_in_rect(mouse, layout.lighting_enabled_button));
+    draw_button(pause.renderer,layout.editor_button,"Edit world  F2",point_in_rect(mouse,layout.editor_button));
+    draw_button(pause.renderer,layout.fast_button,"Fast",point_in_rect(mouse,layout.fast_button),pause.lighting.enabled && fast);
+    draw_button(pause.renderer,layout.cascades_button,"Cascades",point_in_rect(mouse,layout.cascades_button),pause.lighting.enabled && !fast);
+    draw_toggle_button(pause.renderer,layout.lighting_enabled_button,"Light",pause.lighting.enabled,point_in_rect(mouse,layout.lighting_enabled_button));
     draw_toggle_button(pause.renderer, layout.lighting_jitter_button, "Jitter", pause.lighting.jitter, point_in_rect(mouse, layout.lighting_jitter_button));
     draw_toggle_button(pause.renderer, layout.lighting_corner_button, "Corners", pause.lighting.corner_merge, point_in_rect(mouse, layout.lighting_corner_button));
     draw_button(pause.renderer, layout.continue_button, "Resume", point_in_rect(mouse, layout.continue_button), true);
@@ -706,6 +716,9 @@ PauseHit demo_pause_hit_test(Vector2 mouse) {
     if (point_in_rect(mouse, slider_hit_rect(layout.lighting_radius_slider))) return {pause_control_lighting_radius};
     if (point_in_rect(mouse, layout.fullscreen_button)) return {pause_control_fullscreen};
     if (point_in_rect(mouse, layout.head_bob_button)) return {pause_control_head_bob};
+    if (point_in_rect(mouse, layout.editor_button)) return {pause_control_editor};
+    if (point_in_rect(mouse, layout.fast_button)) return {pause_control_fast};
+    if (point_in_rect(mouse, layout.cascades_button)) return {pause_control_cascades};
     if (point_in_rect(mouse, layout.fps_counter_button)) return {pause_control_fps_counter};
     if (point_in_rect(mouse, layout.lighting_enabled_button)) return {pause_control_lighting_enabled};
     if (point_in_rect(mouse, layout.lighting_jitter_button)) return {pause_control_lighting_jitter};

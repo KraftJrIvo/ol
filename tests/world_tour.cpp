@@ -258,11 +258,13 @@ void tour_interactions(WorldTour& t) {
         if (a.structure_x.held==i) {
             t.walk(30,0,0,0,1.f);
             const auto lighting = a.renderer.radiance_emitter_signature;
+            const auto lamps = a.renderer.debug_fast_lights;
             t.walk(65,0,0,.74f,-.16f);
             t.shot((label+"-held").c_str());
             // The chamber cube changes chunk membership during this turn.
             // No light or fixed surface changes in either view of the room.
-            if (i==5) t.check(lighting && lighting==a.renderer.radiance_emitter_signature,
+            if (i==5) t.check(a.renderer.fast_lighting ? lamps && lamps==a.renderer.debug_fast_lights :
+                              lighting && lighting==a.renderer.radiance_emitter_signature,
                               "carrying across a chunk preserves chamber lighting");
             t.walk(55,0,0,-.8f,.13f);
             t.check(a.structure_x.held==i,"carry during turn");
@@ -292,7 +294,7 @@ void tour_originals(WorldTour& t) {
 } // namespace
 } // namespace ol
 
-int run_world_tour(bool interactions_only) {
+int run_world_tour(bool interactions_only,bool fast) {
     using namespace ol;
     std::filesystem::create_directories(output);
     auto* frames = std::fopen("test-output/world-tour/frames.csv","w");
@@ -305,6 +307,7 @@ int run_world_tour(bool interactions_only) {
     std::snprintf(a->world_name,sizeof(a->world_name),"hub");
     a->in_game = true;
     renderer_init(&a->renderer);
+    a->renderer.fast_lighting=fast;
     demo_generate_world(a.get());
     renderer_ensure_target(&a->renderer);
     WorldTour t{a.get()};

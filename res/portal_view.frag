@@ -3,9 +3,11 @@
 #define PORTAL_VIEW
 uniform int unlitCamera;
 uniform vec2 iris; // aperture fraction (negative for a static gate), transmitted light
+#ifndef NATIVE_VIEW
 layout(binding=6) uniform sampler2D hitTextures[6];
 #include "content_texture.glsl"
 #include "punctual_lights.glsl"
+#endif
 #include "portal_transport.glsl"
 out vec4 finalColor;
 uniform vec3 EYE;
@@ -21,7 +23,7 @@ uniform mat4 sourceToCrop;
 uniform int hasImage;
 uniform int DEPTH_ONLY;
 uniform float RIM_TIME;
-#ifdef NATIVE_VIEW
+#if defined(NATIVE_VIEW) || defined(FAST_VIEW)
 const int BAKE_LIGHT=0;
 #else
 uniform int BAKE_LIGHT;

@@ -51,6 +51,8 @@ def main():
     name = f"ol-{args.version}-linux-x86_64"
     shared = {f"docs/licenses/{p.name}": (p, 0o644) for p in (ROOT / "docs/licenses").iterdir() if p.is_file()}
     shared["docs/licenses/raylib.txt"] = (args.raylib_license, 0o644)
+    shared["docs/studio.md"] = (ROOT / "docs/studio.md", 0o644)
+    shared["docs/interactive-worlds.md"] = (ROOT / "docs/interactive-worlds.md", 0o644)
     shared["README.md"] = (ROOT / "README.md", 0o644)
     variants = {name: {**shared, "ol": (args.standalone, 0o755)}}
     if args.steam:

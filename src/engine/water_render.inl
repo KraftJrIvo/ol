@@ -2,8 +2,7 @@ struct WaterDrawCache {
     Shader shader{};
     unsigned int vao = 0;
     unsigned int buffer = 0;
-    const Vector3 *source = nullptr;
-    size_t count = 0;
+    std::vector<Vector3> uploaded;
 };
 
 static void shutdown_water_rendering(RenderState *renderer) {
@@ -41,15 +40,17 @@ static void draw_water(RenderState *renderer, const Dimension *dim, const Camera
         return;
     copy_current_depth_to_texture(renderer, renderer->edge_scene_depth_texture, true);
     glBindVertexArray(cache.vao);
-    if (cache.source != surface.vertices.data() || cache.count != surface.vertices.size()) {
+    // Dragging a shoreline or replacing a pool can reuse the same address
+    // and vertex count. Only upload when the boundary actually changes.
+    if (cache.uploaded.size() != surface.vertices.size() ||
+        std::memcmp(cache.uploaded.data(), surface.vertices.data(), surface.vertices.size() * sizeof(Vector3)) != 0) {
         glBindBuffer(GL_ARRAY_BUFFER, cache.buffer);
         glBufferData(GL_ARRAY_BUFFER, surface.vertices.size() * sizeof(Vector3), surface.vertices.data(),
                      GL_STATIC_DRAW);
         glEnableVertexAttribArray(0);
         glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, sizeof(Vector3), nullptr);
         glBindBuffer(GL_ARRAY_BUFFER, 0);
-        cache.source = surface.vertices.data();
-        cache.count = surface.vertices.size();
+        cache.uploaded = surface.vertices;
     }
     const auto shader = cache.shader;
     set_exit_clip(renderer,shader,renderer->portal_pass);
@@ -73,7 +74,7 @@ static void draw_water(RenderState *renderer, const Dimension *dim, const Camera
     glBindTexture(GL_TEXTURE_2D, renderer->edge_scene_depth_texture.id);
     glUniform1i(loc("opaqueDepth"), 0);
     glDepthMask(GL_FALSE);
-    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(cache.count));
+    glDrawArrays(GL_TRIANGLES, 0, static_cast<GLsizei>(cache.uploaded.size()));
     glDepthMask(GL_TRUE);
     glBindTexture(GL_TEXTURE_2D, 0);
     glBindVertexArray(0);

@@ -294,15 +294,15 @@ void register_hub_signs(RenderState* renderer) {
     add(valley_panorama, "hub/valley.png");
 }
 
-void build_portal_hub(DemoApp* app, float hills_floor) {
-    const u32 id = app->hub_dimension;
-    auto station = [&](u32 index) {
-        auto* dim = world_get_dimension(&app->world, index);
-        return Station{dim, index, add_shape(dim, make_box_geometry("portal architecture", {1, 1, 1})),
-                       sign_geometry(dim)};
-    };
-    const Station hub = station(id);
-    hub.dim->portal_meshes_immutable = true;
+namespace {
+Station station(Dimension* dim, u32 id) {
+    return {dim, id, add_shape(dim, make_box_geometry("portal architecture", {1, 1, 1})), sign_geometry(dim)};
+}
+
+// The architecture is reusable without the routes. An editor-created hub
+// must never cut doors into, or place return gates in, the existing areas.
+void build_concourse(const Station& hub, World* routes, float hills_floor) {
+    hub.dim->portal_meshes_immutable = routes != nullptr;
     hub.dim->sky_top = {149, 183, 192, 255};
     hub.dim->sky_bottom = {221, 216, 191, 255};
     hub.dim->sky_texture_id = valley_panorama;
@@ -310,21 +310,22 @@ void build_portal_hub(DemoApp* app, float hills_floor) {
     hub.part("concourse foundation", {0, -.40f, 0}, {42, .80f, 42}, 0, WHITE, true, floor_material, false,
              foundation_geometry(hub.dim));
     for (const Gate& gate : gates()) {
+        const float theta = gate.angle * DEG2RAD, yaw = -theta;
+        const Vector3 half = gate.half;
+        const Vector3 position{14 * std::sin(theta), half.y, -14 * std::cos(theta)};
+        gateway(hub, position, yaw, half, gate.sign, gate.accent, gate.shape, true, gate.district == "street");
+        if (!routes) continue;
         u32 destination = invalid_id;
-        for (u32 slot = 0; slot < app->world.dimensions.count; ++slot)
-            if (app->world.dimensions.data[slot].name == gate.destination) {
-                destination = arena_id_at_slot(&app->world.dimensions,slot);
+        for (u32 slot = 0; slot < routes->dimensions.count; ++slot)
+            if (routes->dimensions.data[slot].name == gate.destination) {
+                destination = arena_id_at_slot(&routes->dimensions,slot);
                 break;
             }
         if (destination == invalid_id) {
             TraceLog(LOG_ERROR, "Missing Hub destination %s", gate.destination.c_str());
             continue;
         }
-        const float theta = gate.angle * DEG2RAD, yaw = -theta;
-        const Vector3 half = gate.half;
-        const Vector3 position{14 * std::sin(theta), half.y, -14 * std::cos(theta)};
-        gateway(hub, position, yaw, half, gate.sign, gate.accent, gate.shape, true, gate.district == "street");
-        const Station dest = station(destination);
+        const Station dest = station(world_get_dimension(routes, destination), destination);
         Vector3 arrival = gate.arrival;
         const float out_yaw = gate.yaw * DEG2RAD;
         if (gate.mounting == "terrain") arrival.y += hills_floor;
@@ -374,5 +375,15 @@ void build_portal_hub(DemoApp* app, float hills_floor) {
         radius_squared = std::max(radius_squared, static_cast<float>(c.x * c.x + c.y * c.y + c.z * c.z));
     }
     hub.dim->fixed_lighting_radius_chunks = std::ceil(std::sqrt(radius_squared));
+}
+} // namespace
+
+void build_hub_template(Dimension* dim, u32 id) {
+    build_concourse(station(dim, id), nullptr, 0);
+}
+
+void build_portal_hub(DemoApp* app, float hills_floor) {
+    const u32 id = app->hub_dimension;
+    build_concourse(station(world_get_dimension(&app->world, id), id), &app->world, hills_floor);
 }
 } // namespace ol
